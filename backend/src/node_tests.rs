@@ -1,4 +1,4 @@
-//! 默认拦截域名迁移与 ARP 名单的测试。读回名单的是真正的节点脚本
+//! 默认拦截域名迁移、ARP 名单与 ARP 降噪脚本的测试。读回名单的是真正的节点脚本
 use std::process::Command;
 
 use sqlx::SqlitePool;
@@ -61,4 +61,10 @@ async fn arp_lists() {
         let out = Command::new("python3").args(["-B", "-c", read, concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/pve-arpfilter-static.py"), lists]).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), want, "{}", String::from_utf8_lossy(&out.stderr));
     }
+}
+
+#[test]
+fn arp_scripts() {
+    let out = Command::new("python3").args(["-B", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/arpfilter.py")]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }

@@ -18,7 +18,8 @@
 #   VM 的 IP 集合来源（无需面板配合）:
 #     1) VM 配置里的 cloud-init ipconfigN（静态，最高优先）
 #     2) 被动学习: 在主网桥上监听 ARP，从 VM 自己发出的 ARP 中提取 源MAC→源IP
-#        （配了 IPv4 的 VM 必然发 ARP；条目 4 小时 TTL，观测到即刷新）
+#        （配了 IPv4 的 VM 必然发 ARP；学到的地址保留 30 天，观测到即刷新）
+#   每块新网卡先只监听 4 小时：不这样的话，还没学到的附加 IP 会被当成噪声拦掉。
 #   两样都没有的 VM 不装规则（fail-open，噪声照旧但绝不影响通信）。
 #
 # 原理与验证方法见同目录 README.md
@@ -45,8 +46,11 @@ LOCK_FILE = f"/run/{SCRIPT_NAME}.lock"
 NFT_TABLE = "pve-arpfilter"
 SIBLING_UNIT = "/etc/systemd/system/pve-arpfilter-static.service"
 GUEST_CONF_DIR = "/etc/pve/qemu-server"
-LEARN_TTL = 4 * 3600          # 被动学习条目有效期（秒），观测到即刷新
+LEARN_TTL = 30 * 86400        # 学到的地址保留多久（秒），观测到即刷新。留着旧地址无害，只是多放行问它的 ARP
+MAX_IPS = 256                 # 一块网卡的地址超过这个数就不过滤它：源 IP 由 VM 自己填，不能让它撑大内存和规则表
 RECONCILE_INTERVAL = 60       # 调和周期（秒）
+# 新网卡先监听 4 小时再过滤，从听到它的第一个地址起数。数轮次不看钟：改时间、关机、停服务都不算监听
+LISTEN_ROUNDS = 4 * 3600 // RECONCILE_INTERVAL
 BPDU_MAC = "01:80:c2:00:00:00"
 
 # tcpdump -e 行解析: 源 MAC 在第 2 字段; 无标签/带 VLAN 标签的 ARP 都携带发送方 IP
@@ -126,20 +130,25 @@ def load_whitelist():
 
 
 def load_state():
+    """learned: {mac: {ip: 过期时间}}；rounds: {mac: 这块网卡监听了几轮}"""
     try:
         with open(STATE_FILE) as f:
             st = json.load(f)
-        # learned: {mac: {ip: expiry_epoch}}
-        return {"learned": st.get("learned", {})}
     except (OSError, ValueError):
-        return {"learned": {}}
+        st = {}
+    learned, rounds = st.get("learned", {}), st.get("rounds")
+    if rounds is None:                      # 首次安装，或刚从旧版升级
+        learned = {mac: dict.fromkeys(ips, time.time() + LEARN_TTL) for mac, ips in learned.items()}
+        # 旧版正在过滤 → 学到过地址的网卡接着过滤；没在过滤（旧版在 PVE 8 上从没生效过）→ 从头监听
+        rounds = dict.fromkeys(learned, LISTEN_ROUNDS) if live_table() else {}
+    return {"learned": learned, "rounds": rounds}
 
 
 def save_state(state, lock=None):
     """写状态文件。学习线程在并发写入，先在同一把锁下取快照再落盘。"""
     if lock is not None:
         with lock:
-            snapshot = {"learned": {m: dict(ips) for m, ips in state["learned"].items()}}
+            snapshot = {"learned": {m: dict(ips) for m, ips in state["learned"].items()}, "rounds": state["rounds"]}
     else:
         snapshot = state
     os.makedirs(STATE_DIR, exist_ok=True)
@@ -193,12 +202,14 @@ class ArpLearner(threading.Thread):
                     ip = m.group(2) or m.group(3)
                     if not ip or ip == "0.0.0.0":   # RFC5227 ARP Probe 源 IP 为 0，不可学习
                         continue
+                    if mac not in self.state["rounds"]:     # 只记本机 VM 的网卡
+                        continue
                     with self.lock:
-                        self.state["learned"].setdefault(mac, {})[ip] = time.time() + LEARN_TTL
+                        ips = self.state["learned"].setdefault(mac, {})
+                        if ip in ips or len(ips) <= MAX_IPS:
+                            ips[ip] = time.time() + LEARN_TTL
             finally:
-                self.stop()
-            if running and not self.dead:   # tcpdump 异常退出，5 秒后重连
-                time.sleep(5)
+                self.stop()                 # tcpdump 自己退出也走这里，守护进程下一轮会重开监听
 
 
 def build_nft(model):
@@ -238,57 +249,11 @@ def build_nft(model):
     return "\n".join(lines) + "\n"
 
 
-def _nft_block(text, kind, name):
-    """从 nft list 输出里截取某个命名块的正文（块以制表符缩进、独立行 } 收尾）。"""
-    m = re.search(rf"{kind} {re.escape(name)} \{{(.*?)\n\t\}}", text, re.S)
-    return m.group(1) if m else None
-
-
-def live_table_matches(model):
-    """逐块严格校验活表内容与目标模型一致，防外部 flush/改写后静默失效。
-    覆盖: main 链 hook/policy/priority/BPDU/vmap、map 逐元素、per-VM chain 的
-    两条 return（含 802.1Q）与两条 limit、per-set 逐 IP。
-    已知边界: 能改 nft 表的是 root，root 大可直接删表（会被检出）；不做 nft -j
-    全等比较（句柄/换行格式漂移带来的脆弱性大于收益）。"""
+def live_table():
+    """正在生效的整张表，去掉一直在变的计数；表不在 → None。"""
     r = subprocess.run(["nft", "list", "table", "bridge", NFT_TABLE],
                        capture_output=True, text=True)
-    if r.returncode != 0:
-        return False
-    live = r.stdout
-    main = _nft_block(live, "chain", "main")
-    if main is None or "hook forward priority 0; policy accept" not in main \
-            or BPDU_MAC not in main:
-        return False
-    mmap = _nft_block(live, "map", "jump4vm")
-    if bool(model) != (mmap is not None):
-        return False
-    if not model:
-        return True
-    if "vmap @jump4vm" not in main:
-        return False
-    if mmap.count(" : jump ") != len(model):
-        return False
-    for ifname, (chain, ips) in model.items():
-        if f'"{ifname}" : jump {chain}' not in mmap:
-            return False
-        cblk = _nft_block(live, "chain", chain)
-        if cblk is None:
-            return False
-        clines = {ln.strip() for ln in cblk.splitlines()}   # 逐行精确比对，防子串误配
-        for rule in (                       # 四条规则全文逐字核对（含 rate/burst）
-                f"arp daddr ip @{chain}_ips return",
-                f"ether type 8021q arp daddr ip @{chain}_ips return",
-                "arp htype 1 arp ptype ip limit rate over 5/second burst 10 packets counter drop",
-                "ether type 8021q arp htype 1 arp ptype ip limit rate over 5/second burst 10 packets counter drop"):
-            if rule not in clines:
-                return False
-        sblk = _nft_block(live, "set", f"{chain}_ips")
-        if sblk is None:
-            return False
-        for ip in ips:
-            if not re.search(rf"\b{re.escape(ip)}\b", sblk):
-                return False
-    return True
+    return re.sub(r"counter packets \d+ bytes \d+", "counter", r.stdout) if r.returncode == 0 else None
 
 
 def reconcile(state, lock):
@@ -298,41 +263,46 @@ def reconcile(state, lock):
     whitelist = load_whitelist()
     now = time.time()
 
-    # 清理过期学习条目
+    # 清理过期学习条目，以及 VM 已删除或迁走的网卡（/etc/pve 暂时读不到时 macs 为空，不动）
+    macs = {c["mac"] for nics in guests.values() for c in nics.values()}
     with lock:
         learned = state["learned"]
         for mac in list(learned):
-            learned[mac] = {ip: exp for ip, exp in learned[mac].items() if exp > now}
+            learned[mac] = {ip: exp for ip, exp in learned[mac].items() if exp > now and (mac in macs or not macs)}
             if not learned[mac]:
                 del learned[mac]
+                state["rounds"].pop(mac, None)  # 再出现时重新监听
 
     model = {}
     for (vmid, nic), ifname in sorted(taps.items()):
         cfg = guests.get(vmid, {}).get(nic)
         if not cfg or not cfg.get("mac"):   # 配置里查不到这块网卡 → 不信任，跳过
             continue
+        rounds = state["rounds"][cfg["mac"]] = state["rounds"].get(cfg["mac"], 0) + (cfg["mac"] in learned)
         if whitelist is not None and vmid not in whitelist:
+            continue
+        if rounds <= LISTEN_ROUNDS:         # 还在监听期
             continue
         ips = list(cfg["ips"])              # 1) 静态 ipconfigN（最高优先）
         with lock:                          # 2) 被动学习（只认配置里登记的 MAC，防伪造污染）
             ips += [ip for ip in state["learned"].get(cfg["mac"], {}) if ip not in ips]
-        if not ips:                         # fail-open: 拿不到 IP 不装规则
+        if not ips or len(ips) > MAX_IPS:   # fail-open: 拿不到 IP，或多得不可信，都不装规则
             continue
         model[ifname] = (f"c_{vmid}_{nic}", ips)
 
     text = build_nft(model)
     digest = hashlib.sha256(text.encode()).hexdigest()
-    # 外部 flush/改动后摘要相同也不能信任 → 活表内容与目标模型不一致就强制重建
-    if digest != reconcile._last_digest or not live_table_matches(model):
+    # 外部 flush/改动后摘要相同也不能信任 → 活表和刚装好时不一样就强制重建
+    if digest != reconcile._last_digest or live_table() != reconcile._live:
         with open(LOCK_FILE + ".nft", "w") as f:
             f.write(text)
         subprocess.run(["nft", "-f", LOCK_FILE + ".nft"], check=True)
-        reconcile._last_digest = digest
+        reconcile._last_digest, reconcile._live = digest, live_table() or ""    # 读不回来记成 ""，下一轮必定重建
     save_state(state, lock)                 # 学习条目 TTL 每次调和都落盘
     return len(model)
 
 
-reconcile._last_digest = None
+reconcile._last_digest = reconcile._live = None
 
 
 def acquire_lock():
@@ -366,7 +336,7 @@ def run_daemon():
         # 监听桥集合 = 当前所有 VM 配置里出现的网桥
         bridges = {c["bridge"] for nics in read_guest_configs().values()
                    for c in nics.values() if c.get("bridge")}
-        for br in bridges - set(learners):  # 新出现的网桥：开监听
+        for br in bridges - {b for b, t in learners.items() if t.is_alive()}:  # 新出现的网桥，或 tcpdump 退出了：开监听
             t = ArpLearner(br, state, lock)
             t.start()
             learners[br] = t
@@ -430,6 +400,7 @@ def status():
     alive = {m: ips for m, ips in state["learned"].items()
              if any(e > now for e in ips.values())}
     print(f"已学习 MAC 数: {len(alive)}，IP 条目: {sum(len(v) for v in alive.values())}")
+    print(f"还在监听、尚未过滤的网卡: {sum(n <= LISTEN_ROUNDS for n in state['rounds'].values())}")
     r = subprocess.run(["nft", "list", "table", "bridge", NFT_TABLE],
                        capture_output=True, text=True)
     if r.returncode == 0:
@@ -469,7 +440,7 @@ WantedBy=multi-user.target
     # 清理早期试点残留（如有）
     subprocess.run(["nft", "delete", "table", "bridge", "arpflt481"],
                    capture_output=True)
-    print(f"已安装并启动。状态查看: {INSTALL_PATH} status")
+    print(f"已安装并启动。新网卡先监听 4 小时再过滤。状态查看: {INSTALL_PATH} status")
 
 
 def uninstall():

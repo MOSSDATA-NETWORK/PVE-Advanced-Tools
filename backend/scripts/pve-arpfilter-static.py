@@ -168,57 +168,11 @@ def build_nft(model):
     return "\n".join(lines) + "\n"
 
 
-def _nft_block(text, kind, name):
-    """从 nft list 输出里截取某个命名块的正文（块以制表符缩进、独立行 } 收尾）。"""
-    m = re.search(rf"{kind} {re.escape(name)} \{{(.*?)\n\t\}}", text, re.S)
-    return m.group(1) if m else None
-
-
-def live_table_matches(model):
-    """逐块严格校验活表内容与目标模型一致，防外部 flush/改写后静默失效。
-    覆盖: main 链 hook/policy/priority/BPDU/vmap、map 逐元素、per-VM chain 的
-    四条规则全文（含 802.1Q 变体与 rate/burst）、per-set 逐 IP。
-    已知边界: 能改 nft 表的是 root，root 大可直接删表（会被检出）；不做 nft -j
-    全等比较（句柄/换行格式漂移带来的脆弱性大于收益）。"""
+def live_table():
+    """正在生效的整张表，去掉一直在变的计数；表不在 → None。"""
     r = subprocess.run(["nft", "list", "table", "bridge", NFT_TABLE],
                        capture_output=True, text=True)
-    if r.returncode != 0:
-        return False
-    live = r.stdout
-    main = _nft_block(live, "chain", "main")
-    if main is None or "hook forward priority 0; policy accept" not in main \
-            or BPDU_MAC not in main:
-        return False
-    mmap = _nft_block(live, "map", "jump4vm")
-    if bool(model) != (mmap is not None):
-        return False
-    if not model:
-        return True
-    if "vmap @jump4vm" not in main:
-        return False
-    if mmap.count(" : jump ") != len(model):
-        return False
-    for ifname, (chain, ips) in model.items():
-        if f'"{ifname}" : jump {chain}' not in mmap:
-            return False
-        cblk = _nft_block(live, "chain", chain)
-        if cblk is None:
-            return False
-        clines = {ln.strip() for ln in cblk.splitlines()}   # 逐行精确比对，防子串误配
-        for rule in (                       # 四条规则全文逐字核对（含 rate/burst）
-                f"arp daddr ip @{chain}_ips return",
-                f"ether type 8021q arp daddr ip @{chain}_ips return",
-                "arp htype 1 arp ptype ip limit rate over 5/second burst 10 packets counter drop",
-                "ether type 8021q arp htype 1 arp ptype ip limit rate over 5/second burst 10 packets counter drop"):
-            if rule not in clines:
-                return False
-        sblk = _nft_block(live, "set", f"{chain}_ips")
-        if sblk is None:
-            return False
-        for ip in ips:
-            if not re.search(rf"\b{re.escape(ip)}\b", sblk):
-                return False
-    return True
+    return re.sub(r"counter packets \d+ bytes \d+", "counter", r.stdout) if r.returncode == 0 else None
 
 
 def reconcile():
@@ -243,16 +197,16 @@ def reconcile():
 
     text = build_nft(model)
     digest = hashlib.sha256(text.encode()).hexdigest()
-    # 外部 flush/改动后摘要相同也不能信任 → 活表内容与目标模型不一致就强制重建
-    if digest != reconcile._last_digest or not live_table_matches(model):
+    # 外部 flush/改动后摘要相同也不能信任 → 活表和刚装好时不一样就强制重建
+    if digest != reconcile._last_digest or live_table() != reconcile._live:
         with open(LOCK_FILE + ".nft", "w") as f:
             f.write(text)
         subprocess.run(["nft", "-f", LOCK_FILE + ".nft"], check=True)
-        reconcile._last_digest = digest
+        reconcile._last_digest, reconcile._live = digest, live_table() or ""    # 读不回来记成 ""，下一轮必定重建
     return len(model)
 
 
-reconcile._last_digest = None
+reconcile._last_digest = reconcile._live = None
 
 
 def acquire_lock():

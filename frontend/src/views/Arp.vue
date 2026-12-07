@@ -163,6 +163,7 @@ async function loadStats() {
     </div>
 
     <div class="card" v-if="tab === 'mode'" id="mode">
+      <p style="font-size: 13px; color: var(--text-secondary); margin: 0 0 12px;">被动学习：新网卡先监听 4 小时，再开始过滤。静态映射：写进映射表的 VM 要写全它的每个 IP，漏掉的基本不通。</p>
       <div v-if="loading" style="text-align: center; padding: 40px;"><div class="spinner" style="margin: 0 auto;"></div></div>
       <div v-else class="table-container">
         <table>
