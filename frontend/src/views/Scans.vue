@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, computed } from 'vue'
 import { scansApi, hostsApi } from '../api'
-import { formatTime } from '../time'
+import { formatTime, parseUtcDate } from '../time'
 
 const scans = ref<any[]>([])
 const hosts = ref<any[]>([])
@@ -99,8 +99,8 @@ async function stopScan(scanId: number) {
 
 function duration(scan: any) {
   if (!scan.started_at) return '-'
-  const end = scan.completed_at ? new Date(scan.completed_at).getTime() : Date.now()
-  const diff = Math.floor((end - new Date(scan.started_at).getTime()) / 1000)
+  const end = scan.completed_at ? parseUtcDate(scan.completed_at).getTime() : Date.now()
+  const diff = Math.floor((end - parseUtcDate(scan.started_at).getTime()) / 1000)
   if (diff < 60) return `${diff}秒`
   return `${Math.floor(diff/60)}分${diff%60}秒`
 }
@@ -148,7 +148,7 @@ function getPageNumbers() {
       </div>
       <div v-else>
         <div class="table-container">
-          <table>
+          <table style="word-break: keep-all;">
             <thead>
               <tr>
                 <th>ID</th>
@@ -182,6 +182,7 @@ function getPageNumbers() {
                       <button class="btn btn-sm btn-danger" @click="stopScan(s.id)" title="停止扫描">停止</button>
                     </template>
                   </div>
+                  <div v-if="s.error" class="scan-error" :class="{ failed: s.status === 'failed' }">{{ s.error }}</div>
                 </td>
                 <td>{{ s.total_vms || '-' }}</td>
                 <td>{{ s.ga_count || '-' }}</td>
@@ -235,6 +236,19 @@ function getPageNumbers() {
 </template>
 
 <style scoped>
+.scan-error {
+  margin-top: 4px;
+  font-size: 13px;
+  line-height: 1.4;
+  min-width: 160px;
+  max-width: 320px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+}
+.scan-error.failed {
+  color: var(--red);
+}
 .pagination {
   display: flex;
   align-items: center;

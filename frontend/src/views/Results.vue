@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, computed } from 'vue'
+import { ref, onMounted, onUnmounted, computed } from 'vue'
 import { resultsApi, hostsApi } from '../api'
 import { formatTime } from '../time'
 import axios from 'axios'
@@ -13,7 +13,7 @@ const currentPage = ref(1)
 const filterHost = ref<number | null>(null)
 const filterStatus = ref('')
 const needsDiskTotal = ref(0)
-const scanningVmid = ref<string | null>(null)
+const scanningId = ref<number | null>(null)
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 const hostMap = computed(() => {
   const map: Record<number, string> = {}
@@ -23,12 +23,17 @@ const hostMap = computed(() => {
 const pageOptions = [10, 20, 50, 100]
 
 onMounted(async () => {
+  window.addEventListener('keydown', onEscape)
   try {
     const h = await hostsApi.list()
     if (h.ok) hosts.value = h.data
   } catch {}
   await loadResults()
   loadNeedsDiskCount()
+})
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', onEscape)
 })
 
 async function loadNeedsDiskCount() {
@@ -100,13 +105,31 @@ const EVIDENCE_FIXED: Record<string, { label: string; desc: string }> = {
   zabbly_incus: { label: 'zabbly 软件源', desc: '配置了 zabbly 的 Incus 安装源——专门用于装 Incus 切鸡' },
   api_8443: { label: 'Incus 管理端口', desc: 'incusd 进程正在监听 8443 管理端口' },
   vm_stopped: { label: '已关机', desc: '检测时该 VM 处于关机状态，未执行检测' },
+  podman_split: { label: 'Podman 批量容器', desc: 'Podman 运行多个容器并有 sing-box / xray 代理核心，且有批量开实例的特征：同一镜像 ≥3 个容器，或 ≥2 个容器开放 SSH(22) 端口——用容器切小鸡出售。磁盘检查看不到端口，只看同一镜像的数量' },
+  panel_run: { label: '分销面板运营痕迹', desc: '配置文件里有 NarwhalCloud 平台对接地址（hosting.fuckip.me）或 agent 安装源（narwhal-cloud/runman-agent），或系统服务里出现 narwhalcloud / fuckip——在分销平台上出售本机' },
+  runman: { label: 'Runman 分销程序', desc: '发现 NarwhalCloud（fuckip.me）节点程序 runman-agent 的专有痕迹（程序、配置、数据目录、系统服务、运行中的实例、rmbr0 网桥或 runman 防火墙表）——把本机切成容器出售。明细里 platform token set 表示已接入平台；只剩 /var/lib/runman-agent 说明装过、已卸载' },
+  narwhal_agent: { label: 'NarwhalCloud 分销程序', desc: '发现 NarwhalCloud（fuckip.me）旧版节点程序 narwhal-agent 的专有痕迹（程序目录、数据目录、系统服务、进程、narwhal-net 网桥，或它留下的 podman / Incus / KVM 配置与镜像）——把本机切开出售' },
+  no_guest_agent: { label: '没有可用的 Guest Agent', desc: 'VM 正在运行，但没有安装或启用 qemu-guest-agent，无法进入 VM 检查' },
+  check_incomplete: { label: '没有查完', desc: 'VM 内的检查超时（文件太多或系统太忙），已查的部分没有发现，不能确认没有问题' },
+  ga_exec_disabled: { label: '无法在 VM 内执行检查', desc: 'Guest Agent 在线，但执行命令被禁用、超时，或 VM 内没有 bash（如 Windows）' },
 }
 
 interface EvidenceItem { raw: string; label: string; desc: string; items?: string[] }
 
-// 把后端证据串转成中文条目列表。
-// 格式: "svc:8 hist:1 net:1##svc=名1|名2##hist=命令##net=连接"
-// '##' 后是明细段（检测脚本 v6 起上报），旧数据无明细段则只显示数量
+const FARM_PLACE: Record<string, string> = {
+  container: '容器', process: '进程', compose: '编排文件', files: '程序文件',
+}
+
+function farmItem(raw: string): string {
+  const i = raw.indexOf(' ')
+  if (i <= 0) return raw
+  const name = raw.slice(0, i)
+  const places = raw.slice(i + 1).split('/').map(s => s.trim()).filter(Boolean).map(p => FARM_PLACE[p] || p)
+  return places.length ? `${name}（${places.join('、')}）` : name
+}
+
+// 格式: "farm:2 runman ##farm=honeygain container/compose##runman=/etc/runman-agent"
+// '##' 后是明细；计数代码和固定代码都可以带明细
 function evidenceItems(e: string | null | undefined): EvidenceItem[] {
   const parts = (e || '').split('##')
   const head = (parts.shift() || '').trim()
@@ -119,29 +142,71 @@ function evidenceItems(e: string | null | undefined): EvidenceItem[] {
     const vals = sec.slice(i + 1).split(',').map(s => s.trim()).filter(Boolean)
     detailMap[key] = [...(detailMap[key] || []), ...vals]
   }
-  return head.split(/\s+/).map((t): EvidenceItem => {
-    const m = t.match(/^(svc|hist|net):(\d+)$/)
+  return head.split(/\s+/).filter(Boolean).map((t): EvidenceItem => {
+    const m = t.match(/^(svc|hist|net|jeeyio|panel_hist|farm):(\d+)$/)
     if (m) {
       const n = Number(m[2])
-      const items = detailMap[m[1]]
+      let items = detailMap[m[1]]
+      if (m[1] === 'farm' && items) items = items.map(farmItem)
       if (m[1] === 'svc') return { raw: t, label: `可疑系统服务 × ${n}`, desc: `在 /etc/systemd/system/ 下发现 ${n} 个名称含 incus / shlii / nodehatch 的服务文件——安装了切鸡或机场相关服务`, items }
-      if (m[1] === 'hist') return { raw: t, label: `可疑命令历史 × ${n}`, desc: `bash 历史中有 ${n} 条与 shlii.io / incushlii / nodehatch 相关的命令——执行过安装或管理操作`, items }
+      if (m[1] === 'hist') return { raw: t, label: `可疑命令历史 × ${n}`, desc: `命令历史（root 与各用户）中有 ${n} 条安装或运行 shlii.io / incushlii / nodehatch / jeeyio 相关程序的命令——装过或用过的证据。只是测连通、打开网页或查看的命令不计入；命令里的令牌和密码已遮盖`, items }
+      if (m[1] === 'jeeyio') return { raw: t, label: `jeeyio 域名引用 × ${n}`, desc: `进程或配置文件中有 ${n} 处 jeeyio.com / jeeyio.net。只按域名匹配，不看 IP；日志、访问记录和命令历史不计入`, items }
+      if (m[1] === 'panel_hist') return { raw: t, label: `分销面板命令历史 × ${n}`, desc: `命令历史中有 ${n} 条安装或操作 NarwhalCloud agent 的命令——装过的证据。只是测连通或打开网页的命令不计入；命令里的令牌和密码已遮盖`, items }
+      if (m[1] === 'farm') return { raw: t, label: `卖流量程序 × ${n}`, desc: `发现 ${n} 种出售本机带宽的程序，把 VM 的流量卖给代理网络。只记录程序名和发现位置`, items }
       return { raw: t, label: `可疑网络连接 × ${n}`, desc: `当前有 ${n} 条由可疑进程发起的网络连接——切鸡 / 机场程序正在联网运行`, items }
     }
     const fixed = EVIDENCE_FIXED[t]
-    return fixed ? { raw: t, ...fixed } : { raw: t, label: t, desc: '' }
+    return fixed ? { raw: t, ...fixed, items: detailMap[t] } : { raw: t, label: t, desc: '' }
   })
 }
 
 function methodLabel(m: string | null | undefined) {
-  const map: Record<string, string> = { ga: 'GA 内部检测', disk: '磁盘扫描' }
+  const map: Record<string, string> = {
+    ga: 'GA 内部检测', disk: '磁盘扫描', 'ga+disk': 'GA 内部检测 + 磁盘扫描', gone: 'VM 已不在母机上', none: '-',
+  }
   return map[m || ''] || m || '-'
 }
 
-const detailRow = ref<any>(null)
+function historyEvidence(e: string | null | undefined) {
+  const labels = evidenceItems(e).map(t => t.label)
+  return labels.length ? labels.join('、') : '-'
+}
 
-const batchScanning = ref(false)
-const batchProgress = ref('')
+const detailRow = ref<any>(null)
+const historyRows = ref<any[]>([])
+const historyState = ref<'loading' | 'ready' | 'error'>('loading')
+let historyReq = 0
+
+function onEscape(e: KeyboardEvent) {
+  if (e.key !== 'Escape' || !detailRow.value) return
+  closeDetail()
+}
+
+function closeDetail() {
+  historyReq++
+  detailRow.value = null
+}
+
+async function openDetail(row: any) {
+  detailRow.value = row
+  historyRows.value = []
+  historyState.value = 'loading'
+  const req = ++historyReq
+  try {
+    const res = await resultsApi.history(row.id)
+    if (req !== historyReq || detailRow.value?.id !== row.id) return
+    if (res.ok) {
+      historyRows.value = res.data || []
+      historyState.value = 'ready'
+    } else {
+      historyState.value = 'error'
+    }
+  } catch {
+    if (req !== historyReq || detailRow.value?.id !== row.id) return
+    historyState.value = 'error'
+  }
+}
+
 const diskResult = ref<{ ok: boolean; text: string } | null>(null)
 const confirmBox = ref<{ title: string; message: string; confirmText: string; action: () => void } | null>(null)
 
@@ -155,63 +220,33 @@ function runConfirm() {
   action?.()
 }
 
-async function batchDiskScan() {
-  let targets: any[] = []
-  try {
-    const res = await resultsApi.list({ status: 'needs_disk_scan', limit: 100 })
-    if (res.ok) targets = res.data || []
-  } catch {}
-  if (targets.length === 0) return
-  askConfirm('批量磁盘扫描',
-    `将对 ${targets.length} 台待检测 VM 逐台执行磁盘扫描。\n每台约几秒到几分钟，期间请勿关闭页面。`,
-    '开始扫描',
-    async () => {
-      batchScanning.value = true
-      diskResult.value = null
-      let ok = 0
-      let fail = 0
-      for (let i = 0; i < targets.length; i++) {
-        const t = targets[i]
-        batchProgress.value = `正在扫描 VM ${t.vmid}（${i + 1}/${targets.length}）`
-        try {
-          await axios.post(`/api/hosts/${t.host_id}/scan-vm`, { vmid: t.vmid })
-          ok++
-        } catch {
-          fail++
-        }
-      }
-      batchScanning.value = false
-      batchProgress.value = ''
-      diskResult.value = { ok: fail === 0, text: fail === 0 ? `批量磁盘扫描完成：成功 ${ok} 台` : `批量磁盘扫描完成：成功 ${ok} 台，失败 ${fail} 台` }
-      await loadResults()
-      loadNeedsDiskCount()
-    })
+function canDiskScan(r: any) {
+  return r.method === 'disk' || ['needs_disk_scan', 'detected', 'confirmed', 'error', 'unknown'].includes(r.status)
 }
 
-async function triggerDiskScan(vmid: string) {
-  const result = results.value.find(r => r.vmid === vmid)
-  const hostId = result?.host_id
+async function triggerDiskScan(row: any) {
+  const hostName = hostMap.value[row.host_id] || `#${row.host_id}`
   askConfirm('磁盘扫描',
-    `确定对 VM ${vmid} 执行磁盘扫描？\n将只读挂载磁盘镜像逐项检查切鸡特征，约几秒到几分钟。`,
+    `确定对 VM ${row.vmid}（${hostName}）执行磁盘扫描？\n只支持已关机的 VM。只读检查磁盘里的文件，不会改动磁盘，约几秒到几分钟。`,
     '开始扫描',
     async () => {
-      scanningVmid.value = vmid
+      scanningId.value = row.id
       diskResult.value = null
       try {
-        if (!hostId) {
+        if (!row.host_id) {
           diskResult.value = { ok: false, text: '未找到主机信息' }
           return
         }
-        const res = await axios.post(`/api/hosts/${hostId}/scan-vm`, { vmid })
+        const res = await axios.post(`/api/hosts/${row.host_id}/scan-vm`, { vmid: row.vmid })
         if (res.data.ok) {
-          diskResult.value = { ok: true, text: `VM ${vmid} 磁盘扫描完成，结果已更新` }
+          diskResult.value = { ok: true, text: res.data.message }
         } else {
           diskResult.value = { ok: false, text: res.data.error || '扫描失败' }
         }
       } catch (e: any) {
         diskResult.value = { ok: false, text: e.response?.data?.error || '请求失败' }
       } finally {
-        scanningVmid.value = null
+        scanningId.value = null
         await loadResults()
         loadNeedsDiskCount()
       }
@@ -258,19 +293,11 @@ function getPageNumbers() {
       </div>
     </div>
 
-    <!-- 无 Guest Agent 提示条 -->
+    <!-- 无法进入 VM 检查时的提示 -->
     <div v-if="needsDiskTotal > 0" class="card" style="margin-bottom: 16px; background: rgba(255,149,0,0.04); border: 1px solid rgba(255,149,0,0.15);">
-      <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
-        <span style="font-size: 24px;">💾</span>
-        <div style="flex: 1; min-width: 200px;">
-          <div style="font-weight: 600;">{{ needsDiskTotal }} 个 VM 未安装 Guest Agent</div>
-          <div style="font-size: 13px; color: var(--text-secondary); margin-top: 2px;">
-            {{ batchScanning ? batchProgress : '这些 VM 无法通过 GA 检测，可逐台或批量执行磁盘扫描' }}
-          </div>
-        </div>
-        <button class="btn btn-primary" @click="batchDiskScan" :disabled="batchScanning">
-          {{ batchScanning ? '批量扫描中...' : '批量磁盘扫描' }}
-        </button>
+      <div style="font-weight: 600;">{{ needsDiskTotal }} 台 VM 没能查清</div>
+      <div style="font-size: 13px; color: var(--text-secondary); margin-top: 2px;">
+        VM 正在运行，但没有启用 Guest Agent、禁止执行命令、系统不支持（如 Windows），或检查超时。启用 Guest Agent 后重新扫描；关机后可在下方逐台磁盘扫描。
       </div>
     </div>
 
@@ -291,7 +318,7 @@ function getPageNumbers() {
       </div>
       <div v-else>
         <div class="table-container">
-          <table>
+          <table style="word-break: keep-all;">
             <thead>
               <tr>
                 <th>VM ID</th>
@@ -306,25 +333,24 @@ function getPageNumbers() {
             </thead>
             <tbody>
               <tr v-for="r in results" :key="r.id">
-                <td style="font-weight: 600;">VM {{ r.vmid }}</td>
+                <td style="font-weight: 600; white-space: nowrap;">VM {{ r.vmid }}</td>
                 <td>{{ hostMap[r.host_id] || `#${r.host_id}` }}</td>
                 <td><span :class="['badge', statusBadge(r.status)]">{{ statusLabel(r.status) }}</span></td>
-                <td><code style="font-size: 12px;">{{ r.method || '-' }}</code></td>
+                <td style="font-size: 13px;">{{ methodLabel(r.method) }}</td>
                 <td style="font-size: 13px; max-width: 300px;">
-                  <div v-if="evidenceItems(r.evidence).length" style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center;">
+                  <div style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center;">
                     <span v-for="t in evidenceItems(r.evidence)" :key="t.raw" class="evidence-tag">{{ t.label }}</span>
-                    <button class="btn btn-sm btn-secondary" @click="detailRow = r">详情</button>
+                    <button class="btn btn-sm btn-secondary" @click="openDetail(r)">详情</button>
                   </div>
-                  <span v-else style="color: var(--text-tertiary);">-</span>
                 </td>
                 <td style="font-size: 13px; color: var(--text-secondary);">{{ formatTime(r.first_seen) }}</td>
                 <td style="font-size: 13px; color: var(--text-secondary);">{{ formatTime(r.last_seen) }}</td>
                 <td>
-                  <button v-if="r.status === 'needs_disk_scan'"
+                  <button v-if="canDiskScan(r)"
                     class="btn btn-sm btn-secondary"
-                    @click="triggerDiskScan(r.vmid)"
-                    :disabled="scanningVmid === r.vmid">
-                    {{ scanningVmid === r.vmid ? '扫描中...' : '磁盘扫描' }}
+                    @click="triggerDiskScan(r)"
+                    :disabled="scanningId === r.id">
+                    {{ scanningId === r.id ? '扫描中...' : '磁盘扫描' }}
                   </button>
                 </td>
               </tr>
@@ -381,9 +407,9 @@ function getPageNumbers() {
     </div>
 
     <!-- 检测详情弹窗 -->
-    <div v-if="detailRow" class="modal-overlay" @click.self="detailRow = null">
-      <div class="modal" style="max-width: 560px;">
-        <div class="modal-header">VM {{ detailRow.vmid }} 检测详情</div>
+    <div v-if="detailRow" class="modal-overlay" @click.self="closeDetail">
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="result-detail-title" style="max-width: 560px;">
+        <div class="modal-header" id="result-detail-title">VM {{ detailRow.vmid }} 检测详情</div>
         <div class="modal-body">
           <div style="display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 14px; font-size: 13px; color: var(--text-secondary);">
             <span>状态：<b style="color: var(--text);">{{ statusLabel(detailRow.status) }}</b></span>
@@ -403,10 +429,22 @@ function getPageNumbers() {
               </ul>
             </div>
           </div>
-          <p v-else style="color: var(--text-secondary); font-size: 14px; margin: 0;">没有命中任何切鸡特征。</p>
+          <p v-else style="color: var(--text-secondary); font-size: 14px; margin: 0;">没有发现滥用特征。</p>
+          <div style="margin-top: 16px;">
+            <div style="font-weight: 600; font-size: 14px; margin-bottom: 8px;">变化记录</div>
+            <p v-if="historyState === 'loading'" style="color: var(--text-secondary); font-size: 13px; margin: 0;">加载中...</p>
+            <p v-else-if="historyState === 'error'" style="color: var(--red); font-size: 13px; margin: 0;">变化记录加载失败</p>
+            <p v-else-if="historyRows.length === 0" style="color: var(--text-secondary); font-size: 13px; margin: 0;">暂无变化记录</p>
+            <div v-else>
+              <div v-for="h in historyRows" :key="h.id" style="padding: 8px 0; border-top: 1px solid var(--border); font-size: 13px; line-height: 1.6;">
+                <div>{{ formatTime(h.created_at) }} · {{ statusLabel(h.status) }} · {{ methodLabel(h.method) }}</div>
+                <div style="color: var(--text-secondary);">{{ historyEvidence(h.evidence) }}</div>
+              </div>
+            </div>
+          </div>
         </div>
         <div class="modal-footer">
-          <button class="btn btn-secondary" @click="detailRow = null">关闭</button>
+          <button class="btn btn-secondary" @click="closeDetail">关闭</button>
         </div>
       </div>
     </div>

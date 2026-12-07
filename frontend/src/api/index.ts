@@ -20,10 +20,18 @@ export const scansApi = {
   stop: (id: number) => api.post(`/scans/${id}/stop`).then(r => r.data),
 }
 
+export const schedulesApi = {
+  list: () => api.get('/schedules').then(r => r.data),
+  create: (data: { host_id: number | null; cron_expr: string }) => api.post('/schedules', data).then(r => r.data),
+  update: (id: number, data: { enabled: boolean }) => api.put(`/schedules/${id}`, data).then(r => r.data),
+  delete: (id: number) => api.delete(`/schedules/${id}`).then(r => r.data),
+}
+
 export const resultsApi = {
   list: (params?: { host_id?: number; status?: string; limit?: number; offset?: number }) =>
     api.get('/results', { params }).then(r => r.data),
   stats: () => api.get('/results/stats').then(r => r.data),
+  history: (id: number) => api.get(`/results/${id}/history`).then(r => r.data),
 }
 
 export const notificationsApi = {

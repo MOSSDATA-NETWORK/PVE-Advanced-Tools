@@ -24,9 +24,10 @@ const navGroups: NavGroup[] = [
     ],
   },
   {
-    name: 'detect', label: '切鸡检测', icon: 'scans',
+    name: 'detect', label: '滥用检测', icon: 'scans',
     children: [
       { label: '扫描任务', path: '/scans' },
+      { label: '定时扫描', path: '/schedules' },
       { label: '检测结果', path: '/results' },
       { label: '特征库管理', path: '/signatures' },
     ],
@@ -91,7 +92,7 @@ const activeGroup = computed(() => {
   const p = route.path
   if (p === '/') return 'dashboard'
   if (p.startsWith('/hosts') || p.startsWith('/jobs')) return 'hosts'
-  if (p.startsWith('/scans') || p.startsWith('/results') || p.startsWith('/signatures')) return 'detect'
+  if (p.startsWith('/scans') || p.startsWith('/schedules') || p.startsWith('/results') || p.startsWith('/signatures')) return 'detect'
   for (const g of navGroups) {
     if (g.children && p.startsWith('/' + g.name)) return g.name
   }

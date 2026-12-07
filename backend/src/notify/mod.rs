@@ -25,6 +25,8 @@ pub async fn test_wecom(config_str: &str) -> Result<String, String> {
 }
 
 pub async fn send_telegram(bot_token: &str, chat_id: &str, text: &str) -> Result<String, String> {
+    // 粘贴带入的首尾空白会导致 Telegram 返回 404
+    let (bot_token, chat_id) = (bot_token.trim(), chat_id.trim());
     let url = format!("https://api.telegram.org/bot{}/sendMessage", bot_token);
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
@@ -38,12 +40,15 @@ pub async fn send_telegram(bot_token: &str, chat_id: &str, text: &str) -> Result
         }))
         .send()
         .await
-        .map_err(|e| format!("请求失败: {}", e))?;
+        .map_err(|e| format!("请求失败: {}", e.without_url()))?; // 地址里有 bot token
 
-    if resp.status().is_success() {
+    let status = resp.status();
+    if status.is_success() {
         Ok("发送成功".to_string())
     } else {
-        Err(format!("HTTP {}", resp.status()))
+        // 附上 Telegram 返回的原因（404 多为 token 错误或已被收回）
+        let reason = resp.text().await.unwrap_or_default();
+        Err(format!("HTTP {} {}", status, reason.chars().take(120).collect::<String>()))
     }
 }
 
@@ -59,7 +64,7 @@ pub async fn send_wecom(webhook: &str, text: &str) -> Result<String, String> {
         }))
         .send()
         .await
-        .map_err(|e| format!("请求失败: {}", e))?;
+        .map_err(|e| format!("请求失败: {}", e.without_url()))?; // 地址里有密钥
 
     if resp.status().is_success() {
         Ok("发送成功".to_string())
@@ -68,77 +73,32 @@ pub async fn send_wecom(webhook: &str, text: &str) -> Result<String, String> {
     }
 }
 
-pub async fn send_all(pool: &SqlitePool, master_key: &[u8], status: &str, host_name: &str, vmid: &str, evidence: &str) {
-    let notifications = match crate::db::list_notifications(pool).await {
-        Ok(n) => n,
-        Err(e) => {
-            tracing::error!("Failed to load notifications: {}", e);
-            return;
+/// 一条消息最多列出的 VM 数：企业微信单条上限 4096 字节，每台 VM 最多约 130 字节
+const MAX_VMS: usize = 25;
+
+/// 检测结果变化通知：每种变化一条消息。首次扫描可能一次发现几十台，逐台发送会刷屏并触发限流
+pub async fn send_events(pool: &SqlitePool, master_key: &[u8], host_name: &str, events: &[crate::detect::Event]) {
+    for (status, label) in [("detected", "🚨 滥用检测 [新发现]"), ("cleaned", "✅ 滥用检测 [不再发现]")] {
+        let vms: Vec<&str> = events.iter().filter(|e| e.status == status).map(|e| e.text.as_str()).collect();
+        if vms.is_empty() { continue; }
+        let mut message = format!("主机: {}\n{}", host_name.replace(['<', '>', '&'], " "), vms[..vms.len().min(MAX_VMS)].join("\n"));
+        if vms.len() > MAX_VMS {
+            message.push_str(&format!("\n另有 {} 台，见检测结果页", vms.len() - MAX_VMS));
         }
-    };
-
-    let (emoji, label) = match status {
-        "detected" => ("🚨", "新发现"),
-        "confirmed" => ("⚠️", "持续存在"),
-        "cleaned" => ("✅", "已清除"),
-        _ => ("❓", "未知"),
-    };
-
-    for n in &notifications {
-        if !n.enabled { continue; }
-
-        // Check notify level
-        match n.notify_level.as_str() {
-            "detected_only" if status != "detected" => continue,
-            "detected_and_cleaned" if status == "confirmed" => continue,
-            "detected_and_confirmed" if status == "cleaned" => continue,
-            _ => {}
-        }
-
-        // 解密配置
-        let config = match crate::crypto::decrypt(&n.config_encrypted, master_key) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!("Notification config decrypt failed: {}", e);
-                continue;
-            }
-        };
-
-        let result = match n.r#type.as_str() {
-            "telegram" => {
-                let msg = format!(
-                    "<b>{} 切鸡检测 [{}]</b>\n宿主机: <code>{}</code>\nVM: <code>{}</code>\n证据: <code>{}</code>\n时间: {}",
-                    emoji, label, host_name, vmid, evidence, chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
-                );
-                if let Ok(cfg) = serde_json::from_str::<TelegramConfig>(&config) {
-                    send_telegram(&cfg.bot_token, &cfg.chat_id, &msg).await
-                } else {
-                    Err("Telegram 配置解析失败".to_string())
-                }
-            }
-            "wecom" => {
-                let msg = format!(
-                    "## {} 切鸡检测 [{}]\n- **宿主机**: {}\n- **VM**: {}\n- **证据**: {}\n- **时间**: {}",
-                    emoji, label, host_name, vmid, evidence, chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
-                );
-                if let Ok(cfg) = serde_json::from_str::<WecomConfig>(&config) {
-                    send_wecom(&cfg.webhook, &msg).await
-                } else {
-                    Err("企业微信配置解析失败".to_string())
-                }
-            }
-            _ => continue,
-        };
-
-        if let Err(e) = result {
-            tracing::warn!("Notification send failed ({}): {}", n.r#type, e);
-        }
+        deliver(pool, master_key, &format!("{} {} 台", label, vms.len()), &message, |level| {
+            status == "detected" || !matches!(level, "detected_only" | "detected_and_confirmed")
+        }).await;
     }
 }
 
 /// 通用告警通知（M7 巡检告警用，与检测告警共用渠道配置）
 /// 返回成功送达的渠道数（0 = 无渠道或全部失败）
 pub async fn send_alert(pool: &SqlitePool, master_key: &[u8], title: &str, message: &str) -> usize {
+    deliver(pool, master_key, &format!("🛎 {}", title), message, |_| true).await
+}
+
+/// 发送到所有启用且通知级别符合的渠道，返回成功送达的渠道数
+async fn deliver(pool: &SqlitePool, master_key: &[u8], title: &str, message: &str, wanted: impl Fn(&str) -> bool) -> usize {
     let notifications = match crate::db::list_notifications(pool).await {
         Ok(n) => n,
         Err(e) => {
@@ -149,7 +109,7 @@ pub async fn send_alert(pool: &SqlitePool, master_key: &[u8], title: &str, messa
 
     let mut sent = 0usize;
     for n in &notifications {
-        if !n.enabled { continue; }
+        if !n.enabled || !wanted(&n.notify_level) { continue; }
 
         let config = match crate::crypto::decrypt(&n.config_encrypted, master_key) {
             Ok(c) => c,
@@ -162,7 +122,7 @@ pub async fn send_alert(pool: &SqlitePool, master_key: &[u8], title: &str, messa
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
         let result = match n.r#type.as_str() {
             "telegram" => {
-                let msg = format!("<b>🛎 {}</b>\n{}\n时间: {}", title, message, now);
+                let msg = format!("<b>{}</b>\n{}\n时间: {}", title, message, now);
                 if let Ok(cfg) = serde_json::from_str::<TelegramConfig>(&config) {
                     send_telegram(&cfg.bot_token, &cfg.chat_id, &msg).await
                 } else {
@@ -170,7 +130,7 @@ pub async fn send_alert(pool: &SqlitePool, master_key: &[u8], title: &str, messa
                 }
             }
             "wecom" => {
-                let msg = format!("## 🛎 {}\n{}\n- **时间**: {}", title, message, now);
+                let msg = format!("## {}\n{}\n- **时间**: {}", title, message, now);
                 if let Ok(cfg) = serde_json::from_str::<WecomConfig>(&config) {
                     send_wecom(&cfg.webhook, &msg).await
                 } else {

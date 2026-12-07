@@ -1,4 +1,4 @@
-use axum::{extract::{Query, State}, Json};
+use axum::{extract::{Path, Query, State}, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -29,6 +29,13 @@ pub async fn list(State(state): State<Arc<AppState>>, Query(params): Query<ListP
             "offset": offset,
         })),
         (Err(e), _) | (_, Err(e)) => Json(json!({"ok": false, "error": e.to_string()})),
+    }
+}
+
+pub async fn history(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> Json<Value> {
+    match db::list_result_history(&state.db, id).await {
+        Ok(rows) => Json(json!({"ok": true, "data": rows})),
+        Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
     }
 }
 

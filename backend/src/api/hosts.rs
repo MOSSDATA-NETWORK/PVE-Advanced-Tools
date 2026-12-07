@@ -266,46 +266,44 @@ pub async fn scan_vm(State(state): State<Arc<AppState>>, jar: CookieJar, Path(id
         Err(e) => return Json(json!({"ok": false, "error": e.to_string()})),
     };
 
-    // 单 VM 磁盘扫描（指纹固定连接）；磁盘扫描独占 /dev/nbd，加主机锁防并发互踩
+    // 同一台主机一次只扫一块盘
     let lock = state.job_locks.get(id);
     let _guard = lock.lock().await;
-    match crate::deploy::run_remote_scan(&host.host, host.port as u16, &host.username, &auth, Some(&body.vmid), Some(&state.known_hosts_path)).await {
-        Ok(output) => {
-            // 解析结果并更新数据库
-            tracing::info!("scan_vm {} raw output ({} bytes): {}", body.vmid, output.len(), output.chars().take(500).collect::<String>());
-            match serde_json::from_str::<serde_json::Value>(&output) {
-                Ok(result) => {
-                    let empty = vec![];
-                    let results = result.get("results").and_then(|r| r.as_array()).unwrap_or(&empty);
-                    tracing::info!("scan_vm {} parsed {} results", body.vmid, results.len());
-                    for r in results {
-                        let vmid = r.get("vmid").and_then(|v| v.as_str()).unwrap_or("");
-                        // 防串任务：远端返回的 vmid 必须与请求一致
-                        if vmid != body.vmid {
-                            tracing::warn!("scan_vm vmid 不匹配: 请求 {} 返回 {}，丢弃", body.vmid, vmid);
-                            continue;
-                        }
-                        let status = r.get("status").and_then(|v| v.as_str()).unwrap_or("unknown");
-                        let method = r.get("method").and_then(|v| v.as_str()).unwrap_or("");
-                        let evidence = r.get("evidence").and_then(|v| v.as_str()).unwrap_or("");
+    let output = match crate::deploy::run_disk_scan(&host.host, host.port as u16, &host.username, &auth, &body.vmid, Some(&state.known_hosts_path)).await {
+        Ok(o) => o,
+        Err(e) => return Json(json!({"ok": false, "error": format!("扫描失败: {}", e)})),
+    };
+    crate::audit::log(&state.db, &actor, "host.scan_vm", Some("host"), Some(id),
+        Some(&format!("vmid={}", body.vmid)), None).await;
+    let result = crate::detect::parse_output(&output).ok()
+        .and_then(|o| o.results.into_iter().find(|r| r.vmid == body.vmid));
+    let Some(result) = result else {
+        return Json(json!({"ok": false, "error": "扫描超时或中断，没有得到结果"}));
+    };
+    // 没查成时不改动已保存的结果
+    if result.status == "error" {
+        return Json(json!({"ok": false, "error": disk_error(&result.evidence)}));
+    }
+    match crate::detect::apply_result(&state.db, 0, id, &result).await {
+        Ok((Some(_), _)) => Json(json!({"ok": true, "message": format!("VM {} 磁盘扫描完成，结果已更新", body.vmid)})),
+        Ok((None, _)) => Json(json!({"ok": true, "message": format!("VM {} 的磁盘里没有发现。原来的结果是在运行中的 VM 里查到的，开机后重新扫描才会更新", body.vmid)})),
+        Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
+    }
+}
 
-                        let db_status = if status == "detected" { "detected" }
-                            else if status == "clean" { "clean" }
-                            else if status == "needs_disk_scan" { "needs_disk_scan" }
-                            else { "unknown" };
-
-                        if let Err(e) = db::upsert_result(&state.db, 0, id, vmid, db_status, method, evidence).await {
-                            tracing::error!("scan_vm upsert failed: {}", e);
-                        }
-                    }
-                }
-                Err(e) => tracing::error!("scan_vm {} parse failed: {}, raw: {}", body.vmid, e, output),
-            }
-            crate::audit::log(&state.db, &actor, "host.scan_vm", Some("host"), Some(id),
-                Some(&format!("vmid={}", body.vmid)), None).await;
-            Json(json!({"ok": true, "message": format!("VM {} 磁盘扫描完成", body.vmid)}))
-        }
-        Err(e) => Json(json!({"ok": false, "error": format!("扫描失败: {}", e)})),
+/// 磁盘扫描没查成的原因
+fn disk_error(code: &str) -> &'static str {
+    match code {
+        "no_config" => "主机上没有这台 VM",
+        "vm_not_stopped" => "只能扫描已关机的 VM 的磁盘",
+        "vm_locked" => "VM 正在备份、迁移或处于其他锁定状态，请稍后再试",
+        "vm_started" => "扫描期间 VM 开机了，结果已作废",
+        "host_busy" => "主机负载高或可用内存不足 2 GB，请稍后再试",
+        "no_disk" => "VM 没有磁盘",
+        "disk_unavailable" => "读不到 VM 的磁盘：LVM 卷在关机后未激活，或不支持这种存储",
+        "no_linux_root" => "没有找到 Linux 系统：可能是 Windows、加密磁盘或不支持的文件系统",
+        "check_incomplete" => "没有发现，但有目录没查完或没能挂载，不能确认没有问题",
+        _ => "扫描失败：主机上无法启动用于检查的临时虚拟机",
     }
 }
 

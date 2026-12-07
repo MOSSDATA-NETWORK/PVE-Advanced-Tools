@@ -159,6 +159,7 @@ async fn ssh_exec_impl(host: &str, port: u16, user: &str, auth: &SshAuth, cmd: &
         "-p".to_string(), port.to_string(),
     ]);
 
+    let _key_guard; // 私钥文件要保留到命令结束
     match auth {
         SshAuth::Password(pass) => {
             // 密码模式：不用 BatchMode（会禁用密码认证）
@@ -185,9 +186,10 @@ async fn ssh_exec_impl(host: &str, port: u16, user: &str, auth: &SshAuth, cmd: &
             // 密钥模式：可以用 BatchMode
             args.push("-o".to_string());
             args.push("BatchMode=yes".to_string());
-            let key_guard = TempFileGuard::write(key, "ssh-key").await?;
+            let guard = TempFileGuard::write(key, "ssh-key").await?;
             args.push("-i".to_string());
-            args.push(key_guard.0.clone());
+            args.push(guard.0.clone());
+            _key_guard = guard;
         }
         SshAuth::None => {
             args.push("-o".to_string());
@@ -217,6 +219,7 @@ async fn scp_upload(host: &str, port: u16, user: &str, auth: &SshAuth, local_pat
         "-P".to_string(), port.to_string(),
     ]);
 
+    let _key_guard; // 私钥文件要保留到命令结束
     match auth {
         SshAuth::Password(pass) => {
             let pass_guard = TempFileGuard::write(pass, "ssh-pass").await?;
@@ -236,9 +239,10 @@ async fn scp_upload(host: &str, port: u16, user: &str, auth: &SshAuth, local_pat
             return Ok(());
         }
         SshAuth::KeyContent(key) => {
-            let key_guard = TempFileGuard::write(key, "ssh-key").await?;
+            let guard = TempFileGuard::write(key, "ssh-key").await?;
             base_args.push("-i".to_string());
-            base_args.push(key_guard.0.clone());
+            base_args.push(guard.0.clone());
+            _key_guard = guard;
         }
         SshAuth::None => {}
     }
@@ -262,14 +266,13 @@ pub async fn deploy_script_kh(host: &str, port: u16, user: &str, auth: &SshAuth,
     let tmp_path = format!("/tmp/chicken-check-{}.sh", uuid::Uuid::new_v4());
     tokio::fs::write(&tmp_path, SCRIPT_CONTENT).await?;
 
-    // 上传
+    // 先传到临时文件再改名：直接覆盖正在运行的脚本，bash 会执行到新旧混杂的内容
     let remote_path = "/usr/local/bin/chicken-check";
-    let r = scp_upload(host, port, user, auth, &tmp_path, remote_path, known_hosts).await;
+    let remote_tmp = format!("{}.{}", remote_path, uuid::Uuid::new_v4());
+    let r = scp_upload(host, port, user, auth, &tmp_path, &remote_tmp, known_hosts).await;
     let _ = tokio::fs::remove_file(&tmp_path).await;
     r?;
-
-    // 设置执行权限
-    ssh_exec_kh(host, port, user, auth, &format!("chmod +x {}", remote_path), known_hosts).await?;
+    ssh_exec_kh(host, port, user, auth, &format!("chmod 755 {0} && mv -f {0} {1} || {{ rm -f {0}; exit 1; }}", remote_tmp, remote_path), known_hosts).await?;
 
     // 验证安装
     let result = ssh_exec_kh(host, port, user, auth, "chicken-check --check-agent", known_hosts).await?;
@@ -282,18 +285,19 @@ pub async fn deploy_script_kh(host: &str, port: u16, user: &str, auth: &SshAuth,
     Ok(())
 }
 
-/// 远程执行检测（可选指纹固定）
-pub async fn run_remote_scan(host: &str, port: u16, user: &str, auth: &SshAuth, vmid: Option<&str>, known_hosts: Option<&str>) -> anyhow::Result<String> {
-    let cmd = match vmid {
-        // 单台扫描由「磁盘扫描」按钮触发，强制磁盘挂载模式（GA被禁/无GA都能查）
-        Some(id) => {
-            validate_vmid(id)?;
-            format!("chicken-check --vmid {} --disk", id)
-        }
-        None => "chicken-check --all".to_string(),
-    };
-    let result = ssh_exec_kh_tolerant(host, port, user, auth, &cmd, known_hosts).await?;
-    Ok(result)
+/// 主机上不是当前版本的脚本时重新部署
+pub async fn ensure_script(host: &str, port: u16, user: &str, auth: &SshAuth, known_hosts: Option<&str>) -> anyhow::Result<()> {
+    if check_script_version_kh(host, port, user, auth, known_hosts).await.as_deref() != Some(crate::version::SCRIPT_VERSION) {
+        deploy_script_kh(host, port, user, auth, known_hosts).await?;
+    }
+    Ok(())
+}
+
+/// 检查一台已关机 VM 的磁盘
+pub async fn run_disk_scan(host: &str, port: u16, user: &str, auth: &SshAuth, vmid: &str, known_hosts: Option<&str>) -> anyhow::Result<String> {
+    validate_vmid(vmid)?;
+    ensure_script(host, port, user, auth, known_hosts).await?;
+    ssh_exec_kh_tolerant(host, port, user, auth, &format!("timeout -k 15 300 chicken-check --vmid {} --disk", vmid), known_hosts).await
 }
 
 /// 检查远程脚本版本（可选指纹固定）

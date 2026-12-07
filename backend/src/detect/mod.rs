@@ -1,330 +1,264 @@
-use serde::{Deserialize, Serialize};
+//! 滥用检测：在主机上运行检测脚本，与上次结果比对，保存并通知变化
+use serde::Deserialize;
+use sqlx::SqlitePool;
 use std::sync::Arc;
-use crate::{AppState, db};
+use std::time::Duration;
+use tokio::time::Instant;
+use crate::{db, deploy, AppState};
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct VmDetectionResult {
+/// 一台主机的扫描时限（脚本在主机繁忙时最多等待 20 分钟）
+const SCAN_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Debug, Deserialize)]
+pub struct ScriptOutput {
+    pub results: Vec<ScriptResult>,
+    /// 没有扫描，或结果不完整
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ScriptResult {
     pub vmid: String,
+    /// SMBIOS UUID，VM 没有时为空串
+    pub uuid: String,
     pub method: String,
     pub status: String,
-    pub evidence: Vec<String>,
+    pub evidence: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct ScriptOutput {
-    results: Vec<ScriptResult>,
+/// 需要通知的变化
+#[derive(Debug, PartialEq)]
+pub struct Event {
+    pub status: &'static str,
+    pub text: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct ScriptResult {
-    vmid: String,
-    method: String,
-    status: String,
-    evidence: Option<String>,
+#[derive(Default)]
+struct Counts {
+    total: i64,
+    ga: i64,
+    found: i64,
+    busy: i64,
 }
 
-/// 运行扫描（通过远程脚本，带超时和进度更新）
+/// 解析脚本输出。连接中断时输出会被截断：保留完整的部分，标记为不完整
+pub fn parse_output(output: &str) -> anyhow::Result<ScriptOutput> {
+    if let Ok(o) = serde_json::from_str(output) {
+        return Ok(o);
+    }
+    let end = output.rfind('}').map_or(0, |i| i + 1);
+    let mut o: ScriptOutput = serde_json::from_str(&format!("{}]}}", &output[..end]))
+        .map_err(|_| anyhow::anyhow!("脚本没有返回有效结果"))?;
+    o.error = Some("incomplete".to_string());
+    Ok(o)
+}
+
+/// 与上次结果比对并保存。返回保存的状态（None = 没有改动）和需要通知的变化
+pub async fn apply_result(pool: &SqlitePool, scan_id: i64, host_id: i64, r: &ScriptResult) -> anyhow::Result<(Option<&'static str>, Vec<Event>)> {
+    let mut events = Vec::new();
+    // 读不到 VM 配置就不知道是哪台 VM
+    if r.evidence == "no_config" {
+        return Ok((None, events));
+    }
+    let mut flagged = db::get_result(pool, host_id, &r.vmid).await?
+        .filter(|p| p.status == "detected" || p.status == "confirmed");
+    // VMID 会被重复使用：UUID 不同就是另一台 VM，原来那台已经不在了
+    if let Some(p) = flagged.as_ref().filter(|p| p.vm_uuid.as_ref().is_some_and(|u| *u != r.uuid)) {
+        events.push(mark_gone(pool, scan_id, host_id, p).await?);
+        flagged = None;
+    }
+    // 旧版本的记录没有 UUID，不能当成同一台 VM
+    let same_vm = flagged.as_ref().is_some_and(|p| p.vm_uuid.is_some());
+    // 磁盘检查看不到进程和网络，不能推翻在运行中的 VM 里查到的结果；磁盘也查到时记为 ga+disk，保留这一点
+    let live = flagged.as_ref().is_some_and(|p| p.method.as_deref().is_some_and(|m| m.starts_with("ga")));
+    let method = if live && r.method == "disk" { "ga+disk" } else { r.method.as_str() };
+
+    let (status, evidence) = match (r.status.as_str(), &flagged) {
+        ("detected", _) if same_vm => ("confirmed", r.evidence.as_str()),
+        ("detected", _) => ("detected", r.evidence.as_str()),
+        ("clean", _) if method == "ga+disk" => return Ok((None, events)),
+        // 保留当时的证据
+        ("clean", Some(p)) if same_vm => ("cleaned", p.evidence.as_deref().unwrap_or("")),
+        ("clean", _) => ("clean", ""),
+        // 没查成不等于没问题：已发现的保持不变。关机或主机繁忙而跳过的不记录
+        ("skipped", _) | (_, Some(_)) => return Ok((None, events)),
+        ("needs_disk_scan", None) => ("needs_disk_scan", r.evidence.as_str()),
+        _ => ("error", r.evidence.as_str()),
+    };
+    db::save_result(pool, scan_id, host_id, &r.vmid, Some(&r.uuid), status, method, evidence).await?;
+    match status {
+        "detected" => events.push(Event { status, text: format!("VM {}：{}", r.vmid, evidence_summary(evidence)) }),
+        "cleaned" => events.push(Event { status, text: format!("VM {}：复查没有发现", r.vmid) }),
+        _ => {}
+    }
+    Ok((Some(status), events))
+}
+
+/// VM 已不在这台主机上（删除、迁移，或 VMID 给了别的 VM）
+async fn mark_gone(pool: &SqlitePool, scan_id: i64, host_id: i64, p: &db::Result) -> anyhow::Result<Event> {
+    let evidence = p.evidence.as_deref().unwrap_or("");
+    db::save_result(pool, scan_id, host_id, &p.vmid, p.vm_uuid.as_deref(), "cleaned", "gone", evidence).await?;
+    Ok(Event { status: "cleaned", text: format!("VM {}：已不在这台主机上", p.vmid) })
+}
+
+/// 保存一台主机的全部结果，变化追加到 events
+pub async fn apply_output(pool: &SqlitePool, scan_id: i64, host_id: i64, out: &ScriptOutput, events: &mut Vec<Event>) -> anyhow::Result<()> {
+    for r in &out.results {
+        events.extend(apply_result(pool, scan_id, host_id, r).await?.1);
+    }
+    // 列表完整时，没出现的 VM 才是真的不在了
+    if out.error.is_none() {
+        for p in db::open_results(pool, host_id).await? {
+            if out.results.iter().any(|r| r.vmid == p.vmid) {
+                continue;
+            }
+            if p.status == "detected" || p.status == "confirmed" {
+                events.push(mark_gone(pool, scan_id, host_id, &p).await?);
+            } else {
+                // 没能查清的 VM 已经不在了，不再列出
+                db::delete_result(pool, p.id).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 通知里的证据：代码，卖流量程序换成程序名。内容来自客户的 VM，只留字母数字和少量符号，不能破坏消息或带链接
+fn evidence_summary(evidence: &str) -> String {
+    let safe: String = evidence.chars().filter(|c| c.is_ascii_alphanumeric() || " _-:,#=".contains(*c)).collect();
+    let mut sections = safe.split("##");
+    let codes = sections.next().unwrap_or("");
+    let farm = sections.find_map(|s| s.strip_prefix("farm=")).unwrap_or("");
+    let programs: Vec<&str> = farm.split(',').filter_map(|s| s.split_whitespace().next()).collect();
+    let text: Vec<String> = codes.split_whitespace()
+        .map(|c| if c.starts_with("farm:") { format!("卖流量程序 {}", programs.join("/")) } else { c.to_string() })
+        .collect();
+    text.join(" ").chars().take(100).collect()
+}
+
+/// 运行扫描
 pub async fn run_scan(state: Arc<AppState>, scan_id: i64, host_id: Option<i64>) -> anyhow::Result<()> {
+    let r = scan_hosts(&state, scan_id, host_id).await;
+    if let Err(e) = &r {
+        let _ = db::fail_scan(&state.db, scan_id, &e.to_string()).await;
+    }
+    r
+}
+
+async fn scan_hosts(state: &AppState, scan_id: i64, host_id: Option<i64>) -> anyhow::Result<()> {
+    db::start_scan(&state.db, scan_id).await?;
     let hosts = match host_id {
         Some(hid) => vec![db::get_host(&state.db, hid).await?],
         None => db::list_hosts(&state.db).await?,
     };
 
-    // 跨主机累加：扫描记录的 VM 总数/统计 = 所有机器相加
-    let mut sum_total = 0i64;
-    let mut sum_ga = 0i64;
-    let mut sum_disk = 0i64;
-    let mut sum_found = 0i64;
-    let mut host_errors: Vec<String> = Vec::new();
-    let mut completed_any = false;
-
-    for host in &hosts {
-        tracing::info!("Scanning host {} ({})", host.name, host.host);
-
-        // 检查 agent 是否已部署
-        if !host.agent_deployed {
-            tracing::warn!("Host {} agent not deployed, skipping", host.name);
-            continue;
-        }
-
-        // 指纹未确认的主机不连接（防中间人）
-        if host.host_key_status.as_deref() != Some("confirmed") {
-            tracing::warn!("Host {} host key not confirmed, skipping", host.name);
-            host_errors.push(format!("{}: 指纹未确认", host.name));
-            continue;
-        }
-
-        // 构建认证方式
-        let auth = match crate::deploy::SshAuth::from_host(
-            host.password_encrypted.as_deref(),
-            host.ssh_key_encrypted.as_deref(),
-            &state.master_key,
-        ) {
-            Ok(a) => a,
+    // 扫描记录的统计 = 所有主机相加
+    let mut sum = Counts::default();
+    let mut problems: Vec<String> = Vec::new();
+    let mut completed = false;
+    for host in hosts.iter().filter(|h| h.agent_deployed) {
+        match scan_host(state, scan_id, host, &mut sum).await {
+            Ok(true) => completed = true,
+            Ok(false) => {
+                tracing::info!("Scan {} stopped by user", scan_id);
+                return Ok(());
+            }
             Err(e) => {
-                host_errors.push(format!("{}: 凭据解密失败({})", host.name, e));
-                continue;
-            }
-        };
-        let kh = Some(state.known_hosts_path.clone());
-
-        // 更新扫描状态为 running
-        let _ = db::update_scan_status(&state.db, scan_id, "running").await;
-        tracing::info!("Scan {} started for host {} ({}:{})", scan_id, host.name, host.host, host.port);
-
-        // 先获取 VM 总数（快速，用于前端进度显示）
-        let vm_count_output = crate::deploy::ssh_exec_kh_tolerant(
-            &host.host, host.port as u16, &host.username, &auth,
-            "qm list | awk 'NR>1' | wc -l",
-            kh.as_deref(),
-        ).await;
-        let vm_total: i64 = vm_count_output
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(0);
-        // 本台主机的进度基数 = 之前主机已累计的量
-        let total_base = sum_total;
-        let ga_base = sum_ga;
-        let disk_base = sum_disk;
-        let found_base = sum_found;
-        if vm_total > 0 {
-            let _ = db::update_scan_progress(&state.db, scan_id, total_base + vm_total, ga_base, disk_base, found_base).await;
-            tracing::info!("Scan {} host {} has {} VMs", scan_id, host.name, vm_total);
-        }
-
-        // 远程执行检测脚本（带超时）+ 实时进度轮询
-        // 脚本每完成一个 VM 会把 "已处理数 已发现数" 写入进度文件，这里每3秒读取一次
-        tracing::info!("Scan {} executing remote script on {}...", scan_id, host.host);
-        let prog_file = format!("/tmp/chicken-progress-{}", scan_id);
-        let scan_cmd = format!("CHICKEN_PROGRESS={} chicken-check --all", prog_file);
-
-        // 扫描任务（独立 clone，避免借用冲突）；完成时置位 done 标志
-        let auth_scan = match crate::deploy::SshAuth::from_host(
-            host.password_encrypted.as_deref(),
-            host.ssh_key_encrypted.as_deref(),
-            &state.master_key,
-        ) {
-            Ok(a) => a,
-            Err(e) => {
-                host_errors.push(format!("{}: 凭据解密失败({})", host.name, e));
-                continue;
-            }
-        };
-        let (h1, p1, u1, cmd1) = (host.host.clone(), host.port as u16, host.username.clone(), scan_cmd.clone());
-        let kh1 = kh.clone();
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let done_scan = done.clone();
-        let scan_task = tokio::spawn(async move {
-            let r = crate::deploy::ssh_exec_kh_tolerant(&h1, p1, &u1, &auth_scan, &cmd1, kh1.as_deref()).await;
-            done_scan.store(true, std::sync::atomic::Ordering::Relaxed);
-            r
-        });
-
-        // 进度轮询任务（vm_total>0 时才启用）：每3秒读一次进度文件
-        let auth_poll = match crate::deploy::SshAuth::from_host(
-            host.password_encrypted.as_deref(),
-            host.ssh_key_encrypted.as_deref(),
-            &state.master_key,
-        ) {
-            Ok(a) => a,
-            Err(e) => {
-                host_errors.push(format!("{}: 凭据解密失败({})", host.name, e));
-                continue;
-            }
-        };
-        let (h2, p2, u2) = (host.host.clone(), host.port as u16, host.username.clone());
-        let kh2 = kh.clone();
-        let db2 = state.db.clone();
-        let total_now = vm_total;
-        let (pb_total, pb_ga, pb_found) = (total_base, ga_base, found_base);
-        let cat_cmd = format!("cat {}", prog_file);
-        let done_poll = done.clone();
-        tokio::spawn(async move {
-            if total_now <= 0 { return; }
-            loop {
-                tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
-                if done_poll.load(std::sync::atomic::Ordering::Relaxed) { break; }
-                if let Ok(prog) = crate::deploy::ssh_exec_kh_tolerant(&h2, p2, &u2, &auth_poll, &cat_cmd, kh2.as_deref()).await {
-                    let mut it = prog.split_whitespace();
-                    if let (Some(n), Some(f)) = (it.next(), it.next()) {
-                        if let (Ok(n), Ok(f)) = (n.parse::<i64>(), f.parse::<i64>()) {
-                            let _ = db::update_scan_progress(&db2, scan_id, pb_total + total_now, pb_ga + n, 0, pb_found + f).await;
-                        }
-                    }
-                }
-            }
-        });
-
-        let output = match tokio::time::timeout(
-            tokio::time::Duration::from_secs(900),
-            scan_task,
-        ).await {
-            Ok(Ok(Ok(o))) => {
-                tracing::info!("Scan {} remote script returned {} bytes", scan_id, o.len());
-                o
-            }
-            Ok(Ok(Err(e))) => {
-                tracing::error!("Scan {} host {} scan failed: {}", scan_id, host.name, e);
-                let _ = db::update_host_status(&state.db, host.id, "error").await;
-                host_errors.push(format!("{}: 扫描失败({})", host.name, e));
-                continue;
-            }
-            Ok(Err(e)) => {
-                tracing::error!("Scan {} host {} scan task join error: {}", scan_id, host.name, e);
-                host_errors.push(format!("{}: 扫描任务异常", host.name));
-                continue;
-            }
-            Err(_) => {
-                tracing::error!("Scan {} host {} scan timed out after 15 minutes", scan_id, host.name);
-                let _ = db::update_host_status(&state.db, host.id, "error").await;
-                host_errors.push(format!("{}: 扫描超时(15分钟)", host.name));
-                continue;
-            }
-        };
-
-        // 解析 JSON 输出（尝试修复截断的JSON）
-        let preview_len = output.len().min(200);
-        // UTF-8 字符边界安全截断
-        let preview_len = (0..=preview_len).rev().find(|&i| output.is_char_boundary(i)).unwrap_or(0);
-        tracing::info!("Scan {} parsing script output ({} bytes): {}...", scan_id, output.len(), &output[..preview_len]);
-
-        // 尝试修复可能被截断的JSON
-        let fixed_output = if output.contains("\"results\":[") && !output.trim().ends_with("]}") {
-            // 找到最后一个完整的JSON对象，补上闭合括号
-            if let Some(last_brace) = output.rfind('}') {
-                let truncated = &output[..last_brace + 1];
-                format!("{}]}}", truncated)
-            } else {
-                output.clone()
-            }
-        } else {
-            output.clone()
-        };
-
-        let script_output: ScriptOutput = match serde_json::from_str(&fixed_output) {
-            Ok(o) => o,
-            Err(e) => {
-                tracing::error!("Scan {} host {} output parse failed: {}, raw: {}", scan_id, host.name, e, output);
-                host_errors.push(format!("{}: 脚本输出解析失败({})", host.name, e));
-                continue;
-            }
-        };
-        tracing::info!("Scan {} parsed {} VM results", scan_id, script_output.results.len());
-
-        let total = script_output.results.len() as i64;
-        let mut ga_count: i64 = 0;
-        let mut disk_count: i64 = 0;
-        let mut found_count: i64 = 0;
-
-        // 获取上次结果用于比对
-        let prev_results = db::get_previous_results(&state.db, host.id).await?;
-        let prev_detected: std::collections::HashSet<String> = prev_results
-            .iter()
-            .filter(|r| r.status == "detected" || r.status == "confirmed")
-            .map(|r| r.vmid.clone())
-            .collect();
-
-        let mut current_detected = std::collections::HashSet::new();
-
-        // 更新 VM 总数（进度反馈，含之前主机累计）
-        let _ = db::update_scan_progress(&state.db, scan_id, total_base + total, ga_base, disk_base, found_base).await;
-
-        let mut stopped_midway = false;
-        for (i, r) in script_output.results.iter().enumerate() {
-            // 检查是否被用户停止
-            let scan_status: String = sqlx::query_scalar("SELECT status FROM scans WHERE id = ?")
-                .bind(scan_id)
-                .fetch_one(&state.db)
-                .await
-                .unwrap_or_default();
-            if scan_status == "stopped" {
-                tracing::info!("Scan {} stopped by user at VM {}/{}", scan_id, i, total);
-                stopped_midway = true;
-                break;
-            }
-
-            let evidence = r.evidence.as_deref().unwrap_or("");
-
-            // 统计检测方式（所有 VM 都计入）
-            match r.method.as_str() {
-                "ga" => ga_count += 1,
-                "disk" => disk_count += 1,
-                _ => {}
-            }
-
-            // 跳过停止的 VM（不入库）
-            if evidence == "vm_stopped" {
-                continue;
-            }
-
-            let status = if r.status == "detected" {
-                found_count += 1;
-                current_detected.insert(r.vmid.clone());
-                if prev_detected.contains(&r.vmid) { "confirmed" } else { "detected" }
-            } else if r.status == "clean" {
-                if prev_detected.contains(&r.vmid) { "cleaned" } else { "clean" }
-            } else if r.status == "skipped" {
-                // 停止的VM跳过（批量模式），不入库不统计
-                continue;
-            } else if r.status == "needs_disk_scan" {
-                "needs_disk_scan"
-            } else if r.status == "error" {
-                "error"
-            } else {
-                "unknown"
-            };
-
-            // 每台 VM 都落库（覆盖历史状态行，避免残留垃圾数据）
-            db::upsert_result(&state.db, scan_id, host.id, &r.vmid, status, &r.method, evidence).await?;
-
-            if status == "detected" || status == "cleaned" {
-                // 通知里去掉 ## 明细段（服务名/命令等），只发证据代码
-                let ev_head = evidence.split("##").next().unwrap_or(evidence);
-                let ev: Vec<String> = ev_head.split_whitespace().map(|s| s.to_string()).collect();
-                crate::notify::send_all(&state.db, &state.master_key, status, &host.name, &r.vmid, &ev.join(" ")).await;
-            }
-
-            // 每处理5个VM更新一次进度（含之前主机累计）
-            if (i + 1) % 5 == 0 || i + 1 == total as usize {
-                let _ = db::update_scan_progress(&state.db, scan_id, total_base + total, ga_base + ga_count, disk_base + disk_count, found_base + found_count).await;
+                tracing::error!("Scan {} host {} failed: {}", scan_id, host.name, e);
+                problems.push(format!("{}: {}", host.name, e));
             }
         }
+    }
 
-        // 标记已清除的（仅完整跑完的扫描才做清除判定——中断/截断时结果不全，
-        // 不能把「没扫到」当成「已清除」）
-        if !stopped_midway {
-            for prev_vmid in &prev_detected {
-                if !current_detected.contains(prev_vmid) {
-                    db::upsert_result(&state.db, scan_id, host.id, prev_vmid, "cleaned", "", "").await?;
-                    crate::notify::send_all(&state.db, &state.master_key, "cleaned", &host.name, prev_vmid, "切鸡软件已清除").await;
+    if !completed && problems.is_empty() {
+        problems.push("没有可扫描的主机".to_string());
+    }
+    if sum.busy > 0 {
+        problems.push(format!("{} 台 VM 因主机繁忙没有检查", sum.busy));
+    }
+    let note = problems.join("；");
+    if !completed {
+        return db::fail_scan(&state.db, scan_id, &note).await;
+    }
+    db::complete_scan(&state.db, scan_id, sum.total, sum.ga, sum.found, (!note.is_empty()).then_some(note.as_str())).await
+}
+
+/// 扫描一台主机，统计累加到 sum。返回 false = 用户已停止
+async fn scan_host(state: &AppState, scan_id: i64, host: &db::Host, sum: &mut Counts) -> anyhow::Result<bool> {
+    // 指纹未确认的主机不连接（防中间人）
+    if host.host_key_status.as_deref() != Some("confirmed") {
+        anyhow::bail!("指纹未确认");
+    }
+    let auth = deploy::SshAuth::from_host(
+        host.password_encrypted.as_deref(),
+        host.ssh_key_encrypted.as_deref(),
+        &state.master_key,
+    )?;
+    let output = run_script(state, scan_id, host, &auth, sum).await;
+    let _ = db::update_host_status(&state.db, host.id, if output.is_ok() { "online" } else { "error" }).await;
+    let Some(output) = output? else { return Ok(false) };
+
+    let out = parse_output(&output)?;
+    match out.error.as_deref() {
+        Some("scan_running") => anyhow::bail!("这台主机上已有扫描在运行"),
+        Some("qm_list_failed") => anyhow::bail!("读取 VM 列表失败"),
+        _ => {}
+    }
+    sum.total += out.results.len() as i64;
+    sum.ga += out.results.iter().filter(|r| r.method == "ga").count() as i64;
+    sum.found += out.results.iter().filter(|r| r.status == "detected").count() as i64;
+    sum.busy += out.results.iter().filter(|r| r.evidence == "host_busy").count() as i64;
+
+    let mut events = Vec::new();
+    let applied = apply_output(&state.db, scan_id, host.id, &out, &mut events).await;
+    crate::notify::send_events(&state.db, &state.master_key, &host.name, &events).await;
+    applied?;
+    if out.error.is_some() {
+        anyhow::bail!("扫描中断，只收到 {} 台 VM 的结果", out.results.len());
+    }
+    tracing::info!("Scan {} host {} complete: {} VMs", scan_id, host.name, out.results.len());
+    Ok(true)
+}
+
+/// 在主机上运行脚本并等待输出，期间更新进度。None = 用户已停止
+async fn run_script(state: &AppState, scan_id: i64, host: &db::Host, auth: &deploy::SshAuth, sum: &Counts) -> anyhow::Result<Option<String>> {
+    let (addr, port, user, kh) = (&host.host, host.port as u16, &host.username, Some(state.known_hosts_path.as_str()));
+    deploy::ensure_script(addr, port, user, auth, kh).await?;
+
+    // VM 总数，用于显示进度
+    let vms: i64 = deploy::ssh_exec_kh_tolerant(addr, port, user, auth, "qm list | awk 'NR>1' | wc -l", kh).await
+        .ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    let _ = db::update_scan_progress(&state.db, scan_id, sum.total + vms, sum.ga, sum.found).await;
+
+    // 脚本每处理完一台 VM 把「已处理数 已发现数」写入进度文件
+    let progress_file = format!("/run/chicken-progress-{}", scan_id);
+    let cmd = format!("CHICKEN_PROGRESS={} chicken-check --all", progress_file);
+    let read_progress = format!("cat {}", progress_file);
+    let scan = deploy::ssh_exec_kh_tolerant(addr, port, user, auth, &cmd, kh);
+    tokio::pin!(scan);
+    let deadline = Instant::now() + SCAN_TIMEOUT;
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    let mut ticks = 0;
+    loop {
+        tokio::select! {
+            output = &mut scan => return output.map(Some),
+            _ = tick.tick() => {}
+        }
+        // 返回时丢弃 scan 会结束 ssh，主机上的脚本随连接断开而退出
+        if db::scan_stopped(&state.db, scan_id).await? {
+            return Ok(None);
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!("扫描超时（60 分钟）");
+        }
+        ticks += 1;
+        if ticks % 2 == 0 {
+            if let Ok(text) = deploy::ssh_exec_kh_tolerant(addr, port, user, auth, &read_progress, kh).await {
+                let n: Vec<i64> = text.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+                if let [done, found] = n[..] {
+                    let _ = db::update_scan_progress(&state.db, scan_id, sum.total + vms, sum.ga + done, sum.found + found).await;
                 }
             }
         }
-
-        // 累加本台主机统计，扫描记录写入"所有机器相加"的总量
-        sum_total += total;
-        sum_ga += ga_count;
-        sum_disk += disk_count;
-        sum_found += found_count;
-        completed_any = true;
-
-        db::complete_scan(&state.db, scan_id, sum_total, sum_ga, sum_disk, sum_found).await?;
-        let _ = db::update_host_status(&state.db, host.id, "online").await;
-
-        tracing::info!("Host {} scan complete: {} VMs, {} found (累计 {} VMs)", host.name, total, found_count, sum_total);
     }
-
-    // 所有主机都失败 → 标记失败；部分失败 → completed 但记录错误
-    if !completed_any {
-        let msg = if host_errors.is_empty() { "没有可扫描的主机" } else { &host_errors.join("; ") };
-        let _ = db::fail_scan(&state.db, scan_id, msg).await;
-    } else if !host_errors.is_empty() {
-        let _ = sqlx::query("UPDATE scans SET error=? WHERE id=?")
-            .bind(format!("部分主机失败: {}", host_errors.join("; ")))
-            .bind(scan_id)
-            .execute(&state.db)
-            .await;
-    }
-
-    Ok(())
 }

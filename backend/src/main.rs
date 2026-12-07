@@ -22,6 +22,8 @@ mod web_ui;
 
 #[cfg(test)]
 mod mfa_tests;
+#[cfg(test)]
+mod scan_tests;
 
 use axum::Router;
 use sqlx::sqlite::SqlitePoolOptions;
@@ -47,7 +49,7 @@ async fn run_migrations(pool: &sqlx::SqlitePool) -> anyhow::Result<()> {
         .execute(pool)
         .await?;
 
-    let migrations: [(&str, &str); 7] = [
+    let migrations: [(&str, &str); 8] = [
         ("001_init", include_str!("../migrations/001_init.sql")),
         ("002_p0", include_str!("../migrations/002_p0.sql")),
         ("003_p1", include_str!("../migrations/003_p1.sql")),
@@ -55,6 +57,7 @@ async fn run_migrations(pool: &sqlx::SqlitePool) -> anyhow::Result<()> {
         ("005_p3", include_str!("../migrations/005_p3.sql")),
         ("006_extras", include_str!("../migrations/006_extras.sql")),
         ("007_mfa", include_str!("../migrations/007_mfa.sql")),
+        ("008_result_history", include_str!("../migrations/008_result_history.sql")),
     ];
 
     for (name, sql) in migrations {
@@ -243,6 +246,14 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Err(e) => tracing::warn!("任务对账失败: {}", e),
+    }
+
+    // 重启前没跑完的扫描不会再继续
+    if let Err(e) = sqlx::query("UPDATE scans SET status='failed', error='平台重启，扫描已中断', completed_at=CURRENT_TIMESTAMP WHERE status IN ('pending','running')")
+        .execute(&state.db)
+        .await
+    {
+        tracing::warn!("扫描对账失败: {}", e);
     }
 
     // 启动定时任务调度器

@@ -118,11 +118,23 @@ pub struct Result {
     pub scan_id: Option<i64>,
     pub host_id: Option<i64>,
     pub vmid: String,
+    /// SMBIOS UUID。空串 = VM 没有 UUID，None = 旧版本写入、不知道是哪台
+    pub vm_uuid: Option<String>,
     pub status: String,
     pub method: Option<String>,
     pub evidence: Option<String>,
     pub first_seen: Option<NaiveDateTime>,
     pub last_seen: Option<NaiveDateTime>,
+    pub created_at: Option<NaiveDateTime>,
+}
+
+/// 检测结果的变化记录
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct ResultHistory {
+    pub id: i64,
+    pub status: String,
+    pub method: Option<String>,
+    pub evidence: Option<String>,
     pub created_at: Option<NaiveDateTime>,
 }
 
@@ -167,13 +179,6 @@ pub struct Schedule {
     pub last_run: Option<NaiveDateTime>,
     pub next_run: Option<NaiveDateTime>,
     pub created_at: Option<NaiveDateTime>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct CreateSchedule {
-    pub host_id: Option<i64>,
-    pub cron_expr: String,
-    pub enabled: Option<bool>,
 }
 
 // ---- Host CRUD ----
@@ -268,33 +273,32 @@ pub async fn create_scan(pool: &SqlitePool, host_id: Option<i64>) -> anyhow::Res
     Ok(sqlx::query_as::<_, Scan>("SELECT * FROM scans WHERE id = ?").bind(id).fetch_one(pool).await?)
 }
 
-/// 更新扫描状态，running 时自动设置 started_at
-pub async fn update_scan_status(pool: &SqlitePool, id: i64, status: &str) -> anyhow::Result<()> {
-    if status == "running" {
-        sqlx::query("UPDATE scans SET status=?, started_at=CURRENT_TIMESTAMP WHERE id=?")
-            .bind(status).bind(id).execute(pool).await?;
-    } else {
-        sqlx::query("UPDATE scans SET status=? WHERE id=?")
-            .bind(status).bind(id).execute(pool).await?;
-    }
+pub async fn start_scan(pool: &SqlitePool, id: i64) -> anyhow::Result<()> {
+    sqlx::query("UPDATE scans SET status='running', started_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending'")
+        .bind(id).execute(pool).await?;
     Ok(())
 }
 
-pub async fn complete_scan(pool: &SqlitePool, id: i64, total: i64, ga: i64, disk: i64, found: i64) -> anyhow::Result<()> {
-    sqlx::query("UPDATE scans SET status='completed', total_vms=?, ga_count=?, disk_count=?, found_count=?, completed_at=CURRENT_TIMESTAMP WHERE id=?")
-        .bind(total).bind(ga).bind(disk).bind(found).bind(id).execute(pool).await?;
+pub async fn scan_stopped(pool: &SqlitePool, id: i64) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM scans WHERE id=? AND status='stopped')").bind(id).fetch_one(pool).await?)
+}
+
+/// 用户已停止的扫描保持「已停止」
+pub async fn complete_scan(pool: &SqlitePool, id: i64, total: i64, ga: i64, found: i64, error: Option<&str>) -> anyhow::Result<()> {
+    sqlx::query("UPDATE scans SET status='completed', total_vms=?, ga_count=?, found_count=?, error=?, completed_at=CURRENT_TIMESTAMP WHERE id=? AND status='running'")
+        .bind(total).bind(ga).bind(found).bind(error).bind(id).execute(pool).await?;
     Ok(())
 }
 
 pub async fn fail_scan(pool: &SqlitePool, id: i64, error: &str) -> anyhow::Result<()> {
-    sqlx::query("UPDATE scans SET status='failed', error=?, completed_at=CURRENT_TIMESTAMP WHERE id=?")
+    sqlx::query("UPDATE scans SET status='failed', error=?, completed_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('pending','running')")
         .bind(error).bind(id).execute(pool).await?;
     Ok(())
 }
 
-pub async fn update_scan_progress(pool: &SqlitePool, id: i64, total: i64, ga: i64, disk: i64, found: i64) -> anyhow::Result<()> {
-    sqlx::query("UPDATE scans SET total_vms=?, ga_count=?, disk_count=?, found_count=? WHERE id=?")
-        .bind(total).bind(ga).bind(disk).bind(found).bind(id).execute(pool).await?;
+pub async fn update_scan_progress(pool: &SqlitePool, id: i64, total: i64, ga: i64, found: i64) -> anyhow::Result<()> {
+    sqlx::query("UPDATE scans SET total_vms=?, ga_count=?, found_count=? WHERE id=?")
+        .bind(total).bind(ga).bind(found).bind(id).execute(pool).await?;
     Ok(())
 }
 
@@ -350,20 +354,52 @@ pub async fn count_results(pool: &SqlitePool, host_id: Option<i64>, status: Opti
     Ok(query.fetch_one(pool).await?)
 }
 
-/// 检测结果 upsert：依赖 (host_id, vmid) 唯一索引原子执行，并发扫描不产生重复行。
-/// scan_id <= 0 表示无关联扫描（如手动单台磁盘扫描），不写该列以免违反外键。
-pub async fn upsert_result(pool: &SqlitePool, scan_id: i64, host_id: i64, vmid: &str, status: &str, method: &str, evidence: &str) -> anyhow::Result<()> {
-    sqlx::query(
-        "INSERT INTO results (scan_id, host_id, vmid, status, method, evidence, first_seen, last_seen)          VALUES (NULLIF(?, 0), ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)          ON CONFLICT(host_id, vmid) DO UPDATE SET            status=excluded.status, method=excluded.method, evidence=excluded.evidence, last_seen=CURRENT_TIMESTAMP,            scan_id=CASE WHEN excluded.scan_id IS NOT NULL THEN excluded.scan_id ELSE results.scan_id END"
-    )
-    .bind(scan_id).bind(host_id).bind(vmid).bind(status).bind(method).bind(evidence)
-    .execute(pool).await?;
+pub async fn get_result(pool: &SqlitePool, host_id: i64, vmid: &str) -> anyhow::Result<Option<crate::db::Result>> {
+    Ok(sqlx::query_as::<_, crate::db::Result>("SELECT * FROM results WHERE host_id = ? AND vmid = ?")
+        .bind(host_id).bind(vmid).fetch_optional(pool).await?)
+}
+
+/// 仍处于「发现」状态或没能查清的结果
+pub async fn open_results(pool: &SqlitePool, host_id: i64) -> anyhow::Result<Vec<crate::db::Result>> {
+    Ok(sqlx::query_as::<_, crate::db::Result>("SELECT * FROM results WHERE host_id = ? AND status IN ('detected','confirmed','needs_disk_scan','error')")
+        .bind(host_id).fetch_all(pool).await?)
+}
+
+pub async fn delete_result(pool: &SqlitePool, id: i64) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM results WHERE id = ?").bind(id).execute(pool).await?;
     Ok(())
 }
 
-pub async fn get_previous_results(pool: &SqlitePool, host_id: i64) -> anyhow::Result<Vec<crate::db::Result>> {
-    Ok(sqlx::query_as::<_, crate::db::Result>("SELECT * FROM results WHERE host_id = ? AND status != 'cleaned' ORDER BY id DESC")
-        .bind(host_id).fetch_all(pool).await?)
+/// 保存检测结果；新发现和清除同时写入变化记录。依赖 (host_id, vmid) 唯一索引，并发扫描不产生重复行。
+/// 首次发现时间在换了 VM 或新发现时重新计算。scan_id 为 0 表示无关联扫描（手动磁盘扫描）。
+pub async fn save_result(pool: &SqlitePool, scan_id: i64, host_id: i64, vmid: &str, vm_uuid: Option<&str>, status: &str, method: &str, evidence: &str) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO results (scan_id, host_id, vmid, vm_uuid, status, method, evidence, first_seen, last_seen)
+         VALUES (NULLIF(?, 0), ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+         ON CONFLICT(host_id, vmid) DO UPDATE SET
+           status=excluded.status, method=excluded.method, evidence=excluded.evidence, vm_uuid=excluded.vm_uuid, last_seen=CURRENT_TIMESTAMP,
+           first_seen=CASE WHEN excluded.status='detected' OR results.vm_uuid IS NOT excluded.vm_uuid THEN CURRENT_TIMESTAMP ELSE results.first_seen END,
+           scan_id=COALESCE(excluded.scan_id, results.scan_id)"
+    )
+    .bind(scan_id).bind(host_id).bind(vmid).bind(vm_uuid).bind(status).bind(method).bind(evidence)
+    .execute(&mut *tx).await?;
+    if status == "detected" || status == "cleaned" {
+        sqlx::query("INSERT INTO result_history (host_id, vmid, vm_uuid, status, method, evidence) VALUES (?, ?, ?, ?, ?, ?)")
+            .bind(host_id).bind(vmid).bind(vm_uuid).bind(status).bind(method).bind(evidence)
+            .execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// 一条结果的变化记录，只含同一台 VM 的
+pub async fn list_result_history(pool: &SqlitePool, result_id: i64) -> anyhow::Result<Vec<ResultHistory>> {
+    Ok(sqlx::query_as::<_, ResultHistory>(
+        "SELECT h.id, h.status, h.method, h.evidence, h.created_at FROM result_history h
+         JOIN results r ON r.host_id = h.host_id AND r.vmid = h.vmid AND r.vm_uuid IS h.vm_uuid
+         WHERE r.id = ? ORDER BY h.id DESC LIMIT 200")
+        .bind(result_id).fetch_all(pool).await?)
 }
 
 // ---- Notification CRUD ----
@@ -397,14 +433,40 @@ pub async fn list_schedules(pool: &SqlitePool) -> anyhow::Result<Vec<Schedule>> 
     Ok(sqlx::query_as::<_, Schedule>("SELECT * FROM schedules ORDER BY id").fetch_all(pool).await?)
 }
 
-pub async fn create_schedule(pool: &SqlitePool, s: CreateSchedule) -> anyhow::Result<Schedule> {
-    let enabled = s.enabled.unwrap_or(true);
-    let id = sqlx::query("INSERT INTO schedules (host_id, cron_expr, enabled) VALUES (?, ?, ?)")
-        .bind(s.host_id).bind(&s.cron_expr).bind(enabled).execute(pool).await?.last_insert_rowid();
-    Ok(sqlx::query_as::<_, Schedule>("SELECT * FROM schedules WHERE id=?").bind(id).fetch_one(pool).await?)
+pub async fn get_schedule(pool: &SqlitePool, id: i64) -> anyhow::Result<Option<Schedule>> {
+    Ok(sqlx::query_as::<_, Schedule>("SELECT * FROM schedules WHERE id = ?")
+        .bind(id).fetch_optional(pool).await?)
 }
 
-pub async fn delete_schedule(pool: &SqlitePool, id: i64) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM schedules WHERE id=?").bind(id).execute(pool).await?;
-    Ok(())
+pub async fn create_schedule(
+    pool: &SqlitePool,
+    host_id: Option<i64>,
+    cron_expr: &str,
+    next_run: NaiveDateTime,
+) -> anyhow::Result<Schedule> {
+    let id = sqlx::query("INSERT INTO schedules (host_id, cron_expr, enabled, next_run) VALUES (?, ?, 1, ?)")
+        .bind(host_id).bind(cron_expr).bind(next_run)
+        .execute(pool).await?.last_insert_rowid();
+    Ok(sqlx::query_as::<_, Schedule>("SELECT * FROM schedules WHERE id = ?").bind(id).fetch_one(pool).await?)
+}
+
+pub async fn set_schedule_enabled(
+    pool: &SqlitePool,
+    id: i64,
+    enabled: bool,
+    next_run: Option<NaiveDateTime>,
+) -> anyhow::Result<Option<Schedule>> {
+    let n = sqlx::query("UPDATE schedules SET enabled = ?, next_run = ? WHERE id = ?")
+        .bind(enabled).bind(next_run).bind(id)
+        .execute(pool).await?.rows_affected();
+    if n == 0 {
+        return Ok(None);
+    }
+    Ok(sqlx::query_as::<_, Schedule>("SELECT * FROM schedules WHERE id = ?")
+        .bind(id).fetch_optional(pool).await?)
+}
+
+pub async fn delete_schedule(pool: &SqlitePool, id: i64) -> anyhow::Result<bool> {
+    let n = sqlx::query("DELETE FROM schedules WHERE id = ?").bind(id).execute(pool).await?.rows_affected();
+    Ok(n > 0)
 }

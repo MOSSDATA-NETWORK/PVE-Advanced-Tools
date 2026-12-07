@@ -12,6 +12,7 @@ pub mod passkey;
 pub mod qos;
 pub mod results;
 pub mod scans;
+pub mod schedules;
 pub mod settings;
 pub mod signatures;
 pub mod version;
@@ -127,8 +128,11 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .route("/scans", get(scans::list).post(scans::create))
         .route("/scans/{id}", get(scans::get))
         .route("/scans/{id}/stop", post(scans::stop))
+        .route("/schedules", get(schedules::list).post(schedules::create))
+        .route("/schedules/{id}", put(schedules::update).delete(schedules::delete))
         .route("/results", get(results::list))
         .route("/results/stats", get(results::stats))
+        .route("/results/{id}/history", get(results::history))
         .route("/notifications", get(notifications::list).post(notifications::create))
         .route("/notifications/{id}", put(notifications::update))
         .route("/notifications/test", post(notifications::test))

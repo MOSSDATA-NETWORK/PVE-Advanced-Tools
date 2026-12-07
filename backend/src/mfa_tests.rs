@@ -180,7 +180,7 @@ fn rp() -> Rp {
     Rp { id: RP_ID.into(), origin: ORIGIN.into() }
 }
 
-async fn memory_db() -> SqlitePool {
+pub(crate) async fn memory_db() -> SqlitePool {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")

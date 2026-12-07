@@ -56,7 +56,7 @@ async function push() {
   <div>
     <div class="page-header">
       <h1 class="page-title">特征库管理</h1>
-      <p class="page-subtitle">内置特征检测 incus / NodeHatch 类切鸡痕迹；此处维护自定义追加特征，下发后随扫描生效</p>
+      <p class="page-subtitle">内置特征检测切鸡（Incus / NodeHatch / Runman 等）和卖流量程序；此处维护自定义追加特征，下发后随扫描生效</p>
     </div>
 
     <div v-if="notice" :class="notice.ok ? 'notice-ok' : 'notice-err'" style="margin-bottom: 12px;">{{ notice.text }}</div>

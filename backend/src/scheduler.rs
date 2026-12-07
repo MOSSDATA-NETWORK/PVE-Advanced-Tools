@@ -89,21 +89,16 @@ async fn check_and_run_schedules(state: Arc<AppState>) -> anyhow::Result<()> {
     for schedule in &schedules {
         if !schedule.enabled { continue; }
 
-        // 解析 cron 表达式：支持标准 5 段（分 时 日 月 周，补 0 秒）与含秒的 6/7 段
-        let cron = match parse_cron(&schedule.cron_expr) {
-            Some(c) => c,
-            None => {
-                tracing::warn!("计划 {} 的 cron 表达式无法解析，已跳过: {}", schedule.id, schedule.cron_expr);
-                continue;
-            }
-        };
-        let compute_next = |from: chrono::DateTime<chrono::Utc>| cron.after(&from).next().map(|d| d.naive_utc());
+        if next_run(&schedule.cron_expr).is_none() {
+            tracing::warn!("计划 {} 的 cron 表达式无法解析，已跳过: {}", schedule.id, schedule.cron_expr);
+            continue;
+        }
 
         // next_run 只在缺失（新建/未初始化）时预计算并落库；
         // 已存在时以库内值为准——过期即视为到点触发（重启、停机错过的触发也能补上）
         let next = match schedule.next_run {
             Some(t) => t,
-            None => match compute_next(chrono::Utc::now()) {
+            None => match next_run(&schedule.cron_expr) {
                 Some(t) => {
                     sqlx::query("UPDATE schedules SET next_run=? WHERE id=?")
                         .bind(t).bind(schedule.id).execute(&state.db).await?;
@@ -129,7 +124,7 @@ async fn check_and_run_schedules(state: Arc<AppState>) -> anyhow::Result<()> {
             }
         });
 
-        let following = compute_next(chrono::Utc::now());
+        let following = next_run(&schedule.cron_expr);
         sqlx::query("UPDATE schedules SET last_run=CURRENT_TIMESTAMP, next_run=? WHERE id=?")
             .bind(following).bind(schedule.id).execute(&state.db).await?;
     }
@@ -137,13 +132,66 @@ async fn check_and_run_schedules(state: Arc<AppState>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 归一化 cron 表达式：5 段标准格式补 0 秒前缀；6/7 段原样。解析失败返回 None
-fn parse_cron(expr: &str) -> Option<cron::Schedule> {
-    let fields = expr.split_whitespace().count();
-    let normalized = if fields == 5 {
-        format!("0 {}", expr.trim())
-    } else {
-        expr.trim().to_string()
-    };
-    normalized.parse().ok()
+/// 下次执行时刻，UTC。表达式按北京时间（固定 UTC+8）解释；无效则为 None。
+pub fn next_run(expr: &str) -> Option<chrono::NaiveDateTime> {
+    next_run_after(expr, chrono::Utc::now())
+}
+
+fn next_run_after(expr: &str, from: chrono::DateTime<chrono::Utc>) -> Option<chrono::NaiveDateTime> {
+    let schedule = parse_five_field(expr)?;
+    let tz = chrono::FixedOffset::east_opt(8 * 3600)?;
+    schedule.after(&from.with_timezone(&tz)).next().map(|dt| dt.naive_utc())
+}
+
+/// 只接受 5 段（分 时 日 月 周），秒位补 0 交给 cron crate。
+fn parse_five_field(expr: &str) -> Option<cron::Schedule> {
+    let fields: Vec<&str> = expr.split_whitespace().collect();
+    if fields.len() != 5 {
+        return None;
+    }
+    // cron crate 把星期的 1 当作周日，标准 cron 把 1 当作周一，因此星期字段只允许 * 和 MON..SUN
+    if fields[4].chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    format!("0 {}", fields.join(" ")).parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_run_after;
+    use chrono::{DateTime, NaiveDateTime, Utc};
+
+    fn utc(s: &str) -> DateTime<Utc> {
+        s.parse().unwrap()
+    }
+
+    fn naive(s: &str) -> NaiveDateTime {
+        NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").unwrap()
+    }
+
+    #[test]
+    fn daily_0330_beijing() {
+        let next = next_run_after("30 3 * * *", utc("2026-12-06T18:00:00Z")).unwrap();
+        assert_eq!(next, naive("2026-12-06T19:30:00"));
+    }
+
+    #[test]
+    fn monday_0300_beijing() {
+        let next = next_run_after("0 3 * * MON", utc("2026-12-05T00:00:00Z")).unwrap();
+        assert_eq!(next, naive("2026-12-06T19:00:00"));
+    }
+
+    #[test]
+    fn every_six_hours() {
+        let next = next_run_after("0 */6 * * *", utc("2026-12-06T17:00:00Z")).unwrap();
+        assert_eq!(next, naive("2026-12-06T22:00:00"));
+    }
+
+    #[test]
+    fn rejects_numeric_weekday_extra_field_and_garbage() {
+        let from = utc("2026-12-06T00:00:00Z");
+        assert!(next_run_after("0 3 * * 1", from).is_none());
+        assert!(next_run_after("0 0 3 * * *", from).is_none());
+        assert!(next_run_after("abc", from).is_none());
+    }
 }

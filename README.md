@@ -12,7 +12,11 @@ One web console to manage many PVE hosts: **abuse detection + network control + 
 ## Features
 
 ### Detection (inherited from the Noqjj base)
-- Guest-agent / disk-signature abuse scanning across all VMs on a host, with scheduled scans and result history
+- Checks running VMs from inside through the guest agent: VPS splitting and reselling (Incus / LXD / NodeHatch / Runman / bulk Podman containers), bandwidth-selling programs (Honeygain, EarnApp, Pawns, Grass, URnetwork and similar; one is enough, and only program names and where they were found are stored), custom signatures
+- Scheduled scans (Beijing time: every few hours, daily or weekly), change history, Telegram / WeCom alerts
+- Disk scans are for stopped VMs only: the disk is attached read-only to a throwaway helper VM, so the host never mounts a customer's filesystem and needs no extra software
+- Waits while a host is busy and checks at most 4 VMs at a time; a VM that could not be fully checked is never shown as clean
+- Cannot check: running VMs without a working guest agent, Windows, encrypted disks. Root inside a VM can hide or fake traces
 
 ### Network Control
 - **Egress firewall (netguard)**: per-host port/domain blocking with atomic iptables chain swap, VMID whitelist, backup & rollback
@@ -145,15 +149,16 @@ Passkeys need the panel opened through a domain over HTTPS (or `http://localhost
 2. **Hosts** → add a PVE node (SSH credentials) → confirm the SSH fingerprint (TOFU)
 3. Component tabs (**出网管控 / ARP 降噪 / 母机优化 / 带宽 QoS**) → install / configure per host; every action runs as an auditable, rollback-capable job (**任务** page)
 4. **带宽 QoS**: issue node tokens → install vmqos → add per-VM rate policies → nodes pull their snapshot and start dynamic rate limiting; events appear in the QoS event stream
-5. **告警与巡检**: configure Telegram / WeCom channels, tune inspection interval and alert rules
+5. **滥用检测**: add a daily or weekly scan under **定时扫描**; findings appear under **检测结果**
+6. **告警与巡检**: configure Telegram / WeCom channels, tune inspection interval and alert rules
 
 ## Update & rollback
 
-**Upgrading:** after upgrading to this version everyone is signed out once; accounts without TOTP or a passkey must bind one at the next sign-in. Panels installed from the first v0.0.1 build (since replaced by the current v0.0.1) cannot update themselves: reinstall once with Option A.
+**Upgrading:** upgrading from a build older than v0.0.1 signs everyone out once; accounts without TOTP or a passkey must then bind one at the next sign-in. Panels installed from the first v0.0.1 build (since replaced by the current v0.0.1) cannot update themselves: reinstall once with Option A. Findings stored by v0.0.1 do not say which VM they belong to, so the first scan after upgrading reports VMs that are still affected once more.
 
 - **Panel**: Settings → check for updates → one-click update. The panel downloads the binary from the latest GitHub Release, checks it against the release's `SHA256SUMS`, swaps it (the web UI comes with it) and restarts the systemd service. The server must reach `api.github.com` and `github.com`. Behind your own reverse proxy, allow up to 15 minutes for `/api/version/update` (the provided nginx config does).
 - **Docker**: back up the data volume, load the new image (Docker steps above), then run `docker compose up -d` again (or remove and re-create the container). The in-app update button refuses to run in Docker.
-- **Rollback**: restore `<binary>.bak` and `<db>.bak` (both written next to the originals before every update), then restart the service. Docker: restore the volume backup and run the previous image tag.
+- **Rollback**: restore `<binary>.bak` and `<db>.bak` (both written next to the originals before every update), then restart the service. Restore both files together: do not run an older binary on a newer database. Docker: restore the volume backup and run the previous image tag.
 
 ## Security notes
 

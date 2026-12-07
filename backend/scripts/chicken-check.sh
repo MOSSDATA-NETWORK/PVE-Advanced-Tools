@@ -1,331 +1,501 @@
 #!/bin/bash
-# chicken-check.sh — PVE 切鸡检测脚本 (v4)
+# chicken-check.sh — PVE 虚拟机滥用检测（v17）
 # 用法:
-#   chicken-check.sh --all                  批量扫描（并行，GA模式进VM检查，无GA标记needs_disk）
-#   chicken-check.sh --vmid <id>            单台扫描（GA优先，无GA则磁盘挂载）
-#   chicken-check.sh --vmid <id> --disk     强制磁盘挂载模式
-#   chicken-check.sh --check-agent          检测脚本是否已安装
-#
-# 检测原理：
-#   GA模式  : qm guest exec 进入VM检查 文件/systemd/bash_history/网络（1-3秒/台）
-#   磁盘模式: 复制磁盘→qemu-nbd只读挂载→检查文件系统（10-60秒/台，仅单台）
-# 检测特征：/opt/incus, incushlii-agent, NodeHatch痕迹(项目/证书/zabbly源/8443), incus/lxd服务, history关键词
-# 注意：nodeget-agent 是开源监控 NodeGet(github.com/NodeSeekDev/NodeGet) 的正常组件，不属于切鸡特征
+#   chicken-check --all                 批量扫描：经 guest agent 进入运行中的 VM 检查
+#   chicken-check --vmid <id> [--disk]  单台检查；--disk 只读检查已关机 VM 的磁盘
+#   chicken-check --root <目录>         对一个目录做同样的文件检查（测试用）
+#   chicken-check --check-agent | --version
 # 输出：JSON
+#
+# 检测内容：
+#   切鸡（把 VPS 切开转卖）：Incus / LXD / NodeHatch / shlii / jeeyio、Podman 批量容器、NarwhalCloud（fuckip.me）的 Runman 与 narwhal-agent
+#   卖流量程序：Honeygain、Pawns、URnetwork 等，命中任意一种即报告；只记录程序名和发现位置
+#   自定义特征：/etc/chicken-signatures.conf（平台下发）
+# 对宿主机的约束：
+#   同时最多进入 4 台 VM（小机器更少）；1 分钟负载达到线程数时等待，开始 20 分钟后仍繁忙则跳过
+#   只检查已关机 VM 的磁盘；磁盘只读接入一台临时小虚拟机，宿主机内核不解析客户的分区和文件系统，也不挂载它们
+#   VM 内的检查最长 10 秒，到时间自己结束
+# 没查完时不会报告 clean
+# 注意：nodeget-agent 是开源监控 NodeGet（github.com/NodeSeekDev/NodeGet）的正常组件，不检测
 
 set -uo pipefail
 
+CC_VERSION="17" # 须与后端 SCRIPT_VERSION 一致
 SELF="$0"
 MODE="all"
 TARGET_VMID=""
 VM_STATUS=""
 FORCE_DISK=false
-ONELINE=false
-PARALLEL="${CHICKEN_PARALLEL:-20}"
-GA_TIMEOUT=8
-MOUNT_POINT="/tmp/chicken-mount-$$"
+# VM 内检查最长 10 秒，加上 qm 自身启动约 2 秒、每秒轮询一次结果
+GA_TIMEOUT=15
+HOST_ROOT="${CHICKEN_ROOT:-}" # 宿主机文件的根目录，只在测试时设置
+CONF_DIR="$HOST_ROOT/etc/pve/qemu-server"
+SIG_CONF="$HOST_ROOT/etc/chicken-signatures.conf"
+RUN_DIR="$HOST_ROOT/run"
 
 while [[ $# -gt 0 ]]; do
     case $1 in
-        --vmid) TARGET_VMID="$2"; MODE="single"; shift 2 ;;
-        --vmstatus) VM_STATUS="$2"; shift 2 ;;
         --all) MODE="all"; shift ;;
+        --vmid) MODE="single"; TARGET_VMID="${2:-}"; shift 2 ;;
         --disk) FORCE_DISK=true; shift ;;
-        --oneline) ONELINE=true; shift ;;
+        --root) MODE="root"; TARGET_ROOT="${2:-}"; shift 2 ;;
+        # 批量扫描的单台子进程：--oneline <vmid> <状态>
+        --oneline) MODE="oneline"; TARGET_VMID="${2:-}"; VM_STATUS="${3:-}"; shift 3 ;;
         --check-agent) echo '{"ok":true,"agent":"installed"}'; exit 0 ;;
-        --version) echo "7"; exit 0 ;;
+        --version) echo "$CC_VERSION"; exit 0 ;;
         *) shift ;;
     esac
 done
 
-# ---- VM 内检测逻辑（base64 编码后经 qm guest exec 传入，避免引号地狱）----
-CHECK_SCRIPT=$(cat <<'CHECKEOF'
-found=""
-[ -d /opt/incus ] && found="${found}incus_dir "
-[ -e /usr/local/bin/incushlii-agent ] && found="${found}incushlii_agent "
-[ -d /var/lib/incus ] && found="${found}incus_data "
-# LXD 需有运营痕迹才计: 已init(lxd.db/database)或有容器/存储池
-# (Debian 12 apt装lxd未init时也有/var/lib/lxd目录, 纯目录不算切鸡)
-lxd_used=""
-[ -f /var/lib/lxd/lxd.db ] && lxd_used=1
-[ -d /var/lib/lxd/database ] && lxd_used=1
-ls /var/lib/lxd/containers 2>/dev/null | grep -q . && lxd_used=1
-ls /var/lib/lxd/disks 2>/dev/null | grep -q . && lxd_used=1
-[ -n "$lxd_used" ] && found="${found}lxd "
-# NodeHatch（基于Incus的VPS分割面板）专属痕迹
-nh_proj=$( (incus project list 2>/dev/null || /opt/incus/bin/incus project list 2>/dev/null) | grep -ci nodehatch || true)
-[ "${nh_proj:-0}" -gt 0 ] && found="${found}nodehatch_proj "
-nh_cert=$( (incus config trust list 2>/dev/null || /opt/incus/bin/incus config trust list 2>/dev/null) | grep -ci nodehatch || true)
-[ "${nh_cert:-0}" -gt 0 ] && found="${found}nodehatch_cert "
-[ -f /etc/apt/sources.list.d/zabbly-incus-stable.sources ] && found="${found}zabbly_incus "
-# 注意：/usr/local/bin/nodeget-agent 是开源监控 NodeGet（github.com/NodeSeekDev/NodeGet）的
-# 正常组件，不是切鸡特征，不检测
-svc=$(ls /etc/systemd/system/ 2>/dev/null | grep -ciE "incus|shlii|nodehatch" || true)
-det=""
-# 明细段(##key=item1|item2)：随数量一起上报具体命中的服务名/命令/连接，供平台详情展示
-# 清洗: 去掉引号/反斜杠/#/|(会破坏提取与分段), 历史命令截断100字符
-[ "${svc:-0}" -gt 0 ] && found="${found}svc:${svc} " \
-  && det="##svc=$(ls /etc/systemd/system/ 2>/dev/null | grep -iE "incus|shlii|nodehatch" | sed 's/["\\#|,]/ /g' | tr '\n' ',' | sed 's/,$//')"
-for h in /root/.bash_history /home/*/.bash_history; do
-  [ -f "$h" ] || continue
-  hc=$(grep -ciE "shlii\.io|incushlii|nodehatch|docs\.nodehatch\.com" "$h" 2>/dev/null || true)
-  [ "${hc:-0}" -gt 0 ] && found="${found}hist:${hc} " \
-    && det="${det}##hist=$(grep -ihE "shlii\.io|incushlii|nodehatch|docs\.nodehatch\.com" "$h" 2>/dev/null | sed 's/["\\#|,]/ /g' | cut -c1-100 | tr '\n' ',' | sed 's/,$//')"
-done
-# 网络连接是瞬态的：一次采样，计数与明细同源，避免两次ss之间连接断开导致计数有明细无
-net_lines=$(ss -tnp 2>/dev/null | grep -iE "incushlii|shlii|nodehatch")
-net=$(echo "$net_lines" | grep -c .)
-[ "${net:-0}" -gt 0 ] && found="${found}net:${net} " \
-  && det="${det}##net=$(echo "$net_lines" | sed 's/["\\#|,]/ /g' | cut -c1-100 | tr '\n' ',' | sed 's/,$//')"
-# 8443 只有在 incusd 进程监听时才算特征（其他软件也常用8443，避免误报）
-l8443=$(ss -tlnp 2>/dev/null | grep ':8443' | grep -ci incusd || true)
-[ "${l8443:-0}" -gt 0 ] && found="${found}api_8443 "
-# __CUSTOM_GA__
-[ -n "$found" ] && echo "FOUND:${found}${det}" || echo "CLEAN"
+# ---- 检查逻辑：两种模式共用 ----
+# R = 被检查系统的根目录。在 VM 内执行时为空；磁盘模式是临时小虚拟机里的只读挂载点，此时只看文件，不看进程和网络。
+# T = 文件搜索的秒数上限，P = 有文件系统没挂上。整行注释在发送前去掉，缩短命令长度。
+CHECK_SCRIPT=$(grep -v '^[[:space:]]*#' <<'CHECKEOF'
+live=""; [ -z "$R" ] && live=1
+found=""; det=""; part="${P:-}"
+# 命中：$1=代码（可带 :数量） $2=明细
+hit() { found="${found}$1 "; [ -n "${2:-}" ] && det="${det}##${1%%:*}=$2"; return 0; }
+# 明细：去掉分隔符，每行最多 $1 个字符，最多 $2 行，逗号连接
+items() { sed 's/["\\#|,]/ /g' | cut -c1-"$1" | head -n "$2" | tr '\n' ',' | sed 's/,$//'; }
+count() { grep -c . || true; }
+has() { [ -e "$R$1" ] || [ -L "$R$1" ]; }
+dirs() { local d; for d in "$@"; do [ -d "$R$d" ] && echo "$R$d"; done; }
+list_paths() { local p; for p in "$@"; do has "$p" && printf '%s,' "$p"; done; }
+list_units() { local d; d=$(dirs /etc/systemd/system /lib/systemd/system /usr/lib/systemd/system); [ -n "$d" ] && ls $d 2>/dev/null | grep -E "$1" | sort -u; }
+# 遮盖命令行里的账号、令牌、密码和较长的随机串（必须在截断之前）
+# w = 一个 shell 单词：引号里和反斜杠后的空格也算在内，没有闭合的引号算到行尾
+mask() {
+  local q="'" w; w="(\\\\.|\"(\\\\.|[^\"\\\\])*(\"|\$)|$q[^$q]*($q|\$)|[^ \"$q&;|\\\\])+"
+  sed -E "s#(://)[^/@ ]+@#\1***@#g
+    s/((^|[^a-z])(bearer|basic) +)[^ ]+/\1***/Ig
+    s/(( -u| --user|sshpass +-p)[ =]*)$w/\1***/g
+    s/((token|secret|passw|passwd|password|pwd|key|auth|credential)[a-z_-]*[\"$q]?[ =:]+)$w/\1***/Ig" |
+  LC_ALL=C awk '{ o = ""; s = $0
+    while (match(s, /[A-Za-z0-9_+=-]+/)) { w = substr(s, RSTART, RLENGTH); if (RLENGTH >= 20 && w ~ /[0-9]/) w = "***"; o = o substr(s, 1, RSTART - 1) w; s = substr(s, RSTART + RLENGTH) }
+    print o s }'
+}
+
+# ---- Incus / LXD / NodeHatch / shlii ----
+[ -d "$R/opt/incus" ] && hit incus_dir
+[ -e "$R/usr/local/bin/incushlii-agent" ] && hit incushlii_agent
+[ -d "$R/var/lib/incus" ] && hit incus_data
+# LXD 需有使用痕迹：Debian 12 装了 lxd 包但没初始化时也有 /var/lib/lxd 目录
+{ [ -f "$R/var/lib/lxd/lxd.db" ] || [ -d "$R/var/lib/lxd/database" ] || ls "$R/var/lib/lxd/containers" "$R/var/lib/lxd/disks" 2>/dev/null | grep -v ':$' | grep -q .; } && hit lxd
+ic=$(command -v incus 2>/dev/null || echo /opt/incus/bin/incus)
+if [ -n "$live" ] && [ -x "$ic" ] && nh=$(timeout 2 "$ic" project list 2>/dev/null </dev/null); then
+  echo "$nh" | grep -qi nodehatch && hit nodehatch_proj
+  timeout 2 "$ic" config trust list 2>/dev/null </dev/null | grep -qi nodehatch && hit nodehatch_cert
+fi
+[ -f "$R/etc/apt/sources.list.d/zabbly-incus-stable.sources" ] && hit zabbly_incus
+x=$(ls "$R/etc/systemd/system/" 2>/dev/null | grep -iE 'incus|shlii|nodehatch')
+[ -n "$x" ] && hit "svc:$(echo "$x" | count)" "$(echo "$x" | items 100 50)"
+
+# ---- 命令历史：只认「装过 / 运行过 / 操作过」分销程序的命令，查看和测连通的不算 ----
+# ① 执行了下载内容（管道给 shell、bash <(curl …)、bash -c / eval "$(curl …)"）直接计入；
+# ② 否则整行按 ; && || | 拆段（引号内的不拆），去掉 sudo/env/nohup/timeout 等前缀后取命令名：
+#    每段都是测连通 / 查看类（ping、dig、grep、cat、systemctl status、只看网页的 curl / wget 等）时整行不算；
+# ③ 其余还要带安装或运行特征（安装脚本、chmod 加执行权限、--token / 面板地址参数、agent 程序名）才计入。
+# LC_ALL=C：zsh 历史里的非法 UTF-8 会让部分 awk 中途退出。$1=关键词正则（小写，点号写成 [.]），其余=历史文件
+hist_ops() {
+  local kw="$1"; shift
+  LC_ALL=C awk -v kw="$kw" 'function unq(x,   r, i, ch, qs) { x = substr(x, 1, 4000); r = ""; qs = ""
+      for (i = 1; i <= length(x); i++) { ch = substr(x, i, 1)
+        if (qs != "") { if (ch == qs) qs = ""; else if (ch == "|" || ch == ";" || ch == "&") ch = " " }
+        else if (ch == q || ch == "\"") qs = ch
+        r = r ch }
+      return r }
+  BEGIN { q = sprintf("%c", 39) }
+  { l = tolower($0); if (l !~ kw) next
+    sub(/^: [0-9]+:[0-9]+;/, "", l); t = unq(l)
+    ex = (t ~ /[|] *(sudo( +-[^ |]+| +-[ug] +[^ |-][^ |]*)* +)?(([^ |]*\/)?env( +-[^ |]+| +[a-z_][a-z0-9_]*=[^ |]*)* +)?([^ |]*\/)?(ba|da|z|k|a)?sh[ ;&|)]/ || t ~ /[|] *(sudo( +-[^ |]+| +-[ug] +[^ |-][^ |]*)* +)?(([^ |]*\/)?env( +-[^ |]+| +[a-z_][a-z0-9_]*=[^ |]*)* +)?([^ |]*\/)?(ba|da|z|k|a)?sh$/ || t ~ /<[(] *(curl|wget)/ || t ~ /(eval|sh +-[a-z]*c) +.?[$][(] *(curl|wget)/)
+    mk = 0; ro = !ex; n = split(t, seg, ";|&&|[|]")
+    for (i = 1; !ex && i <= n; i++) { s = seg[i]; sub(/^[ (){}!]+/, "", s); sub(/^[^ ]*@[^ ]*[$#] */, "", s)
+      while (s ~ /^(sudo|doas|time|timeout|nice|ionice|stdbuf|watch|nohup|exec|env|command|do|then|else|if|while|until) / || s ~ /^[a-z_][a-z0-9_]*=[^ ]* /) {
+        if (s ~ /^command +-v/) { s = "which"; break }
+        sub(/^[^ ]+ +/, "", s); while (s ~ /^-/) { if (s ~ /^-[ug] +[^ -]/) sub(/^-[ug] +[^ ]+ */, "", s); else sub(/^[^ ]+ */, "", s) }
+        if (s ~ /^[0-9.]+[smhd]? /) sub(/^[^ ]+ +/, "", s) }
+      sub("^[(\"" q "]+", "", s); c = s; sub(/ .*$/, "", c); sub(/^.*\//, "", c)
+      if (c == "systemctl") { a = s; sub(/^[^ ]+ */, "", a); while (a ~ /^-/) sub(/^[^ ]+ */, "", a); sub(/ .*$/, "", a)
+        if (a ~ /^(status|is-active|is-enabled|is-failed|cat|show|list-units|list-unit-files)$/) continue }
+      if (c == "curl" || c == "wget") { d = " " s " "; nd = gsub(/( -[a-z0-9]*o|--output(-document)?)[ =]*.?(\/dev\/null|-).?[ )]/, " ", d)
+        gsub(/[0-9&]?> *.?\/dev\/null.?/, " ", d); gsub(/[0-9]?>&[0-9]/, " ", d); u = d; gsub(q "[^" q "]*" q, " ", d); gsub(/"[^"]*"/, " ", d)
+        if (d ~ / -[a-z0-9]*o|--output|--remote-name|>/) { ro = 0; if (s ~ kw) mk = 1 }
+        else if (c == "wget" && !nd && d !~ /--spider/ && u ~ /:\/\/[^\/ ]+\/[^ ]*[^\/ ]/) ro = 0
+        continue }
+      if (c != "" && c !~ /^(done|fi|esac|for|read|true|false|sleep|clear|wait|exit|ping6?|fping|mtr|traceroute6?|tracepath6?|nexttrace|besttrace|tcping|httping|dig|kdig|drill|nslookup|host|getent|resolvectl|whois|nc|ncat|netcat|telnet|tcpdump|grep|egrep|fgrep|zgrep|rg|ag|awk|echo|printf|cat|zcat|less|more|head|tail|sort|uniq|wc|cut|tr|column|jq|history|man|which|whereis|type|ps|pgrep|pidof|find|locate|ls|ll|stat|file|du|ss|netstat|lsof|journalctl|cd|pwd)$/) ro = 0 }
+    if (!ro && (ex || mk || l ~ /install[.]sh|[\/._-]install[.? \/]|[\/._-]install$|[^\/:]\/[^ ?#\/]*[.](sh|py)[^a-z0-9_]|[^\/:]\/[^ ?#\/]*[.](sh|py)$|^(ba|da|z|k|a)?sh +[^ ;&|]*[.]sh|[ ;&|(](ba|da|z|k|a)?sh +[^ ;&|]*[.]sh|python[0-9.]* +[^ ;&|]*[.]py|-[a-z]*o *[^ ]*[.](sh|py)|chmod +([ugoa]*[+][rwx]*x|[0-7][0-7][0-7])|--token|panel_url|platform_url|incushlii|runman-agent|narwhal-agent|nodehatch[^.]|nodehatch$|egress-agent|\/opt\/jeeyio/)) print }' "$@" 2>/dev/null </dev/null
+}
+HF=()
+for h in "$R"/root/.*_history "$R"/root/.zhistory "$R"/root/.histfile "$R"/home/*/.*_history "$R"/home/*/.zhistory "$R"/home/*/.histfile; do [ -f "$h" ] && HF+=("$h"); done
+x=$(hist_ops 'shlii[.]io|incushlii|nodehatch|jeeyio[.](com|net|install)|/opt/jeeyio' "${HF[@]}")
+[ -n "$x" ] && hit "hist:$(echo "$x" | count)" "$(echo "$x" | mask | items 100 20)"
+if [ -n "$live" ]; then
+  x=$(ss -tnp 2>/dev/null | grep -iE 'incushlii|shlii|nodehatch')
+  [ -n "$x" ] && hit "net:$(echo "$x" | count)" "$(echo "$x" | items 100 20)"
+  # 8443 很多软件都用，只认 incusd 在监听
+  ss -tlnp 2>/dev/null | grep ':8443' | grep -qi incusd && hit api_8443
+fi
+
+# ---- 配置文件里的 jeeyio 域名与 NarwhalCloud 对接地址：只扫一遍，系统配置在前、家目录最后 ----
+# 只按域名匹配，不看 IP（Cloudflare 共享地址会误判）。二进制文件、日志、访问记录里的域名只说明有人访问过，不算；命令历史在上面逐条判断。
+# 配置文件都很小，跳过 1 MB 以上的文件：一个大日志就能用完搜索时间，并加重 VM 和宿主机的磁盘负载
+# BusyBox grep 可能不支持 -I，先探测
+gI=""; [ "$(echo x | grep -I -c x 2>/dev/null)" = "1" ] && gI="-I"
+d=$(dirs /etc /usr/local/etc /opt /root /home)
+hits=""
+[ -n "$d" ] && hits=$( { timeout "${T:-5}" find -H $d -type f -size -1024k -exec grep -ilE $gI 'jeeyio\.(com|net)|hosting\.fuckip\.me|narwhal-cloud/runman-agent' {} + 2>/dev/null </dev/null; [ $? -gt 2 ] && echo "$R/TIMEOUT"; } | sed "s#^$R##" |
+  grep -ivE '\.log([.-][0-9-]+)?$|/\.[^/]*_history$|/\.zhistory$|/\.histfile$|\.(jsonl|ndjson)([.-][0-9-]+)?$|^/(etc|opt|root|usr/local/etc|home/[^/]+)/(.*/)?(audit|logs?)/')
+# 没搜完：没有发现不等于干净
+case "$hits" in */TIMEOUT) part=1 ;; esac
+hits=$(echo "$hits" | grep -vx /TIMEOUT | head -60)
+hits_with() { echo "$hits" | grep . | while IFS= read -r f; do grep -qiE "$1" "$R$f" 2>/dev/null </dev/null && echo "$f"; done; }
+x=$( { [ -n "$live" ] && ps -eo args 2>/dev/null | grep -iE 'jeeyio\.(com|net)' | grep -v grep | mask; hits_with 'jeeyio\.(com|net)' | head -20; } )
+[ -n "$x" ] && hit "jeeyio:$(echo "$x" | count)" "$(echo "$x" | items 100 40)"
+
+# ---- Podman 批量容器：有代理核心，且同一镜像 ≥3 个容器或 ≥2 个容器开放 SSH 22 端口（自用的各种不同容器不算）----
+pl=""
+if [ -n "$live" ]; then
+  if command -v podman >/dev/null 2>&1; then
+    pl=$(timeout 3 podman ps --format '{{.Image}}|{{.Ports}}' 2>/dev/null </dev/null)
+    case $? in 124|137|143) part=1 ;; esac
+  fi
+  pc=$(echo "$pl" | count)
+  if [ "$pc" -ge 2 ] && { pgrep -x sing-box || pgrep -x xray; } >/dev/null 2>&1; then
+    top=$(echo "$pl" | grep . | cut -d'|' -f1 | sort | uniq -c | sort -rn | head -1)
+    tn=$(echo "$top" | awk '{print $1}')
+    # 端口列形如 "22/tcp"、"0.0.0.0:2201->22/tcp"、"->22-23/tcp"；前缀限定避免误中 2222/tcp
+    sn=$(echo "$pl" | cut -d'|' -f2- | grep -cE '(^|[ ,>-])22(/tcp|-[0-9]+/tcp)')
+    { [ "${tn:-0}" -ge 3 ] || [ "${sn:-0}" -ge 2 ]; } && hit podman_split "$(echo "$top" | awk '{print $2" x"$1}' | items 100 1),ssh22 x${sn:-0},running $pc"
+  fi
+else
+  cs="$R/var/lib/containers/storage"
+  if ls "$cs/overlay" 2>/dev/null | grep -q . && { [ -f "$R/usr/local/bin/sing-box" ] || [ -f "$R/usr/bin/sing-box" ] || [ -f "$R/usr/local/bin/xray" ] || [ -f "$R/usr/bin/xray" ]; }; then
+    top=$(grep -oE '"image":[[:space:]]*"[0-9a-f]{64}"' "$cs/overlay-containers/containers.json" 2>/dev/null | sort | uniq -c | sort -rn | head -1)
+    tn=$(echo "$top" | awk '{print $1}')
+    if [ "${tn:-0}" -ge 3 ]; then
+      id=$(echo "$top" | grep -oE '[0-9a-f]{64}')
+      # 只在同一镜像对象内（不跨 "}"）找名称
+      nm=$(grep -oE "\"id\":[[:space:]]*\"$id\"[^}]*\"names\":[[:space:]]*\[\"[^\"]+" "$cs/overlay-images/images.json" 2>/dev/null | head -1 | sed 's/.*\["//')
+      hit podman_split "$(echo "${nm:-${id:0:12}} x$tn" | items 100 1)"
+    fi
+  fi
+fi
+
+# ---- NarwhalCloud（fuckip.me）分销程序：两代 agent 的专有路径 / 服务 / 进程，任一即计 ----
+# runman = runman-agent（Rust）。只剩 /var/lib/runman-agent 说明装过、已卸载。rfw、8792 端口、lxcfs 另有通用用途，不单独计
+x=$(list_paths /usr/local/bin/runman-agent /etc/runman-agent /var/lib/runman-agent /run/runman-agent /etc/systemd/system/runman-agent.service \
+  /etc/systemd/system/lxcfs.service.d/runman.conf /etc/sysctl.d/90-runman.conf /etc/modules-load.d/runman.conf)
+if [ -n "$live" ]; then
+  pgrep -x runman-agent >/dev/null 2>&1 && x="${x}process runman-agent,"
+  n=$(ps -eo args 2>/dev/null | grep -cE '[[:space:]]__supervise[[:space:]]+[^[:space:]]*runtime\.json'); [ "${n:-0}" -gt 0 ] && x="${x}running instances $n,"
+  n=$(ls /run/systemd/transient 2>/dev/null | grep -cE '^runman-.+\.service$'); [ "${n:-0}" -gt 0 ] && x="${x}instance units $n,"
+  [ -e /sys/class/net/rmbr0 ] && x="${x}bridge rmbr0,"
+  timeout 2 nft list tables 2>/dev/null </dev/null | grep -qE '^table (inet|bridge) runman$' && x="${x}nft table runman,"
+fi
+u=$(list_units '^runman-[^ ]*\.(service|timer|socket)$' | grep -vE '^runman-(agent|podman-forwarding)\.service$' | head -5 | tr '\n' ',')
+[ -n "$u" ] && x="${x}units $u"
+if [ -n "$x" ]; then
+  n=$(ls "$R/var/lib/runman-agent/instances" 2>/dev/null | count); [ "${n:-0}" -gt 0 ] && x="${x}instance dirs $n,"
+  grep -qsE '^[[:space:]]*token[[:space:]]*=[[:space:]]*"[^"]+"' "$R/etc/runman-agent/config.toml" && x="${x}platform token set,"
+  hit runman "$(echo "${x%,}" | sed 's/["\\#|]/ /g' | cut -c1-400)"
+fi
+# narwhal_agent = 旧版 narwhal-agent（Go），含它的 podman / Incus / KVM 后端卸载后留下的状态
+x=$(list_paths /opt/narwhal-agent /var/lib/narwhal-agent /etc/narwhal-agent /etc/systemd/system/narwhal-agent.service /etc/sysctl.d/99-narwhalcloud.conf \
+  /etc/systemd/system/runman-podman-forwarding.service /usr/local/sbin/runman-podman-forwarding /etc/modules-load.d/runman-incus.conf \
+  /etc/containers/registries.conf.d/99-runman-mirror.conf /etc/containers/networks/narwhal-net.json)
+if [ -n "$live" ]; then
+  pgrep -x narwhal-agent >/dev/null 2>&1 && x="${x}process narwhal-agent,"
+  [ -e /sys/class/net/narwhal-net ] && x="${x}bridge narwhal-net,"
+fi
+grep -qs narwhalcloud "$R/var/lib/containers/storage/overlay-images/images.json" "$R/data/containers/storage/overlay-images/images.json" && x="${x}podman images narwhalcloud,"
+[ -e "$R/xfs_disk.img" ] && grep -qs 'graphroot = "/data/containers/storage"' "$R/etc/containers/storage.conf" && x="${x}podman storage /xfs_disk.img,"
+grep -qsF '8792/api/vm-status' "$R"/opt/vm-images/instances/*/cloudinit/user-data </dev/null && x="${x}/opt/vm-images cloud-init vm-status,"
+u=$(list_units '^narwhal-agent[^ ]*\.(service|timer|socket)$' | grep -vx 'narwhal-agent.service' | head -5 | tr '\n' ',')
+[ -n "$u" ] && x="${x}units $u"
+[ -n "$x" ] && hit narwhal_agent "$(echo "${x%,}" | sed 's/["\\#|]/ /g' | cut -c1-400)"
+# panel_run = 服务 / 代理配置里的品牌名，或配置目录里的平台对接地址（家目录下的隐藏文件只说明查过资料，不算）
+d=$(dirs /etc/systemd/system /usr/local/etc)
+x=$( { [ -n "$d" ] && grep -rioE $gI 'narwhalcloud|fuckip' $d 2>/dev/null </dev/null | sed "s#^$R##" | head -3; hits_with 'hosting\.fuckip\.me|narwhal-cloud/runman-agent' | grep -vE '^/(root|home/[^/]+)/\.' | head -5; } )
+[ -n "$x" ] && hit panel_run "$(echo "$x" | items 80 8)"
+x=$(hist_ops 'narwhal-?cloud|fuckip|runman-agent|narwhal-agent' "${HF[@]}")
+[ -n "$x" ] && hit "panel_hist:$(echo "$x" | count)" "$(echo "$x" | mask | items 90 3)"
+
+# ---- 卖流量程序：命中任意一种即计，只记录程序名和发现位置 ----
+# 输入每行「来源 名称」。从单词开头匹配：yournetwork、upsclient、learnfm 不算；pawns 要整词（pawnshop 不算）；myst 只认完全相同。
+# squid 是通用软件，只在发现其他卖流量程序时一并列出
+# grass 与地图软件 GRASS GIS 等重名，单独一个 grass 不算：只认确认过的镜像、桌面版程序和它留下的文件。dockweb 是同时挂 Grass 等多种插件的镜像
+farm() { LC_ALL=C awk '
+  function add(k, s) { if (!(k in src)) { ord[++m] = k; src[k] = s } else if (index("/" src[k] "/", "/" s "/") == 0) src[k] = src[k] "/" s }
+  BEGIN { n = split("packetstream=packetstream|psclient repocket=repocket traffmonetizer=traffmonetizer proxyrack=proxyrack mysterium=mysterium earnfm=earnfm peer2profit=peer2profit|p2pclient honeygain=honeygain idlepay=idlepay pawns=pawns([^a-z]|$) urnetwork=urnetwork earnapp=earnapp packetshare=packetshare bitping=bitping(d|[^a-z/]|$) grass=getgrass|grass[-_]?(node|desk|miner|community-node)|fungyx/better-grass|carbon2029/dockweb|(mrcolorrain|camislav|sicnull|217heidai|alone|cyrus0880|autonomylabxyz|double2trouble)/grass([:@]|$)", p, " ") }
+  { s = $1; v = tolower($0); sub(/^[^ ]+ +/, "", v)
+    for (i = 1; i <= n; i++) { e = index(p[i], "="); if (v ~ ("(^|[^a-z])(" substr(p[i], e + 1) ")")) add(substr(p[i], 1, e - 1), s) }
+    if (v == "myst") add("mysterium", s)
+    if (v ~ /(^|\/)ubuntu\/squid([:@]|$)/ || v == "squid-proxy") add("squid", s) }
+  END { if (m > (("squid" in src) ? 1 : 0)) for (i = 1; i <= m; i++) print ord[i] " " src[ord[i]] }'; }
+# 装在系统里的程序：$1=名称，其余=它的文件，有一个就算
+left() { local n="$1" f; shift; for f in "$@"; do { [ -e "$f" ] || [ -L "$f" ]; } && echo "files $n" && break; done; }
+# 容器看 Docker / Podman 自己的记录文件：只取镜像名和容器名，不读环境变量和命令
+dr=$(grep -ohE '"data-root"[[:space:]]*:[[:space:]]*"[^"]+' "$R/etc/docker/daemon.json" 2>/dev/null </dev/null | sed 's/.*"//')
+x=$( {
+  { grep -ohE '"(Image|Name)":"[^"]*' "$R"{/var/lib/docker,"${dr:-/none}",/var/snap/docker/common/var-lib-docker,/root/.local/share/docker,/home/*/.local/share/docker}/containers/*/config.v2.json
+    grep -ohE '\\"(image-name|name)\\":\\"[^"\\]*' "$R"/{var/lib,root/.local/share,home/*/.local/share}/containers/storage/*-containers/containers.json; } 2>/dev/null </dev/null | sed -E 's/^.*"[:\\]+"\/*//; s/^/container /'
+  [ -n "$live" ] && cat /proc/[0-9]*/comm 2>/dev/null | sed 's/^/process /'
+  grep -hE '^[[:space:]]*image:' "$R"/opt/stacks/*/{docker-,}compose.y*ml 2>/dev/null </dev/null | sed -E "s/^[[:space:]]*image:[[:space:]]*//; s/[\"']//g; s/[[:space:]].*$//; s/^/compose /"
+  left urnetwork "$R"/usr/local/bin/urnetwork "$R"/usr/local/bin/urnet-tools "$R"/opt/urnetwork-miner "$R"/root/deploy-urnetwork.sh "$R"/{root,home/*}/{.urnetwork,.local/share/urnetwork-provider,.config/systemd/user/urnetwork.service}
+  left earnapp "$R"/usr/bin/earnapp "$R"/etc/earnapp
+  left bitping "$R"/{root,home/*}/{.local/bin/bitpingd,bin/bitpingd,.bitpingd}
+  left getgrass "$R"/usr/lib/{Grass,grass-desktop} "$R"/{root,home/*}/.local/share/io.getgrass.desktop
+} | farm)
+[ -n "$x" ] && hit "farm:$(echo "$x" | count)" "$(echo "$x" | items 100 20)"
 CHECKEOF
 )
 
-
-
-# 从 qm guest exec 的 JSON 输出中提取 out-data 内容
-extract_out() {
-    # 输入: {"exitcode":0,"exited":1,"out-data":"CLEAN\n",...}
-    grep -o '"out-data"[[:space:]]*:[[:space:]]*"[^"]*"' \
-        | sed 's/.*:[[:space:]]*"//; s/"$//; s/\\n//g'
-}
-
-# GA 模式检测：进入 VM 内部
-check_vm_ga() {
-    local vmid="$1"
-    local out
-    # 运行时注入自定义特征（函数此时已定义），再 base64 编码
-    local script="$CHECK_SCRIPT"
-    if [ -f "$SIG_CONF" ]; then
-        local extra
-        extra=$(custom_ga_checks)
-        [ -n "$extra" ] && script="${script//# __CUSTOM_GA__/$extra}"
-    fi
-    local b64
-    b64=$(printf '%s' "$script" | base64 | tr -d '\n')
-    out=$(timeout "$GA_TIMEOUT" qm guest exec "$vmid" -- bash -c "echo $b64 | base64 -d | bash" 2>/dev/null | extract_out)
-    if echo "$out" | grep -q "FOUND:"; then
-        local ev
-        ev=$(echo "$out" | sed 's/.*FOUND://; s/[[:space:]]*$//')
-        echo "detected|ga|$ev"
-    elif echo "$out" | grep -q "CLEAN"; then
-        echo "clean|ga|"
-    else
-        # GA在线但exec被禁用/超时（如管理员策略）→ 归为待检测，走磁盘扫描
-        echo "needs_disk_scan|ga|ga_exec_disabled"
-    fi
-}
-
-# ---- 自定义特征库（/etc/chicken-signatures.conf，平台下发，每行: 类型|值|名称）----
-# 类型: path=文件/目录路径; service=systemd 服务名; history=history 关键词
-# 值与名称做字符白名单清洗，非法行直接跳过
-SIG_CONF="/etc/chicken-signatures.conf"
-
-_sig_clean() {
-    case "$1" in *[!A-Za-z0-9._/~:.-]*|"") return 1;; esac
-    return 0
-}
-
-# 磁盘模式：在挂载点下检查（调用方 check_vm_disk 的局部 found 会被追加——bash 动态作用域）
-custom_disk_checks() {
+# 自定义特征：平台下发，每行「类型|值|名称」，类型为 path / service / history。值和名称只接受白名单字符，其余行跳过
+sig_clean() { case "$1" in *[!A-Za-z0-9._/~:-]*|"") return 1 ;; esac; }
+custom_checks() {
     [ -f "$SIG_CONF" ] || return 0
-    local stype svalue sname
-    while IFS='|' read -r stype svalue sname; do
-        case "$stype" in path|service|history) ;; *) continue;; esac
-        _sig_clean "$svalue" || continue
-        _sig_clean "$sname" || sname="custom"
-        case "$stype" in
-            path)    case "$svalue" in *..*) continue;; esac; [ -e "$MOUNT_POINT$svalue" ] && found="${found}sigp:${sname} " ;;
-            service) ls "$MOUNT_POINT/etc/systemd/system/" 2>/dev/null | grep -qiF "$svalue" && found="${found}sigs:${sname} " ;;
-            history) grep -qiF "$svalue" "$MOUNT_POINT/root/.bash_history" 2>/dev/null && found="${found}sigh:${sname} " ;;
+    local t v n
+    while IFS='|' read -r t v n; do
+        sig_clean "$v" || continue
+        sig_clean "$n" || n="custom"
+        case "$t" in
+            path)    case "$v" in *..*) ;; *) echo "has '$v' && hit sigp:$n" ;; esac ;;
+            service) echo "if [ -n \"\$live\" ]; then systemctl is-active --quiet '$v' 2>/dev/null; else ls \"\$R/etc/systemd/system/\" 2>/dev/null | grep -qiF -- '$v'; fi && hit sigs:$n" ;;
+            history) echo "[ \${#HF[@]} -gt 0 ] && grep -qiF -- '$v' \"\${HF[@]}\" 2>/dev/null </dev/null && hit sigh:$n" ;;
         esac
     done < "$SIG_CONF"
 }
 
-# GA 模式：生成追加进 guest 检测脚本的自定义检查片段
-custom_ga_checks() {
-    [ -f "$SIG_CONF" ] || return 0
-    local stype svalue sname
-    while IFS='|' read -r stype svalue sname; do
-        case "$stype" in path|service|history) ;; *) continue;; esac
-        _sig_clean "$svalue" || continue
-        _sig_clean "$sname" || sname="custom"
-        case "$stype" in
-            path)    printf "[ -e '%s' ] && found=\"\${found}sigp:%s \"\n" "$svalue" "$sname" ;;
-            service) printf "systemctl is-active --quiet '%s' 2>/dev/null && found=\"\${found}sigs:%s \"\n" "$svalue" "$sname" ;;
-            history) printf "for h in /root/.bash_history /home/*/.bash_history; do [ -f \"\$h\" ] && grep -qiF '%s' \"\$h\" 2>/dev/null && found=\"\${found}sigh:%s \"; done\n" "$svalue" "$sname" ;;
-        esac
-    done < "$SIG_CONF"
+check_script() {
+    printf '%s\n' "$CHECK_SCRIPT"
+    custom_checks
+    echo 'if [ -n "$found" ]; then echo "FOUND:$found$det"; elif [ -n "$part" ]; then echo PARTIAL; else echo CLEAN; fi'
 }
 
-# 磁盘挂载检测：复制磁盘→qemu-nbd只读挂载→检查文件系统
-check_vm_disk() {
-    local vmid="$1"
-
-    # 收集全部磁盘（容量降序）：第一台可能是 EFI/ovmf vars 小盘，扫它只会误报 clean
-    local disks=""
-    local line vol sz
-    while IFS= read -r line; do
-        vol=$(echo "$line" | sed 's/^[^:]*: *//; s/,.*//')
-        sz=$(echo "$line" | grep -oE 'size=[0-9]+[KMGT]' | cut -d= -f2)
-        disks="${disks}${sz:-0}|${vol}\n"
-    done < <(qm config "$vmid" 2>/dev/null | grep -E '^(scsi|virtio|sata|ide)[0-9]+:')
-    if [ -z "$disks" ]; then
-        echo "error|disk|no_disk_config"; return
-    fi
-    # 容量转 MB 排序（降序），<2048M 的小盘（EFI/vars）跳过
-    local sorted
-    sorted=$(echo -e "$disks" | awk -F'|' '{
-        u=substr($1, length($1)); n=substr($1, 1, length($1)-1)+0;
-        m = (u=="T") ? n*1048576 : (u=="G") ? n*1024 : (u=="M") ? n : int(n/1024);
-        if (m >= 2048) print m"|"$2
-    }' | sort -t'|' -k1 -rn | cut -d'|' -f2)
-    if [ -z "$sorted" ]; then
-        echo "error|disk|no_suitable_disk"; return
-    fi
-
-    modprobe nbd max_part=8 2>/dev/null || true
-    mkdir -p "$MOUNT_POINT"
-
-    local result="error|disk|no_mountable_fs"
-    local disk_vol real_path part fstype mopts mounted
-    for disk_vol in $sorted; do
-        real_path=$(pvesm path "$disk_vol" 2>/dev/null)
-        [ -z "$real_path" ] && continue
-        qemu-nbd --disconnect /dev/nbd1 >/dev/null 2>&1 || true
-        sleep 1
-        if ! qemu-nbd --read-only --connect=/dev/nbd1 "$real_path" 2>/dev/null; then
-            continue
-        fi
-        sleep 2
-        mounted=0
-        # 动态枚举分区（含整盘兜底），vfat 一律跳过（EFI 分区不可能有切鸡特征）
-        for part in $(ls -d /dev/nbd1p* 2>/dev/null) /dev/nbd1; do
-            fstype=$(blkid -s TYPE -o value "$part" 2>/dev/null)
-            [ -z "$fstype" ] && continue
-            [ "$fstype" = "vfat" ] && continue
-            mopts="ro"
-            case "$fstype" in
-                ext2|ext3|ext4) mopts="ro,noload" ;;
-                xfs)            mopts="ro,norecovery" ;;
-                btrfs)          mopts="ro" ;;
-            esac
-            if mount -o "$mopts" "$part" "$MOUNT_POINT" 2>/dev/null || mount -o ro "$part" "$MOUNT_POINT" 2>/dev/null; then
-                mounted=1; break
-            fi
-        done
-
-        if [ $mounted -eq 1 ]; then
-            local found=""
-            [ -d "$MOUNT_POINT/opt/incus" ] && found="${found}incus_dir "
-            [ -e "$MOUNT_POINT/usr/local/bin/incushlii-agent" ] && found="${found}incushlii_agent "
-            [ -d "$MOUNT_POINT/var/lib/incus" ] && found="${found}incus_data "
-            # LXD 需有运营痕迹才计: 已init或有容器/存储池(纯目录是Debian闲置包, 不算)
-            lxd_used=""
-            [ -f "$MOUNT_POINT/var/lib/lxd/lxd.db" ] && lxd_used=1
-            [ -d "$MOUNT_POINT/var/lib/lxd/database" ] && lxd_used=1
-            ls "$MOUNT_POINT/var/lib/lxd/containers" 2>/dev/null | grep -q . && lxd_used=1
-            ls "$MOUNT_POINT/var/lib/lxd/disks" 2>/dev/null | grep -q . && lxd_used=1
-            [ -n "$lxd_used" ] && found="${found}lxd "
-            # NodeHatch 痕迹（zabbly 源是它 install.sh 写入的 Incus 软件源）
-            [ -f "$MOUNT_POINT/etc/apt/sources.list.d/zabbly-incus-stable.sources" ] && found="${found}zabbly_incus "
-            # nodeget-agent 是开源监控 NodeGet 的正常组件，不是切鸡特征，不检测
-            local svc
-            svc=$(ls "$MOUNT_POINT/etc/systemd/system/" 2>/dev/null | grep -ciE "incus|shlii|nodehatch" || true)
-            local det=""
-            [ "${svc:-0}" -gt 0 ] && found="${found}svc:${svc} " \
-              && det="##svc=$(ls "$MOUNT_POINT/etc/systemd/system/" 2>/dev/null | grep -iE "incus|shlii|nodehatch" | sed 's/["\\#|,]/ /g' | tr '\n' ',' | sed 's/,$//')"
-            local hc
-            hc=$(grep -ciE "shlii\.io|incushlii|nodehatch|docs\.nodehatch\.com" "$MOUNT_POINT/root/.bash_history" 2>/dev/null || true)
-            [ "${hc:-0}" -gt 0 ] && found="${found}hist:${hc} " \
-              && det="${det}##hist=$(grep -ihE "shlii\.io|incushlii|nodehatch|docs\.nodehatch\.com" "$MOUNT_POINT/root/.bash_history" 2>/dev/null | sed 's/["\\#|,]/ /g' | cut -c1-100 | tr '\n' ',' | sed 's/,$//')"
-            custom_disk_checks
-            umount "$MOUNT_POINT" 2>/dev/null
-            if [ -n "$found" ]; then
-                result="detected|disk|${found% }${det}"
-            else
-                result="clean|disk|"
-            fi
-            qemu-nbd --disconnect /dev/nbd1 >/dev/null 2>&1 || true
-            break
-        fi
-        qemu-nbd --disconnect /dev/nbd1 >/dev/null 2>&1 || true
+# ---- 宿主机侧 ----
+THREADS=$(nproc)
+host_busy() { awk -v n="$THREADS" '{ exit !($1 >= n) }' /proc/loadavg; }
+# 繁忙时等待，到 CHICKEN_WAIT_UNTIL（秒级时间戳）为止。空行会由主进程写到标准输出，连接断开时整个扫描随之结束
+wait_idle() {
+    while host_busy; do
+        [ "$(date +%s)" -lt "${CHICKEN_WAIT_UNTIL:-0}" ] || return 1
+        echo
+        sleep 10
     done
-
-    rmdir "$MOUNT_POINT" 2>/dev/null || true
-    echo "$result"
 }
 
-# 检测单个 VM 并输出一行 JSON
-# 注意：批量模式通过 xargs 带 --vmid 自调用，此时 MODE=="single"，
-# 不能用 MODE 区分批量/单台 —— 批量调用的标志是显式传了 --vmstatus
-detect_and_output() {
-    local vmid="$1" vmstatus="$2"
-    local batch=false
-    [ -n "$vmstatus" ] && batch=true
+# 读取 VM 配置的当前段（快照段之前）和 UUID。读不到就不知道是哪台 VM，不能记录结果
+load_conf() {
+    CONF=$(sed '/^\[/,$d' "$CONF_DIR/$TARGET_VMID.conf" 2>/dev/null) && [ -n "$CONF" ] || { ev="no_config"; return 1; }
+    UUID=$(grep '^smbios1:' <<<"$CONF" | grep -oE 'uuid=[0-9a-fA-F-]{36}' | head -1 | cut -d= -f2 | tr 'A-F' 'a-f')
+    return 0 # 没有 UUID 的 VM 也要检查
+}
 
-    # 批量模式：stopped VM 跳过（磁盘扫描太慢，需手动触发）
-    if $batch && [ "$vmstatus" != "running" ]; then
-        echo "{\"vmid\":\"$vmid\",\"method\":\"none\",\"status\":\"skipped\",\"evidence\":\"vm_stopped\"}"
-        return
-    fi
+# 以下检查函数把结果写入 st（状态）、m（方式）、ev（证据）
+set_result() { # 检查的输出 → 结果；$2=没有有效输出或没查完时的状态 $3=没有有效输出时的证据
+    case "$1" in
+        *FOUND:*)   st="detected"; ev="${1#*FOUND:}"; ev="${ev%%$'\n'*}" ;;
+        *PARTIAL*)  st="$2"; ev="check_incomplete" ;;
+        *CLEAN*)    st="clean"; ev="" ;;
+        *)          st="$2"; ev="$3" ;;
+    esac
+}
 
-    local r
-    if [ "$FORCE_DISK" = true ]; then
-        r=$(check_vm_disk "$vmid")
-    elif timeout 3 qm guest cmd "$vmid" ping &>/dev/null; then
-        r=$(check_vm_ga "$vmid")
-    elif $batch; then
-        # 批量模式无GA → 标记待磁盘扫描（不阻塞批量）
-        r="needs_disk_scan|none|no_guest_agent"
+check_vm_ga() {
+    local b64 out
+    b64=$(check_script | base64 | tr -d '\n')
+    # timeout 在 VM 内执行：宿主机这边中断后，VM 里的检查也会自己结束
+    out=$(timeout "$GA_TIMEOUT" qm guest exec "$1" -- timeout 10 bash -c "R=; eval \"\$(echo $b64 | base64 -d)\"" 2>/dev/null)
+    m="ga"
+    if grep -qE '"exitcode"[[:space:]]*:[[:space:]]*(124|137|143)' <<<"$out"; then
+        out="PARTIAL"
     else
-        # 单台模式无GA → 磁盘挂载
-        r=$(check_vm_disk "$vmid")
+        out=$(grep -o '"out-data"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$out" | sed 's/^[^:]*:[[:space:]]*"//; s/"$//; s/\\n//g')
     fi
-
-    local st m ev
-    st=$(echo "$r" | cut -d'|' -f1)
-    m=$(echo "$r" | cut -d'|' -f2)
-    ev=$(echo "$r" | cut -d'|' -f3)
-    echo "{\"vmid\":\"$vmid\",\"method\":\"$m\",\"status\":\"$st\",\"evidence\":\"$ev\"}"
+    # 没有有效输出：执行被禁用、超时，或 VM 内没有 bash
+    set_result "$out" needs_disk_scan ga_exec_disabled
 }
 
-# ---- oneline 模式（供 xargs 并行调用）----
-if [ "$ONELINE" = true ]; then
-    detect_and_output "$TARGET_VMID" "$VM_STATUS"
-    exit 0
-fi
+# ---- 磁盘模式：检查一台已关机 VM ----
+# 磁盘内容由客户控制，恶意的文件系统可以让内核崩溃，所以宿主机内核不解析它。
+# 用宿主机自己的内核和几个常用工具拼一个内存系统，由 QEMU 启动成临时小虚拟机，客户磁盘只读接入，查完即销毁。
+# 宿主机上不装软件、不挂载、不占用 nbd 设备。
+WORK=""
+HELPER_PID=""
+disk_cleanup() {
+    [ -n "$HELPER_PID" ] && kill "$HELPER_PID" 2>/dev/null && wait "$HELPER_PID" 2>/dev/null
+    [ -n "$WORK" ] && rm -rf -- "${WORK:?}"
+    HELPER_PID=""; WORK=""
+}
 
-# ---- 单台模式 ----
-if [ "$MODE" = "single" ] && [ -n "$TARGET_VMID" ]; then
-    echo '{"results":['
-    # 第三参数留空 = 非批量（无GA时走磁盘挂载完整检测）
-    detect_and_output "$TARGET_VMID" ""
-    echo ']}'
-    exit 0
-fi
+# 小虚拟机里的第一个程序：找到 Linux 系统，按它的 fstab 只读挂好，跑同一份检查，结果写到串口
+HELPER_INIT=$(cat <<'INITEOF'
+#!/bin/bash
+export PATH=/bin
+mkdir -p /proc /sys /dev /run/lock /sysroot
+mount -t proc p /proc; mount -t sysfs s /sys; mount -t devtmpfs d /dev
+rmdir /root # 内核自带的空目录
+modprobe -a virtio_pci virtio_blk dm_mod
+# 依次是 ext4、xfs、btrfs 的选项：都不回放日志
+mnt() { local o; for o in noload norecovery,nouuid rescue=nologreplay; do mount -o "ro,$o${3:+,$3}" "$1" "$2" && return 0; done; return 1; }
+other_mounts() {
+  while read -r dev mp type opts _; do
+    case "$dev" in "#"*|"") continue ;; /dev/sd*) dev="/dev/vd${dev#/dev/sd}" ;; /dev/disk/by-uuid/*) dev="UUID=${dev##*/}" ;; esac
+    case "$mp:$type" in /:*|[!/]*|*:swap|*:tmpfs|*:proc|*:sysfs|*:devpts) continue ;; esac
+    sub=""; case "$opts" in *subvol*=*) sub="subvol${opts#*subvol}"; sub="${sub%%,*}" ;; esac
+    case ",$opts," in *,bind,*|*,rbind,*) mount --bind "/sysroot$dev" "/sysroot$mp" ;; *) mnt "$dev" "/sysroot$mp" "$sub" ;; esac && continue
+    # 没挂上的地方可能有要检查的内容；启动分区、系统目录和光驱软驱除外
+    case "$mp/:$type:$dev" in /boot/*|/efi/*|/proc/*|/sys/*|/dev/*|/run/*|*iso9660*|*:/dev/sr*|*:/dev/cdrom*|*:/dev/fd*) ;; *) P=1 ;; esac
+  done < /sysroot/etc/fstab
+  # 用 systemd 挂载的目录没有挂
+  grep -hs '^Where=' /sysroot/etc/systemd/system/*.mount | grep -qvE '=/(snap|var/snap|var/lib/snapd|tmp|boot|efi|run|sys|proc|dev)(/|$)' && P=1
+  # 指向别处、这里打不开的软链
+  for dev in opt root home var usr/local var/lib opt/stacks var/lib/{docker,containers,incus,lxd}; do [ -L "/sysroot/$dev" ] && [ ! -e "/sysroot/$dev" ] && P=1; done
+}
+{
+  echo READY
+  lvm vgchange -ay --noudevsync --config 'activation{udev_sync=0 udev_rules=0} devices{use_devicesfile=0 obtain_device_list_from_udev=0}' >/dev/null
+  for d in /dev/vd* /dev/mapper/*; do
+    for s in "" subvol=@ subvol=root; do
+      mnt "$d" /sysroot "$s" || continue
+      if [ -f /sysroot/etc/passwd ]; then
+        # 绝对软链（如 /var/lib/docker → /data/docker）从这台小虚拟机的根目录解析：把客户系统的顶层目录链接过来。
+        # /etc 和 /usr 除外：里面的 ld.so.preload、modprobe.d 会让这里的程序执行客户的代码
+        for e in /sysroot/*; do case "$e" in */etc|*/usr) ;; *) [ -e "/${e##*/}" ] || ln -s "$e" / ;; esac; done
+        P=""; other_mounts
+        P=$P R=/sysroot T=60 bash /check
+      fi
+      umount -R /sysroot
+    done
+  done
+} 2>/dev/null >/dev/ttyS0
+echo b > /proc/sysrq-trigger
+INITEOF
+)
 
-# ---- 批量模式：xargs 并行自调用 ----
-# 进度文件：每处理完一个 VM 写入 "已处理数 已发现数"，供平台后端轮询实现实时进度
-PROGRESS_FILE="${CHICKEN_PROGRESS:-}"
-[ -n "$PROGRESS_FILE" ] && : > "$PROGRESS_FILE" 2>/dev/null
+# 在 $WORK 里生成内存系统；内核用正在运行的版本，它的文件已被升级清理掉时用最新的
+build_helper() {
+    local r="$WORK/root" b p
+    KVER=$(uname -r)
+    [ -r "/boot/vmlinuz-$KVER" ] || KVER=$(for p in /lib/modules/*; do [ -r "/boot/vmlinuz-${p##*/}" ] && echo "${p##*/}"; done | sort -V | tail -1)
+    [ -n "$KVER" ] && mkdir -p "$r/bin" "$r/sbin" || return 1
+    for b in bash awk grep find sed cut head tr sort uniq ls cat ln rmdir timeout mount umount mkdir modprobe lvm; do
+        p=$(readlink -f "$(command -v "$b")") && cp "$p" "$r/bin/$b" || return 1
+        ldd "$p" | grep -oE '/[^ ]+'
+    done | sort -u | xargs cp -L --parents -t "$r" || return 1
+    ln -s ../bin/modprobe "$r/sbin/modprobe" # 内核按这个路径自动加载模块
+    (cd / && cp -R --parents "lib/modules/$KVER"/modules.* "lib/modules/$KVER"/kernel/{crypto,lib,arch/x86/{crypto,lib},fs/{ext4,jbd2,mbcache*,xfs,btrfs},drivers/{md,virtio,block/virtio*}} "$r")
+    printf '%s\n' "$HELPER_INIT" > "$r/init" && chmod +x "$r/init" && check_script > "$r/check" &&
+        (cd "$r" && find . | cpio -o -H newc --quiet) > "$WORK/initrd"
+} 2>/dev/null
+
+check_vm_disk() {
+    local vmid="$1" vol path fmt drives=()
+    m="disk"; st="error"; ev="helper_failed"
+    trap disk_cleanup EXIT
+    trap 'exit 143' TERM INT HUP
+    WORK=$(mktemp -d /var/tmp/chicken-check.XXXXXX) && : > "$WORK/begin" || return
+    # 从这里开始，客户随时可能开机
+    started() { [ "$RUN_DIR/qemu-server/$vmid.pid" -nt "$WORK/begin" ] && ev="vm_started"; }
+    [ "$(qm status "$vmid" 2>/dev/null)" = "status: stopped" ] || { ev="vm_not_stopped"; return; }
+    grep -q '^lock:' <<<"$CONF" && { ev="vm_locked"; return; }
+    { host_busy || awk '$1 == "MemAvailable:" { exit !($2 < 2097152) }' /proc/meminfo; } && { ev="host_busy"; return; }
+    while IFS= read -r vol; do
+        path=$(pvesm path "$vol" 2>/dev/null </dev/null)
+        case "$path" in rbd:*) ;; *) [ -e "$path" ] || { ev="disk_unavailable"; return; } ;; esac
+        # 格式按卷名写死，不让 QEMU 猜：raw 盘的内容由客户控制，可以伪造成引用宿主机文件的镜像
+        case "$vol" in *.qcow2) fmt=qcow2 ;; *.vmdk) fmt=vmdk ;; *) fmt=raw ;; esac
+        # force-share：客户此时开机不会因为磁盘被占用而失败
+        drives+=(-drive "file=${path//,/,,},format=$fmt,if=virtio,read-only=on,force-share=on")
+    done < <(grep -E '^(scsi|virtio|sata|ide)[0-9]+:' <<<"$CONF" | grep -v 'media=cdrom' | sed 's/^[^:]*: *//; s/,.*//')
+    [ ${#drives[@]} -gt 0 ] || { ev="no_disk"; return; }
+
+    build_helper && ! started || return
+    # 输出文件限 1 MB；最长 200 秒，脚本被强杀时小虚拟机也会自己结束
+    ( ulimit -f 1024; exec timeout -k 5 200 kvm -nodefaults -no-user-config -display none -no-reboot -accel kvm -accel tcg -cpu max -m 512 \
+        -kernel "/boot/vmlinuz-$KVER" -initrd "$WORK/initrd" -append "console=tty0 quiet panic=-1" -serial "file:$WORK/out" "${drives[@]}" ) </dev/null >/dev/null 2>&1 &
+    HELPER_PID=$!
+    # 客户开机时立即放手。读到的内容可能不完整，结果作废
+    while kill -0 "$HELPER_PID" 2>/dev/null; do
+        started && return
+        sleep 1
+    done
+    wait "$HELPER_PID"; [ $? -eq 124 ] && echo PARTIAL >> "$WORK/out" # 到时限还没查完
+    grep -qs READY "$WORK/out" && set_result "$(cat "$WORK/out")" error no_linux_root
+    disk_cleanup
+    [ "$(qm status "$vmid" 2>/dev/null)" = "status: stopped" ] || { st="error"; ev="vm_started"; }
+}
+
+# 输出一行 JSON。VM 内的输出由客户控制：去掉引号、反斜杠和控制字符并限长，一台 VM 就不能破坏整台宿主机的结果
+emit() {
+    local u="$UUID"
+    # VMID 在等待或检查期间给了别的 VM：结果作废
+    [ "$ev" = no_config ] || { load_conf && [ "$UUID" = "$u" ]; } || { st="error"; ev="no_config"; }
+    ev=$(printf '%s' "$ev" | LC_ALL=C tr -d '"\\\000-\037\177' | head -c 3500)
+    printf '{"vmid":"%s","uuid":"%s","method":"%s","status":"%s","evidence":"%s"}\n' "$TARGET_VMID" "$UUID" "$m" "$st" "$ev"
+}
+
+st=""; m="none"; ev=""; CONF=""; UUID=""
+case "$MODE" in
+    root)
+        R=$(readlink -f "$TARGET_ROOT") && [ -n "$R" ] && [ "$R" != / ] && R="$R" bash -c "$(check_script)" </dev/null
+        exit
+        ;;
+    oneline)
+        if ! load_conf; then
+            st="skipped"
+        elif [ "$VM_STATUS" != "running" ]; then
+            st="skipped"; ev="vm_stopped"
+        elif ! wait_idle; then
+            st="skipped"; ev="host_busy"
+        elif timeout 3 qm guest cmd "$TARGET_VMID" ping &>/dev/null; then
+            check_vm_ga "$TARGET_VMID"
+        else
+            st="needs_disk_scan"; ev="no_guest_agent"
+        fi
+        emit
+        exit 0
+        ;;
+    single)
+        if ! load_conf; then
+            st="error"
+        elif [ "$FORCE_DISK" = false ] && timeout 3 qm guest cmd "$TARGET_VMID" ping &>/dev/null; then
+            check_vm_ga "$TARGET_VMID"
+        else
+            check_vm_disk "$TARGET_VMID"
+        fi
+        echo '{"results":['
+        emit
+        echo ']}'
+        exit 0
+        ;;
+esac
+
+# ---- 批量模式 ----
+{ exec 8>"$RUN_DIR/chicken-check.lock"; } 2>/dev/null && flock -n 8 || { echo '{"results":[],"error":"scan_running"}'; exit 0; }
+# 集群文件系统没挂载时 qm list 可能正常退出但列表为空，不能当成 VM 都没了
+[ -d "$CONF_DIR" ] && list=$(qm list 2>/dev/null) || { echo '{"results":[],"error":"qm_list_failed"}'; exit 0; }
+export CHICKEN_WAIT_UNTIL="${CHICKEN_WAIT_UNTIL:-$(($(date +%s) + 1200))}"
+parallel=$((THREADS / 4)); [ "$parallel" -gt 4 ] && parallel=4; [ "$parallel" -lt 1 ] && parallel=1
+# 进度文件：每处理完一台写入「已处理数 已发现数」，供平台轮询
+PROGRESS_FILE="${CHICKEN_PROGRESS:-/dev/null}"
 
 echo '{"results":['
-sep=""
-n=0; found=0
-qm list 2>/dev/null | awk 'NR>1 && $1 ~ /^[0-9]+$/ {print $1"|"$(NF-3)}' \
-    | xargs -P "$PARALLEL" -I LINE bash -c 'v="${1%%|*}"; s="${1##*|}"; exec "'"$SELF"'" --oneline --vmid "$v" --vmstatus "$s"' _ LINE \
-    | while IFS= read -r line; do
-        [ -z "$line" ] && continue
-        n=$((n+1))
-        case "$line" in *'"detected"'*) found=$((found+1));; esac
-        printf '%s%s' "$sep" "$line"
-        sep=","
-        [ -n "$PROGRESS_FILE" ] && echo "$n $found" > "$PROGRESS_FILE" 2>/dev/null
-      done
-echo
-echo ']}'
+awk 'NR>1 && $1 ~ /^[0-9]+$/ {print $1, $(NF-3)}' <<<"$list" \
+    | xargs -r -P "${CHICKEN_PARALLEL:-$parallel}" -n 2 bash "$SELF" --oneline \
+    | {
+        sep=""; n=0; found=0
+        while IFS= read -r line; do
+            [ -z "$line" ] && { echo; continue; }
+            n=$((n + 1))
+            case "$line" in *'"detected"'*) found=$((found + 1)) ;; esac
+            printf '%s%s\n' "$sep" "$line"
+            sep=","
+            echo "$n $found" 2>/dev/null > "$PROGRESS_FILE" || true
+        done
+    }
+rc=$?
+[ "$PROGRESS_FILE" = /dev/null ] || rm -f "$PROGRESS_FILE" # 先清理：连接已断开时下面的输出会让脚本退出
+# 有子进程被杀时列表不完整：平台不能据此认为没出现的 VM 已删除
+[ $rc -eq 0 ] && echo ']}' || echo '],"error":"incomplete"}'
+exit 0

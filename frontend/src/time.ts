@@ -24,7 +24,7 @@ export function timeAgo(t: string | null | undefined): string {
 }
 
 /** 解析 UTC 时间字符串（SQLite 的 CURRENT_TIMESTAMP 没有 Z 后缀） */
-function parseUtcDate(t: string): Date {
+export function parseUtcDate(t: string): Date {
   // 如果已经有 Z 或 +，直接解析
   if (t.endsWith('Z') || t.includes('+')) return new Date(t)
   // SQLite 的格式：2026-09-01 09:00:12，当作 UTC
