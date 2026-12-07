@@ -233,6 +233,7 @@ async function fetchLogs() {
       <!-- 端口封堵 -->
       <div class="card" v-if="tab === 'ports'" id="ports" style="margin-bottom: 16px;">
         <h3 style="margin: 0 0 12px; font-size: 16px;">端口封堵列表</h3>
+        <p style="font-size: 13px; color: var(--text-secondary); margin: 0 0 12px;">发往 Gmail（Google 自有地址段）的 465、587 始终放行，发往其他地方的照常封堵。</p>
         <div class="table-container">
           <table>
             <thead><tr><th>名称</th><th>端口（TCP）</th><th>状态</th><th>操作</th></tr></thead>

@@ -12,10 +12,10 @@ use crate::mfa_tests::memory_db;
 
 const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/chicken-check.sh");
 
-struct Dir(PathBuf);
+pub(crate) struct Dir(pub(crate) PathBuf);
 
 impl Dir {
-    fn new(files: &[(&str, &str)]) -> Self {
+    pub(crate) fn new(files: &[(&str, &str)]) -> Self {
         let dir = Dir(std::env::temp_dir().join(format!("pat-scan-test-{}", uuid::Uuid::new_v4())));
         fs::create_dir_all(&dir.0).unwrap();
         for (path, content) in files {

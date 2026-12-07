@@ -72,7 +72,11 @@ if systemctl is-active pve-firewall >/dev/null 2>&1; then echo '警告: PVE 防�
 echo '预检通过'"#.to_string(), None)
 }
 
-/// netguard 安装任务（上传脚本 + 写配置 + install）
+/// 新脚本和新配置先放在这里，规则应用成功后才由脚本换成正式文件
+const NETGUARD_NEW: &str = "/usr/local/sbin/vm-netguard.sh.new";
+const NETGUARD_CONF_NEW: &str = "/etc/vm-netguard.conf.new";
+
+/// netguard 安装与更新共用，每次都带上脚本。配置被 iptables 拒绝时，节点上的规则和文件保持原样
 pub async fn netguard_install(state: &Arc<AppState>, host_id: i64) -> anyhow::Result<JobSpec> {
     let conf = netguard_conf(&state.db, host_id).await?;
     Ok(JobSpec {
@@ -82,56 +86,27 @@ pub async fn netguard_install(state: &Arc<AppState>, host_id: i64) -> anyhow::Re
         queue_ttl_secs: 1800,
         steps: vec![
             netguard_precheck(),
-            StepSpec {
-                name: "上传 vm-netguard 脚本".into(),
-                command: upload_cmd(NETGUARD_SCRIPT, "/usr/local/sbin/vm-netguard.sh"),
-                rollback_command: Some("rm -f /usr/local/sbin/vm-netguard.sh".into()),
-                rerun_safe: true,
-            },
-            StepSpec {
-                name: "下发管控配置".into(),
-                command: format!("echo '{}' | base64 -d > /etc/vm-netguard.conf.tmp && mv /etc/vm-netguard.conf.tmp /etc/vm-netguard.conf", b64(&conf)),
-                rollback_command: Some("rm -f /etc/vm-netguard.conf".into()),
-                rerun_safe: true,
-            },
-            step("安装并应用", "/usr/local/sbin/vm-netguard.sh install".into(),
-                Some("/usr/local/sbin/vm-netguard.sh uninstall".into())),
+            step("下发并应用", format!(
+                "{} && echo '{}' | base64 -d > {NETGUARD_CONF_NEW} && bash {NETGUARD_NEW} install {NETGUARD_CONF_NEW} && rm -f {NETGUARD_NEW}",
+                upload_cmd(NETGUARD_SCRIPT, NETGUARD_NEW), b64(&conf)
+            ), Some(format!(
+                // 规则已经改动过就不能算回滚成功，让任务显示需要检查
+                "rm -f {NETGUARD_NEW} {NETGUARD_CONF_NEW}; [ ! -e /run/vm-netguard.partial ] || {{ echo '节点上的规则可能已更新了一部分，请重新下发' >&2; exit 1; }}"
+            ))),
         ],
     })
 }
 
-/// netguard 配置变更任务（备份旧配置 + 下发 + apply；失败回滚到上一版本配置并重载）
-pub async fn netguard_apply(state: &Arc<AppState>, host_id: i64) -> anyhow::Result<JobSpec> {
-    let conf = netguard_conf(&state.db, host_id).await?;
-    Ok(JobSpec {
-        kind: "netguard.apply".into(),
-        failure_policy: POLICY_FAIL_CLOSED.into(),
-        timeout_secs: 120,
-        queue_ttl_secs: 1800,
-        steps: vec![
-            step("备份当前配置",
-                "cp -a /etc/vm-netguard.conf /etc/vm-netguard.conf.bak".into(),
-                None),
-            StepSpec {
-                name: "下发管控配置".into(),
-                command: format!("echo '{}' | base64 -d > /etc/vm-netguard.conf.tmp && mv /etc/vm-netguard.conf.tmp /etc/vm-netguard.conf", b64(&conf)),
-                rollback_command: Some("cp -a /etc/vm-netguard.conf.bak /etc/vm-netguard.conf".into()),
-                rerun_safe: true,
-            },
-            // apply 失败 → 回滚 = 恢复旧配置并按旧配置重建规则（回到上一可用版本）
-            step("应用规则", "/usr/local/sbin/vm-netguard.sh apply".into(),
-                Some("cp -a /etc/vm-netguard.conf.bak /etc/vm-netguard.conf && /usr/local/sbin/vm-netguard.sh apply".into())),
-        ],
-    })
-}
-
+/// 用平台自带的脚本卸载：节点上可能是旧版脚本，清不掉 PVE-shell 留下的规则
 pub fn netguard_uninstall() -> JobSpec {
     JobSpec {
         kind: "netguard.uninstall".into(),
         failure_policy: POLICY_FAIL_CLOSED.into(),
         timeout_secs: 120,
         queue_ttl_secs: 1800,
-        steps: vec![step("卸载 netguard", "/usr/local/sbin/vm-netguard.sh uninstall".into(), None)],
+        steps: vec![step("卸载 netguard", format!(
+            "{} && bash {NETGUARD_NEW} uninstall && rm -f {NETGUARD_NEW}", upload_cmd(NETGUARD_SCRIPT, NETGUARD_NEW)
+        ), None)],
     }
 }
 
@@ -196,48 +171,31 @@ pub fn netguard_status() -> JobSpec {
 
 /// arpfilter 安装任务（mode = passive / static）
 pub async fn arpfilter_install(state: &Arc<AppState>, host_id: i64, mode: &str) -> anyhow::Result<JobSpec> {
-    let (script, dest, unit) = match mode {
-        "passive" => (ARPFILTER_PASSIVE, "/usr/local/sbin/pve-arpfilter.py", "pve-arpfilter"),
-        "static" => (ARPFILTER_STATIC, "/usr/local/sbin/pve-arpfilter-static.py", "pve-arpfilter-static"),
+    let (script, dest) = match mode {
+        "passive" => (ARPFILTER_PASSIVE, "/usr/local/sbin/pve-arpfilter.py"),
+        "static" => (ARPFILTER_STATIC, "/usr/local/sbin/pve-arpfilter-static.py"),
         _ => return Err(anyhow::anyhow!("模式必须为 passive 或 static")),
     };
 
-    let mut steps = vec![
+    let steps = vec![
         step("环境预检", r#"command -v nft >/dev/null && command -v python3 >/dev/null || { echo '缺少 nft 或 python3'; exit 1; }
 if [ "$1" = "passive" ]; then command -v tcpdump >/dev/null || { echo '缺少 tcpdump（被动学习模式需要）'; exit 1; }; fi
 echo '预检通过'"#.replace("$1", mode), None),
+        // 名单先于脚本落盘：新脚本读不到名单会过滤全部 VM
+        step("下发白名单与映射", arp_lists_cmd(&state.db, host_id).await?, None),
         StepSpec {
             name: format!("上传 {} 脚本", mode),
             command: upload_cmd(script, dest),
             rollback_command: Some(format!("rm -f {}", dest)),
             rerun_safe: true,
         },
+        step(
+            "安装并启动",
+            format!("{} install", dest),
+            Some(format!("{} uninstall", dest)),
+        ),
     ];
 
-    // static 模式：先下发映射文件与灰度白名单再启动
-    if mode == "static" {
-        steps.push(StepSpec {
-            name: "下发映射与白名单".into(),
-            command: arp_files_cmd(state, host_id).await?,
-            rollback_command: None,
-            rerun_safe: true,
-        });
-    } else {
-        steps.push(StepSpec {
-            name: "下发灰度白名单".into(),
-            command: arp_whitelist_cmd(state, host_id).await?,
-            rollback_command: None,
-            rerun_safe: true,
-        });
-    }
-
-    steps.push(step(
-        "安装并启动",
-        format!("{} install", dest),
-        Some(format!("{} uninstall", dest)),
-    ));
-
-    let _ = unit;
     Ok(JobSpec {
         kind: format!("arpfilter.install.{}", mode),
         failure_policy: POLICY_FAIL_OPEN.into(),
@@ -277,25 +235,18 @@ pub async fn arpfilter_switch(state: &Arc<AppState>, host_id: i64, old_mode: &st
     })
 }
 
-/// arpfilter 数据同步任务（白名单 + static 映射文件 + 触发一次调和）
+/// arpfilter 数据同步任务（名单 + 脚本 + 触发一次调和）
 pub async fn arpfilter_sync(state: &Arc<AppState>, host_id: i64, mode: &str) -> anyhow::Result<JobSpec> {
-    let mut steps = vec![];
-    if mode == "static" {
-        steps.push(StepSpec {
-            name: "下发映射文件".into(),
-            command: arp_files_cmd(state, host_id).await?,
-            rollback_command: None,
-            rerun_safe: true,
-        });
-    }
-    steps.push(StepSpec {
-        name: "下发灰度白名单".into(),
-        command: arp_whitelist_cmd(state, host_id).await?,
-        rollback_command: None,
-        rerun_safe: true,
-    });
-    let dest = if mode == "static" { "/usr/local/sbin/pve-arpfilter-static.py" } else { "/usr/local/sbin/pve-arpfilter.py" };
-    let unit = if mode == "static" { "pve-arpfilter-static" } else { "pve-arpfilter" };
+    let (script, dest, unit) = if mode == "static" {
+        (ARPFILTER_STATIC, "/usr/local/sbin/pve-arpfilter-static.py", "pve-arpfilter-static")
+    } else {
+        (ARPFILTER_PASSIVE, "/usr/local/sbin/pve-arpfilter.py", "pve-arpfilter")
+    };
+    let mut steps = vec![
+        step("下发白名单与映射", arp_lists_cmd(&state.db, host_id).await?, None),
+        // 旧版脚本读的是集群共享的 /etc/pve，要一起换掉
+        step("上传脚本", upload_cmd(script, dest), None),
+    ];
     // 守护进程每轮 reconcile 自动重读白名单/映射：在跑就只需重启立即生效；
     // 没在跑才用 once（acquire_lock 与 daemon 互斥，直接 once 会撞锁 traceback）
     steps.push(step("下发并生效",
@@ -321,41 +272,20 @@ pub fn arpfilter_status(mode: &str) -> JobSpec {
     }
 }
 
-/// 生成白名单文件写入命令（空名单 = 删除文件，脚本语义为全量过滤）
-async fn arp_whitelist_cmd(state: &Arc<AppState>, host_id: i64) -> anyhow::Result<String> {
-    let rows: Vec<(i64,)> = sqlx::query_as("SELECT vmid FROM arp_whitelist WHERE host_id = ? ORDER BY vmid")
-        .bind(host_id).fetch_all(&state.db).await?;
-    if rows.is_empty() {
-        return Ok("rm -f /etc/pve/arpfilter.whitelist".into());
-    }
-    let content = rows.iter().map(|r| r.0.to_string()).collect::<Vec<_>>().join("\n") + "\n";
-    Ok(format!(
-        "echo '{}' | base64 -d > /etc/pve/arpfilter.whitelist.tmp && mv /etc/pve/arpfilter.whitelist.tmp /etc/pve/arpfilter.whitelist",
-        b64(&content)
-    ))
-}
-
-/// 生成 static 模式映射文件写入命令（先清旧映射再写，缺映射的 VM fail-open 不装规则）
-async fn arp_files_cmd(state: &Arc<AppState>, host_id: i64) -> anyhow::Result<String> {
-    let rows: Vec<(i64, i64, String)> = sqlx::query_as(
+/// 写入本机名单：白名单和 static 映射各一个文件，每次整份重写（空文件 = 不限制 / 没有映射）。
+/// 不放 /etc/pve：那里全集群共享，各主机会互相覆盖
+pub async fn arp_lists_cmd(pool: &SqlitePool, host_id: i64) -> anyhow::Result<String> {
+    let whitelist: Vec<(i64,)> = sqlx::query_as("SELECT vmid FROM arp_whitelist WHERE host_id = ? ORDER BY vmid")
+        .bind(host_id).fetch_all(pool).await?;
+    let maps: Vec<(i64, i64, String)> = sqlx::query_as(
         "SELECT vmid, nic, ip FROM arp_maps WHERE host_id = ? ORDER BY vmid, nic, ip"
-    )
-    .bind(host_id).fetch_all(&state.db).await?;
-
-    let mut files: std::collections::BTreeMap<(i64, i64), Vec<String>> = Default::default();
-    for (vmid, nic, ip) in rows {
-        files.entry((vmid, nic)).or_default().push(ip);
-    }
-
-    let mut cmd = String::from("mkdir -p /etc/pve/arpfilter && rm -f /etc/pve/arpfilter/*.ips");
-    for ((vmid, nic), ips) in files {
-        let content = ips.join("\n") + "\n";
-        cmd.push_str(&format!(
-            " && echo '{}' | base64 -d > /etc/pve/arpfilter/{}.{}.ips.tmp && mv /etc/pve/arpfilter/{}.{}.ips.tmp /etc/pve/arpfilter/{}.{}.ips",
-            b64(&content), vmid, nic, vmid, nic, vmid, nic
-        ));
-    }
-    Ok(cmd)
+    ).bind(host_id).fetch_all(pool).await?;
+    let whitelist: String = whitelist.iter().map(|(vmid,)| format!("{vmid}\n")).collect();
+    let maps: String = maps.iter().map(|(vmid, nic, ip)| format!("{vmid}.{nic} {ip}\n")).collect();
+    Ok(format!(
+        "mkdir -p /etc/pve-arpfilter && cd /etc/pve-arpfilter && echo '{}' | base64 -d > whitelist.tmp && echo '{}' | base64 -d > maps.tmp && mv whitelist.tmp whitelist && mv maps.tmp maps",
+        b64(&whitelist), b64(&maps)
+    ))
 }
 
 // ==================== 组件状态回写 ====================
@@ -385,7 +315,7 @@ pub async fn post_job_hook(state: &Arc<AppState>, job: &crate::jobs::Job) -> any
     }
 
     let (component, installed) = match job.kind.as_str() {
-        "netguard.install" | "netguard.apply" => ("netguard", true),
+        "netguard.install" | "netguard.apply" => ("netguard", true), // netguard.apply：升级前旧版平台排队的任务
         "netguard.uninstall" => ("netguard", false),
         "qos.install" | "qos.config_apply" => ("vmqos", true),
         "qos.uninstall" => ("vmqos", false),
@@ -584,7 +514,7 @@ pub fn optimize_rollback(component: &str) -> Option<JobSpec> {
 pub fn optimize_status() -> JobSpec {
     let cmd = r#"echo '{"nosub":' ; [ -f /etc/apt/apt.conf.d/90pve-no-nag ] && echo -n true || echo -n false
 echo -n ',"nosub_sources":' ; ls /etc/apt/sources.list.d/ 2>/dev/null | grep -c 'no-subscription' || true
-echo -n ',"optimized":' ; grep -c 'PVE 宿主机优化' /etc/sysctl.conf 2>/dev/null || true
+echo -n ',"optimized":' ; cat /etc/sysctl.d/*.conf 2>/dev/null | grep -c 'PVE 宿主机优化' || true
 echo -n ',"nosub_backups":"' ; ls -1 /root/pve-nosub-backup 2>/dev/null | tail -3 | tr '\n' ' ' ; echo -n '"'
 echo -n ',"optimize_backups":"' ; ls -1 /root/pve-optimize-backup 2>/dev/null | tail -3 | tr '\n' ' ' ; echo -n '"'
 echo '}'"#.to_string();

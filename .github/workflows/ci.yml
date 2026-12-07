@@ -38,6 +38,9 @@ jobs:
       - name: Test
         working-directory: backend
         run: cargo test --locked
+      # Real bridge, fake VMs, real connections; fails if the runner's kernel lacks a module
+      - name: Outbound control packet test
+        run: sudo bash backend/tests/netguard.sh
 
   version:
     runs-on: ubuntu-latest

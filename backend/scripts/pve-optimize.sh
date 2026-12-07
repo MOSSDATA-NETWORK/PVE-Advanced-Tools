@@ -2,7 +2,7 @@
 #
 # PVE 宿主机自适应优化脚本
 # 根据 CPU 核心数和内存大小自动调整内核参数
-# 适用：Proxmox VE 7.x / 8.x
+# 适用：Proxmox VE 7.x / 8.x / 9.x
 #
 # 用法：
 #   bash pve-optimize.sh                    # 执行优化（自动检测区域）
@@ -33,6 +33,10 @@ title() { echo -e "\n${CYAN}━━━ $* ━━━${NC}"; }
 # ============================================================
 REGION="auto"
 BACKUP_DIR="/root/pve-optimize-backup/$(date +%Y%m%d_%H%M%S)"
+# Debian 13 开机不再读 /etc/sysctl.conf。文件名排在 Debian 12 的 99-sysctl.conf 之后，覆盖旧版写在那里的值
+SYSCTL_FILE="/etc/sysctl.d/99-zz-pve-optimize.conf"
+# nf_conntrack 的键要等模块加载后才存在，开机时提前加载
+MODULES_FILE="/etc/modules-load.d/pve-optimize.conf"
 
 # 可选择的优化项（--only 白名单）；默认全量
 ALL_ITEMS="ulimit systemd_limits journald sysctl bbr thp cpu_governor ksm io_scheduler dmesg zfs_arc timezone"
@@ -126,7 +130,7 @@ calc_params() {
         medium)
             P_FILE_MAX=1048576
             P_NOFILE=1048576
-            P_PID_MAX=8388608
+            P_PID_MAX=4194304
             P_THREADS_MAX=524288
             P_CONNTRACK=1048576
             P_CONNTRACK_BUCKETS=262144
@@ -148,7 +152,7 @@ calc_params() {
         large)
             P_FILE_MAX=2097152
             P_NOFILE=2097152
-            P_PID_MAX=16777216
+            P_PID_MAX=4194304
             P_THREADS_MAX=1048576
             P_CONNTRACK=2097152
             P_CONNTRACK_BUCKETS=524288
@@ -192,7 +196,8 @@ backup_configs() {
     : > "$BACKUP_DIR/manifest"
 
     local files=(
-        /etc/sysctl.conf
+        "$SYSCTL_FILE"
+        "$MODULES_FILE"
         /etc/security/limits.conf
         /etc/systemd/system.conf
         /etc/systemd/journald.conf
@@ -413,8 +418,7 @@ net.ipv4.conf.all.secure_redirects=0
 net.ipv4.conf.default.secure_redirects=0
 net.ipv4.conf.all.send_redirects=0
 net.ipv4.conf.default.send_redirects=0
-net.ipv4.conf.all.rp_filter=1
-net.ipv4.conf.default.rp_filter=1
+# 不设 rp_filter：PVE 自己设为 2（宽松），改成 1 会丢掉来回路径不同的流量
 net.ipv4.icmp_echo_ignore_broadcasts=1
 net.ipv4.conf.all.accept_source_route=0
 net.ipv4.conf.default.accept_source_route=0
@@ -423,16 +427,18 @@ net.ipv6.conf.default.accept_source_route=0
 EOF
 )
 
-    echo "$sysctl_content" > /etc/sysctl.conf
+    echo "$sysctl_content" > "$SYSCTL_FILE"
+    echo nf_conntrack > "$MODULES_FILE"
+    modprobe nf_conntrack 2>/dev/null || true
     # 部分键在新内核已移除（如 tcp_fack）：sysctl -p 遇到未知键返回非零，逐键降级应用
-    if ! sysctl -p /etc/sysctl.conf > /dev/null 2>&1; then
+    if ! sysctl -p "$SYSCTL_FILE" > /dev/null 2>&1; then
         warn "部分 sysctl 键未被当前内核接受，逐键应用可用项："
         while IFS='=' read -r k v; do
             [[ "$k" =~ ^[[:space:]]*# ]] || [[ -z "$k" ]] && continue
             sysctl -w "${k// /}=${v}" > /dev/null 2>&1 || warn "  跳过: ${k// /}"
-        done < /etc/sysctl.conf
+        done < "$SYSCTL_FILE"
     fi
-    info "已写入 /etc/sysctl.conf 并生效"
+    info "已写入 $SYSCTL_FILE 并生效"
 }
 
 # ============================================================
@@ -562,8 +568,10 @@ ensure_bbr() {
         info "tcp_bbr 模块已加载"
     else
         warn "tcp_bbr 模块不可用，将使用默认拥塞控制算法"
-        sed -i 's/net.ipv4.tcp_congestion_control=bbr/net.ipv4.tcp_congestion_control=cubic/' /etc/sysctl.conf
-        sed -i 's/net.core.default_qdisc=fq/net.core.default_qdisc=pfifo_fast/' /etc/sysctl.conf
+        if [[ -f "$SYSCTL_FILE" ]]; then
+            sed -i 's/net.ipv4.tcp_congestion_control=bbr/net.ipv4.tcp_congestion_control=cubic/' "$SYSCTL_FILE"
+            sed -i 's/net.core.default_qdisc=fq/net.core.default_qdisc=pfifo_fast/' "$SYSCTL_FILE"
+        fi
     fi
 }
 
@@ -783,10 +791,10 @@ apply_dmesg() {
     esac
 
     # 写入 sysctl
-    if ! grep -q "kernel.printk_devkmsg" /etc/sysctl.conf 2>/dev/null; then
-        echo "" >> /etc/sysctl.conf
-        echo "# --- dmesg 日志缓冲 ---" >> /etc/sysctl.conf
-        echo "kernel.printk_devkmsg=on" >> /etc/sysctl.conf
+    if ! grep -q "kernel.printk_devkmsg" "$SYSCTL_FILE" 2>/dev/null; then
+        echo "" >> "$SYSCTL_FILE"
+        echo "# --- dmesg 日志缓冲 ---" >> "$SYSCTL_FILE"
+        echo "kernel.printk_devkmsg=on" >> "$SYSCTL_FILE"
     fi
 
     # 安全基线：不动 kernel.dmesg_restrict（保持内核默认 1，dmesg 不对普通用户暴露）
@@ -904,12 +912,12 @@ do_restore() {
         info "已恢复: /etc/sysctl.d/"
     fi
 
-    # 生效
-    sysctl --system > /dev/null 2>&1
+    # 生效（剩下的配置文件里有内核不认的键时返回非零，不影响恢复）
+    sysctl --system > /dev/null 2>&1 || true
     systemctl daemon-reload
     systemctl restart systemd-journald 2>/dev/null || true
 
-    info "恢复完成！"
+    info "恢复完成！部分内核参数要重启后才回到原来的值"
 }
 
 # ============================================================

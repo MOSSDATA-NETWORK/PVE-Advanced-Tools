@@ -19,8 +19,8 @@ One web console to manage many PVE hosts: **abuse detection + network control + 
 - Cannot check: running VMs without a working guest agent, Windows, encrypted disks. Root inside a VM can hide or fake traces
 
 ### Network Control
-- **Egress firewall (netguard)**: per-host port/domain blocking with atomic iptables chain swap, VMID whitelist, backup & rollback
-- **ARP noise reduction (arpfilter)**: passive / static modes, atomic single-job mode switching, whitelist and static-mapping push
+- **Egress firewall (netguard)**: per-host port/domain blocking, switched over in one atomic iptables transaction; VMID whitelist; sending through Gmail (465/587 to Google's own address ranges) stays open; takes over hosts that run PVE-shell's vm-netguard
+- **ARP noise reduction (arpfilter)**: passive / static modes, atomic single-job mode switching, per-host whitelist and static mappings; lists already in use on a node are imported first
 
 ### Performance Tuning
 - One-click initialization (no-subscription repos, subscription nag removal)

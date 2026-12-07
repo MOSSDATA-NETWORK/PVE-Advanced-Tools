@@ -51,7 +51,7 @@ function showNotice(ok: boolean, text: string) {
 
 async function setMode(hostId: number, mode: string) {
   const res = await arpApi.setMode(hostId, mode)
-  showNotice(res.ok, res.ok ? `任务已下发（#${res.job_id}），详见「任务中心」` : res.error)
+  showNotice(res.ok, res.ok ? `任务已下发（#${res.job_id}），详见「任务中心」。${res.note || ''}` : res.error)
   loadAll()
 }
 
@@ -105,7 +105,7 @@ async function delMap(id: number) {
 
 async function syncHost(hostId: number) {
   const res = await arpApi.sync(hostId)
-  showNotice(res.ok, res.ok ? `同步任务已下发（#${res.job_id}）` : res.error)
+  showNotice(res.ok, res.ok ? `同步任务已下发（#${res.job_id}）。${res.note || ''}` : res.error)
 }
 
 function modeLabel(m: string | undefined) {

@@ -171,8 +171,9 @@ pub async fn create_and_enqueue(
     // 主机存在性校验
     crate::db::get_host(&state.db, host_id).await?;
 
-    // 事务：序号分配与任务+步骤写入原子完成，避免并发序号冲突或半截任务
-    let mut tx = state.db.begin().await?;
+    // 事务：序号分配与任务+步骤写入原子完成，避免并发序号冲突或半截任务。
+    // 先拿写锁：先读后写时只要别的任务刚写过库就会立刻报 database is locked，批量下发会漏掉主机
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
 
     let seq: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) + 1 FROM jobs WHERE host_id = ?")
         .bind(host_id)

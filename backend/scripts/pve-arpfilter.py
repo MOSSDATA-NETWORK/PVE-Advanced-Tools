@@ -39,7 +39,8 @@ INSTALL_PATH = f"/usr/local/sbin/{SCRIPT_NAME}.py"
 UNIT_PATH = f"/etc/systemd/system/{SCRIPT_NAME}.service"
 STATE_DIR = f"/var/lib/{SCRIPT_NAME}"
 STATE_FILE = f"{STATE_DIR}/state.json"
-WHITELIST_FILE = f"/etc/pve/arpfilter.whitelist"   # 存在且非空时，只有列出的 VMID 装规则（灰度用）
+LIST_DIR = "/etc/pve-arpfilter"             # 平台下发的名单，只属于本机（/etc/pve 全集群共享，不放那里）
+WHITELIST_FILE = f"{LIST_DIR}/whitelist"    # 非空时，只有列出的 VMID 装规则（灰度用）
 LOCK_FILE = f"/run/{SCRIPT_NAME}.lock"
 NFT_TABLE = "pve-arpfilter"
 SIBLING_UNIT = "/etc/systemd/system/pve-arpfilter-static.service"
@@ -202,7 +203,8 @@ class ArpLearner(threading.Thread):
 
 def build_nft(model):
     """按目标模型生成整表规则文本。model: {ifname: (chain名, [ip…])}"""
-    lines = [f"destroy table bridge {NFT_TABLE}", f"table bridge {NFT_TABLE} {{"]
+    # 先声明再删除：表在不在都能整表替换。不用 destroy：Debian 12（PVE 8）的 nftables 1.0.6 不认识
+    lines = [f"table bridge {NFT_TABLE}", f"delete table bridge {NFT_TABLE}", f"table bridge {NFT_TABLE} {{"]
     if model:
         lines.append("  map jump4vm {")
         lines.append("    type ifname : verdict")
@@ -461,9 +463,11 @@ RestartSec=5
 WantedBy=multi-user.target
 """)
     subprocess.run(["systemctl", "daemon-reload"], check=True)
-    subprocess.run(["systemctl", "enable", "--now", f"{SCRIPT_NAME}.service"], check=True)
+    subprocess.run(["systemctl", "enable", f"{SCRIPT_NAME}.service"], check=True)
+    # 已在运行的旧进程（比如手工装的版本）也要换成新代码
+    subprocess.run(["systemctl", "restart", f"{SCRIPT_NAME}.service"], check=True)
     # 清理早期试点残留（如有）
-    subprocess.run(["nft", "destroy", "table", "bridge", "arpflt481"],
+    subprocess.run(["nft", "delete", "table", "bridge", "arpflt481"],
                    capture_output=True)
     print(f"已安装并启动。状态查看: {INSTALL_PATH} status")
 
@@ -474,7 +478,7 @@ def uninstall():
     if r.returncode != 0:
         sys.exit("停止服务失败，中止卸载（请手动 systemctl stop 后重试）")
     lockfd = acquire_lock()                 # noqa: F841 必须持有引用，否则 fd 被回收锁即释放
-    subprocess.run(["nft", "destroy", "table", "bridge", NFT_TABLE],
+    subprocess.run(["nft", "delete", "table", "bridge", NFT_TABLE],
                    capture_output=True)
     # 表真的没了才继续；删不掉（残留过滤规则但已无人看护）必须中止，且文件原样保留
     if subprocess.run(["nft", "list", "table", "bridge", NFT_TABLE],

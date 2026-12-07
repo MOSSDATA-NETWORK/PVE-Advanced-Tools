@@ -295,9 +295,7 @@ pub async fn deploy(State(state): State<Arc<AppState>>, jar: CookieJar) -> Json<
     for host in &hosts {
         let in_scope = scope.get(&host.id).copied().unwrap_or(false);
         let has_component = installed.contains(&host.id);
-        let spec = if in_scope && has_component {
-            Some(crate::tasks::netguard_apply(&state, host.id).await)
-        } else if in_scope {
+        let spec = if in_scope {
             Some(crate::tasks::netguard_install(&state, host.id).await)
         } else if has_component {
             Some(Ok(crate::tasks::netguard_uninstall()))

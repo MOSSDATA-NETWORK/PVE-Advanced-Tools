@@ -19,8 +19,8 @@
 - 查不了：没有启用 guest agent 的运行中 VM、Windows、加密磁盘。VM 的 root 用户可以隐藏或伪造痕迹
 
 ### 网络管控
-- **出网管控（netguard）**：按主机的端口/域名封堵，iptables 原子链切换，VMID 白名单，备份回滚
-- **ARP 降噪（arpfilter）**：passive / static 双模式，单任务原子切换，灰度白名单与静态映射表下发
+- **出网管控（netguard）**：按主机的端口/域名封堵，iptables 一次提交、原子切换；VMID 白名单；用 Gmail 发信（发往 Google 自有地址段的 465/587）始终放行；可接管正在用 PVE-shell 版 vm-netguard 的主机
+- **ARP 降噪（arpfilter）**：passive / static 双模式，单任务原子切换，灰度白名单与静态映射表按主机下发；首次下发前先导入节点上在用的名单
 
 ### 母机优化
 - 一键初始化（no-subscription 换源、去订阅弹窗）

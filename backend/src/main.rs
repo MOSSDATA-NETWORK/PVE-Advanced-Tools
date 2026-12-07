@@ -23,6 +23,8 @@ mod web_ui;
 #[cfg(test)]
 mod mfa_tests;
 #[cfg(test)]
+mod node_tests;
+#[cfg(test)]
 mod scan_tests;
 
 use axum::Router;
@@ -49,7 +51,7 @@ async fn run_migrations(pool: &sqlx::SqlitePool) -> anyhow::Result<()> {
         .execute(pool)
         .await?;
 
-    let migrations: [(&str, &str); 8] = [
+    let migrations: [(&str, &str); 9] = [
         ("001_init", include_str!("../migrations/001_init.sql")),
         ("002_p0", include_str!("../migrations/002_p0.sql")),
         ("003_p1", include_str!("../migrations/003_p1.sql")),
@@ -58,6 +60,7 @@ async fn run_migrations(pool: &sqlx::SqlitePool) -> anyhow::Result<()> {
         ("006_extras", include_str!("../migrations/006_extras.sql")),
         ("007_mfa", include_str!("../migrations/007_mfa.sql")),
         ("008_result_history", include_str!("../migrations/008_result_history.sql")),
+        ("009_netguard_domains", include_str!("../migrations/009_netguard_domains.sql")),
     ];
 
     for (name, sql) in migrations {
@@ -189,7 +192,7 @@ async fn main() -> anyhow::Result<()> {
     // 更新自检：迁移通过后清除更新标记（失败时进程已退出，可用 .bak 回滚）
     version::confirm_update_marker().await;
 
-    // 内置管控模板种子（SMTP/BT 端口、默认拦截域名）
+    // 内置管控模板种子（SMTP/BT 端口）
     seed_builtin(&pool).await;
 
     // 加密密钥：优先从环境变量读取，否则自动生成并打印
@@ -486,15 +489,11 @@ async fn load_tls_config(cert_path: &str, key_path: &str) -> anyhow::Result<axum
     Ok(config)
 }
 
-/// 内置模板种子：SMTP/BT 端口封堵与默认拦截域名（幂等）
+/// 内置模板种子：SMTP/BT 端口封堵（幂等）
 async fn seed_builtin(pool: &sqlx::SqlitePool) {
     let _ = sqlx::query(
         "INSERT OR IGNORE INTO netguard_ports (id, name, ports, enabled, builtin) VALUES (1, 'SMTP/BT 模板', '25,26,465,587,6880:6999', 1, 1)"
     ).execute(pool).await;
-    for d in ["shlii.io", "userlocations.googleapis.com"] {
-        let _ = sqlx::query("INSERT OR IGNORE INTO netguard_domains (domain, comment) VALUES (?, '内置')")
-            .bind(d).execute(pool).await;
-    }
     // 默认告警规则（幂等）
     let rules: [(&str, &str, Option<i64>); 4] = [
         ("节点离线/巡检失败", "host_offline", None),

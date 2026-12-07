@@ -22,6 +22,82 @@ fn valid_nic(n: i64) -> bool {
     (0..=31).contains(&n)
 }
 
+// ---- 导入节点正在用的集群共享名单 ----
+
+/// 手工安装版（PVE-shell）和旧版平台都读 /etc/pve 下的共享名单。节点有了自己的 /etc/pve-arpfilter 就不再导入。
+/// /etc/pve/local 不存在 = 集群文件系统没挂上，当作读取失败
+const NODE_LISTS_CMD: &str = "[ -e /etc/pve/local ] || { echo '/etc/pve 未挂载' >&2; exit 1; }; D=/etc/pve-arpfilter; \
+    [ -d $D ] || cat /etc/pve/arpfilter.whitelist 2>/dev/null; echo; echo ==; [ -d $D ] || grep -H '' /etc/pve/arpfilter/*.ips 2>/dev/null; true";
+
+/// 每次下发名单前调用，返回给操作者看的说明（没导入则为空）。
+/// 节点原来只过滤部分 VM 时，不导入白名单就会变成全部过滤
+async fn import_node_lists(state: &Arc<AppState>, host_id: i64) -> anyhow::Result<String> {
+    let host = crate::db::get_host(&state.db, host_id).await?;
+    if host.host_key_status.as_deref() != Some("confirmed") {
+        return Err(anyhow::anyhow!("主机密钥指纹未确认"));
+    }
+    let auth = crate::deploy::SshAuth::from_host(
+        host.password_encrypted.as_deref(), host.ssh_key_encrypted.as_deref(), &state.master_key,
+    )?;
+    let out = crate::deploy::ssh_exec_kh(
+        &host.host, host.port as u16, &host.username, &auth, NODE_LISTS_CMD, Some(&state.known_hosts_path),
+    ).await?;
+    Ok(match save_node_lists(&state.db, host_id, &out).await? {
+        (0, 0) => String::new(),
+        (vmids, maps) => format!("已导入节点上原来在用的白名单 {} 条、映射 {} 条，请在「白名单/映射」里核对", vmids, maps),
+    })
+}
+
+/// 解析规则与 PVE-shell 脚本一致；平台里已有这台主机的数据时，那一张表不导入。返回导入的（白名单, 映射）条数。
+/// 不按本机 VM 过滤：白名单只列了别的节点的 VM 时，含义是本机一台都不过滤，导成空表就反了
+pub(crate) async fn save_node_lists(pool: &sqlx::SqlitePool, host_id: i64, out: &str) -> anyhow::Result<(u64, u64)> {
+    let (whitelist, maps) = out.split_once("\n==\n").ok_or_else(|| anyhow::anyhow!("节点名单输出不完整"))?;
+
+    let lines: Vec<&str> = whitelist.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).collect();
+    let vmids: Vec<i64> = lines.iter().filter_map(|l| l.trim().parse().ok()).filter(|v| valid_vmid(*v)).collect();
+    if vmids.is_empty() && !lines.is_empty() {
+        return Err(anyhow::anyhow!("节点上的 /etc/pve/arpfilter.whitelist 有内容但没有有效的 VMID（每行只能写一个数字），请先改正或删除"));
+    }
+
+    // 有一行无效就整个文件作废
+    let mut files: std::collections::BTreeMap<&str, Option<Vec<&str>>> = Default::default();
+    for (name, line) in maps.lines().filter_map(|l| l.strip_prefix("/etc/pve/arpfilter/")?.split_once(".ips:")) {
+        let ip = line.split('#').next().unwrap_or("").trim();
+        let file = files.entry(name).or_insert_with(|| Some(vec![]));
+        if !ip.is_empty() && !valid_ipv4(ip) {
+            *file = None;
+        } else if let (Some(ips), false) = (file, ip.is_empty()) {
+            ips.push(ip);
+        }
+    }
+
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let (mut added_vmids, mut added_maps) = (0, 0);
+    let has: (bool, bool) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM arp_whitelist WHERE host_id = ?1), EXISTS(SELECT 1 FROM arp_maps WHERE host_id = ?1)"
+    ).bind(host_id).fetch_one(&mut *tx).await?;
+    if !has.0 {
+        for vmid in vmids {
+            added_vmids += sqlx::query("INSERT OR IGNORE INTO arp_whitelist (host_id, vmid) VALUES (?, ?)")
+                .bind(host_id).bind(vmid).execute(&mut *tx).await?.rows_affected();
+        }
+    }
+    if !has.1 {
+        for (name, ips) in files {
+            let Some((Ok(vmid), Ok(nic))) = name.split_once('.').map(|(v, n)| (v.parse::<i64>(), n.parse::<i64>())) else { continue };
+            if !valid_vmid(vmid) || !valid_nic(nic) {
+                continue;
+            }
+            for ip in ips.unwrap_or_default() {
+                added_maps += sqlx::query("INSERT OR IGNORE INTO arp_maps (host_id, vmid, nic, ip) VALUES (?, ?, ?, ?)")
+                    .bind(host_id).bind(vmid).bind(nic).bind(ip).execute(&mut *tx).await?.rows_affected();
+            }
+        }
+    }
+    tx.commit().await?;
+    Ok((added_vmids, added_maps))
+}
+
 // ---- 模式管理 ----
 
 pub async fn list_modes(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -53,34 +129,39 @@ pub async fn set_mode(
         return Json(json!({"ok": false, "error": "模式必须为 passive 或 static"}));
     }
 
-    // 已装另一模式 → 单任务原子切换（先卸旧再装新，避免两任务竞争主机锁）
     let current: Option<(String,)> = sqlx::query_as("SELECT mode FROM arp_mode WHERE host_id = ?")
         .bind(host_id).fetch_optional(&state.db).await.unwrap_or(None);
-    if let Some((m,)) = current {
-        if m != body.mode {
-            match crate::tasks::arpfilter_switch(&state, host_id, &m, &body.mode).await {
-                Ok(spec) => {
-                    return match crate::jobs::create_and_enqueue(&state, host_id, spec, &actor).await {
-                        Ok(id) => {
-                            crate::audit::log(&state.db, &actor, "arp.switch_mode", Some("host"), Some(host_id),
-                                Some(&format!("{} → {}", m, body.mode)), None).await;
-                            Json(json!({"ok": true, "job_id": id}))
-                        }
-                        Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
-                    };
-                }
-                Err(e) => return Json(json!({"ok": false, "error": e.to_string()})),
-            }
-        }
+    if current.as_ref().is_some_and(|(m,)| *m == body.mode) {
         return Json(json!({"ok": true, "message": "该模式已在运行"}));
+    }
+    let note = match import_node_lists(&state, host_id).await {
+        Ok(note) => note,
+        Err(e) => return Json(json!({"ok": false, "error": format!("读取节点现有名单失败，未下发: {}", e)})),
+    };
+
+    // 已装另一模式 → 单任务原子切换（先卸旧再装新，避免两任务竞争主机锁）
+    if let Some((m,)) = current {
+        match crate::tasks::arpfilter_switch(&state, host_id, &m, &body.mode).await {
+            Ok(spec) => {
+                return match crate::jobs::create_and_enqueue(&state, host_id, spec, &actor).await {
+                    Ok(id) => {
+                        crate::audit::log(&state.db, &actor, "arp.switch_mode", Some("host"), Some(host_id),
+                            Some(format!("{} → {} {}", m, body.mode, note).trim()), None).await;
+                        Json(json!({"ok": true, "job_id": id, "note": note}))
+                    }
+                    Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
+                };
+            }
+            Err(e) => return Json(json!({"ok": false, "error": e.to_string()})),
+        }
     }
 
     match crate::tasks::arpfilter_install(&state, host_id, &body.mode).await {
         Ok(spec) => match crate::jobs::create_and_enqueue(&state, host_id, spec, &actor).await {
             Ok(id) => {
                 crate::audit::log(&state.db, &actor, "arp.set_mode", Some("host"), Some(host_id),
-                    Some(&body.mode), None).await;
-                Json(json!({"ok": true, "job_id": id}))
+                    Some(format!("{} {}", body.mode, note).trim()), None).await;
+                Json(json!({"ok": true, "job_id": id, "note": note}))
             }
             Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
         },
@@ -234,11 +315,15 @@ pub async fn sync(State(state): State<Arc<AppState>>, jar: CookieJar, Path(host_
     let Some((mode,)) = current else {
         return Json(json!({"ok": false, "error": "该主机未安装 arpfilter"}));
     };
+    let note = match import_node_lists(&state, host_id).await {
+        Ok(note) => note,
+        Err(e) => return Json(json!({"ok": false, "error": format!("读取节点现有名单失败，未下发: {}", e)})),
+    };
     match crate::tasks::arpfilter_sync(&state, host_id, &mode).await {
         Ok(spec) => match crate::jobs::create_and_enqueue(&state, host_id, spec, &actor).await {
             Ok(id) => {
-                crate::audit::log(&state.db, &actor, "arp.sync", Some("host"), Some(host_id), None, None).await;
-                Json(json!({"ok": true, "job_id": id}))
+                crate::audit::log(&state.db, &actor, "arp.sync", Some("host"), Some(host_id), Some(note.as_str()), None).await;
+                Json(json!({"ok": true, "job_id": id, "note": note}))
             }
             Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
         },

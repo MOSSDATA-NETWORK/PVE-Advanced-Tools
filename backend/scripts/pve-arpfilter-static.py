@@ -3,8 +3,8 @@
 # 仓库: https://github.com/MOSSDATA-NETWORK/PVE-shell/tree/main/pve-arpfilter-static
 #
 # 与 pve-arpfilter（被动学习版）的区别:
-#   IP 来源不是被动学习，而是面板/运维系统下发的映射文件
-#   /etc/pve/arpfilter/<vmid>.<net序号>.ips（每行一个 IPv4，注释用 # 开头）。
+#   IP 来源不是被动学习，而是平台下发的映射文件 /etc/pve-arpfilter/maps
+#   （每行: <vmid>.<net序号> <IPv4>）。
 #   不开 tcpdump 监听，无学习状态，更轻、行为完全确定。
 #   适用: Provisioning 面板能下发 VMID→IP 清单的环境。
 #
@@ -22,7 +22,7 @@
 #   「ARP 询问目标 IP ∈ 该 VM 自己的 IP 集合」的帧，其余 ARP 广播与 STP BPDU 丢弃。
 #
 #   IP 集合来源（按优先级）:
-#     1) /etc/pve/arpfilter/<vmid>.<net>.ips 映射文件（面板下发，权威）
+#     1) /etc/pve-arpfilter/maps 映射文件（平台下发，权威）
 #     2) VM 配置里的 cloud-init ipconfigN（若有）
 #   两样都没有的 VM 不装规则（fail-open，噪声照旧但绝不影响通信）。
 #
@@ -40,8 +40,9 @@ import subprocess
 SCRIPT_NAME = "pve-arpfilter-static"
 INSTALL_PATH = f"/usr/local/sbin/{SCRIPT_NAME}.py"
 UNIT_PATH = f"/etc/systemd/system/{SCRIPT_NAME}.service"
-MAP_DIR = "/etc/pve/arpfilter"              # 面板下发 <vmid>.<net>.ips 到这里
-WHITELIST_FILE = f"/etc/pve/arpfilter.whitelist"   # 存在且非空时只过滤列出的 VMID（灰度用）
+LIST_DIR = "/etc/pve-arpfilter"             # 平台下发的名单，只属于本机（/etc/pve 全集群共享，不放那里）
+MAP_FILE = f"{LIST_DIR}/maps"
+WHITELIST_FILE = f"{LIST_DIR}/whitelist"    # 非空时只过滤列出的 VMID（灰度用）
 LOCK_FILE = "/run/pve-arpfilter.lock"       # 与被动学习版共用同一把锁
 NFT_TABLE = "pve-arpfilter"                 # 与被动学习版同名表：两者互斥，见 check_sibling
 SIBLING_UNIT = "/etc/systemd/system/pve-arpfilter.service"
@@ -92,36 +93,17 @@ def read_guest_configs():
     return guests
 
 
-def read_mapfiles():
-    """读面板映射文件 /etc/pve/arpfilter/<vmid>.<net>.ips → {(vmid, nic): [ip…]}。
-    每行一个 IPv4；# 为注释（整行或行尾均可）；空行忽略。
-    任何非法行 → 整个文件拒绝应用（fail-open），防面板半成品文件造成部分 IP 集合。"""
+def read_maps():
+    """读平台下发的映射 → {(vmid, nic): [ip…]}。每行: <vmid>.<net序号> <IPv4>"""
     maps = {}
     try:
-        names = os.listdir(MAP_DIR)
+        with open(MAP_FILE) as f:
+            for ln in f:
+                m = re.fullmatch(r"(\d+)\.(\d+) (\d{1,3}(?:\.\d{1,3}){3})", ln.strip())
+                if m:
+                    maps.setdefault((m.group(1), m.group(2)), []).append(m.group(3))
     except OSError:
-        return maps
-    for name in names:
-        m = re.fullmatch(r"(\d+)\.(\d+)\.ips", name)
-        if not m:
-            continue
-        ips = []
-        bad = False
-        try:
-            with open(os.path.join(MAP_DIR, name)) as f:
-                for ln in f:
-                    ln = ln.split("#", 1)[0].strip()    # 行尾注释一并去掉
-                    if not ln:
-                        continue
-                    if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", ln):
-                        ips.append(ln)
-                    else:
-                        bad = True                      # 有非法行，整文件作废
-                        break
-        except OSError:
-            continue
-        if ips and not bad:
-            maps[(m.group(1), m.group(2))] = ips
+        pass
     return maps
 
 
@@ -151,7 +133,8 @@ def load_whitelist():
 
 def build_nft(model):
     """按目标模型生成整表规则文本。model: {ifname: (chain名, [ip…])}"""
-    lines = [f"destroy table bridge {NFT_TABLE}", f"table bridge {NFT_TABLE} {{"]
+    # 先声明再删除：表在不在都能整表替换。不用 destroy：Debian 12（PVE 8）的 nftables 1.0.6 不认识
+    lines = [f"table bridge {NFT_TABLE}", f"delete table bridge {NFT_TABLE}", f"table bridge {NFT_TABLE} {{"]
     if model:
         lines.append("  map jump4vm {")
         lines.append("    type ifname : verdict")
@@ -242,7 +225,7 @@ def reconcile():
     """调和一次: 以当前 tap/配置/映射文件为目标模型，原子替换 nft 表。"""
     guests = read_guest_configs()
     taps = list_taps()
-    maps = read_mapfiles()
+    maps = read_maps()
     whitelist = load_whitelist()
 
     model = {}
@@ -342,7 +325,7 @@ def stats():
     return 0
 
 def status():
-    maps = read_mapfiles()
+    maps = read_maps()
     print(f"映射文件: {len(maps)} 个 NIC，IP 条目: {sum(len(v) for v in maps.values())}")
     r = subprocess.run(["nft", "list", "table", "bridge", NFT_TABLE],
                        capture_output=True, text=True)
@@ -361,7 +344,6 @@ def install():
     if os.path.realpath(__file__) != os.path.realpath(INSTALL_PATH):
         subprocess.run(["cp", os.path.abspath(__file__), INSTALL_PATH], check=True)
     subprocess.run(["chmod", "755", INSTALL_PATH], check=True)
-    os.makedirs(MAP_DIR, exist_ok=True)     # 面板把 <vmid>.<net>.ips 放到这里
     with open(UNIT_PATH, "w") as f:
         f.write(f"""[Unit]
 Description=pve-arpfilter-static - VM inbound ARP broadcast noise filter (mapfile edition)
@@ -378,8 +360,10 @@ RestartSec=5
 WantedBy=multi-user.target
 """)
     subprocess.run(["systemctl", "daemon-reload"], check=True)
-    subprocess.run(["systemctl", "enable", "--now", f"{SCRIPT_NAME}.service"], check=True)
-    print(f"已安装并启动。映射文件目录: {MAP_DIR}/<vmid>.<net>.ips；状态: {INSTALL_PATH} status")
+    subprocess.run(["systemctl", "enable", f"{SCRIPT_NAME}.service"], check=True)
+    # 已在运行的旧进程（比如手工装的版本）也要换成新代码
+    subprocess.run(["systemctl", "restart", f"{SCRIPT_NAME}.service"], check=True)
+    print(f"已安装并启动。映射文件: {MAP_FILE}；状态: {INSTALL_PATH} status")
 
 
 def uninstall():
@@ -388,7 +372,7 @@ def uninstall():
     if r.returncode != 0:
         sys.exit("停止服务失败，中止卸载（请手动 systemctl stop 后重试）")
     lockfd = acquire_lock()                 # noqa: F841 必须持有引用，否则 fd 被回收锁即释放
-    subprocess.run(["nft", "destroy", "table", "bridge", NFT_TABLE],
+    subprocess.run(["nft", "delete", "table", "bridge", NFT_TABLE],
                    capture_output=True)
     # 表真的没了才继续；删不掉（残留过滤规则但已无人看护）必须中止，且文件原样保留
     if subprocess.run(["nft", "list", "table", "bridge", NFT_TABLE],
@@ -400,7 +384,7 @@ def uninstall():
         except OSError:
             pass
     subprocess.run(["systemctl", "daemon-reload"], check=True)
-    print("已卸载: 服务停止，nft 表删除，VM 网络恢复原样（映射文件目录未动）")
+    print("已卸载: 服务停止，nft 表删除，VM 网络恢复原样（映射文件未动）")
 
 
 def main():
