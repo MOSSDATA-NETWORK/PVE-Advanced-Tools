@@ -250,8 +250,7 @@ do_status() {
 
 # 最近拦截日志（内核日志中的 NG_* 记录，需 ENABLE_LOG=1 后 apply 过才产生）
 do_logs() {
-  journalctl -k --since '-2 hours' --no-pager 2>/dev/null | grep -E 'NG_PORT:|NG_DOMAIN' | tail -100 && return 0
-  dmesg 2>/dev/null | grep -E 'NG_PORT:|NG_DOMAIN' | tail -100
+  (journalctl -k --since '-2 hours' --no-pager 2>/dev/null || dmesg 2>/dev/null || true) | grep -E 'NG_PORT:|NG_DOMAIN' | tail -100 || true
 }
 
 case "${1:-apply}" in

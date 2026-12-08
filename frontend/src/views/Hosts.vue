@@ -211,6 +211,13 @@ function authTypeLabel(t: string) {
   return m[t] || t
 }
 
+function shortPveVersion(v: string | null | undefined) {
+  if (!v) return ''
+  const first = v.split(' ')[0]
+  const m = first.match(/^pve-manager\/([^/]+)/)
+  return m ? `PVE ${m[1]}` : first
+}
+
 // SSH Key drag & drop
 function onKeyDragOver(e: DragEvent) {
   e.preventDefault()
@@ -443,20 +450,23 @@ async function commitOrder(next: any[]) {
               </td>
               <td class="m-card-title" style="font-weight: 600;">
                 <router-link :to="'/hosts/' + h.id" style="color: inherit; text-decoration: none; min-width: 0; overflow: hidden; text-overflow: ellipsis;">{{ h.name }}</router-link>
-                <div v-if="hosts.length > 1" class="mobile-sort-btns">
-                  <button type="button" class="sort-arrow-btn" aria-label="上移" :disabled="idx === 0 || reordering" @click="moveHostByKey(idx, -1)">↑</button>
-                  <button type="button" class="sort-arrow-btn" aria-label="下移" :disabled="idx === hosts.length - 1 || reordering" @click="moveHostByKey(idx, 1)">↓</button>
+                <div style="display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0;">
+                  <span :class="['badge', `badge-${h.status}`]" class="m-only-badge">{{ h.status }}</span>
+                  <div v-if="hosts.length > 1" class="mobile-sort-btns">
+                    <button type="button" class="sort-arrow-btn" aria-label="上移" :disabled="idx === 0 || reordering" @click="moveHostByKey(idx, -1)">↑</button>
+                    <button type="button" class="sort-arrow-btn" aria-label="下移" :disabled="idx === hosts.length - 1 || reordering" @click="moveHostByKey(idx, 1)">↓</button>
+                  </div>
                 </div>
               </td>
               <td data-label="地址"><code style="font-size: 13px;">{{ h.host }}:{{ h.port }}</code></td>
               <td data-label="接入方式">{{ authTypeLabel(h.auth_type) }}</td>
-              <td data-label="状态"><span :class="['badge', `badge-${h.status}`]">{{ h.status }}</span></td>
+              <td class="m-card-hide" data-label="状态"><span :class="['badge', `badge-${h.status}`]">{{ h.status }}</span></td>
               <td data-label="指纹 / PVE">
                 <div class="host-fp-cell">
                   <span v-if="h.host_key_status === 'confirmed'" class="badge badge-online" :title="h.host_key_fingerprint">指纹已确认</span>
                   <span v-else-if="h.host_key_fingerprint" class="badge badge-confirmed" :title="h.host_key_fingerprint">待确认指纹</span>
                   <span v-else class="badge badge-unknown">未抓取指纹</span>
-                  <span v-if="h.pve_version" style="font-size: 11px; color: var(--text-tertiary); word-break: break-all;">{{ h.pve_version.split(' ')[0] }}</span>
+                  <span v-if="h.pve_version" :title="h.pve_version" style="font-size: 11.5px; color: var(--text-tertiary);">{{ shortPveVersion(h.pve_version) }}</span>
                 </div>
               </td>
               <td data-label="Agent">

@@ -162,12 +162,14 @@ async fn ssh_exec_impl(host: &str, port: u16, user: &str, auth: &SshAuth, cmd: &
     let _key_guard; // 私钥文件要保留到命令结束
     match auth {
         SshAuth::Password(pass) => {
-            // 密码模式：不用 BatchMode（会禁用密码认证）
+            // 密码模式：不用 BatchMode（会禁用密码认证）；用 PubkeyAuthentication=no 禁用公钥尝试，避免 -i /dev/null 触发权限警告
             // 写密码到临时文件，避免进程列表泄露
             let pass_guard = TempFileGuard::write(pass, "ssh-pass").await?;
 
-            args.push("-i".to_string());
-            args.push("/dev/null".to_string()); // 不用密钥文件
+            args.extend([
+                "-o".to_string(), "PubkeyAuthentication=no".to_string(),
+                "-o".to_string(), "PreferredAuthentications=password,keyboard-interactive".to_string(),
+            ]);
             args.push(format!("{}@{}", user, host));
             args.push(cmd.to_string());
 
@@ -223,6 +225,10 @@ async fn scp_upload(host: &str, port: u16, user: &str, auth: &SshAuth, local_pat
     match auth {
         SshAuth::Password(pass) => {
             let pass_guard = TempFileGuard::write(pass, "ssh-pass").await?;
+            base_args.extend([
+                "-o".to_string(), "PubkeyAuthentication=no".to_string(),
+                "-o".to_string(), "PreferredAuthentications=password,keyboard-interactive".to_string(),
+            ]);
 
             let output = Command::new("sshpass")
                 .args(["-f", &pass_guard.0, "scp"])

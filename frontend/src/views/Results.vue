@@ -346,9 +346,10 @@ function getPageNumbers() {
               <tr v-for="r in results" :key="r.id">
                 <td class="m-card-title" style="font-weight: 600; white-space: nowrap;">
                   <span>VM {{ r.vmid }}</span>
+                  <span :class="['badge', statusBadge(r.status)]" class="m-only-badge">{{ statusLabel(r.status) }}</span>
                 </td>
                 <td data-label="主机">{{ hostMap[r.host_id] || `#${r.host_id}` }}</td>
-                <td data-label="状态"><span :class="['badge', statusBadge(r.status)]">{{ statusLabel(r.status) }}</span></td>
+                <td class="m-card-hide" data-label="状态"><span :class="['badge', statusBadge(r.status)]">{{ statusLabel(r.status) }}</span></td>
                 <td data-label="检测方式" style="font-size: 13px;">{{ methodLabel(r.method) }}</td>
                 <td class="m-card-block" data-label="证据" style="font-size: 13px; max-width: 300px;">
                   <div style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center;">

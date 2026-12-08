@@ -23,6 +23,12 @@ onMounted(async () => {
 const todoCount = () =>
   d.value.todos.hosts.length + d.value.todos.jobs.length +
   (d.value.active_threats > 0 ? 1 : 0) + (d.value.qos.stale > 0 ? 1 : 0)
+
+function shortErr(e: string | null | undefined) {
+  if (!e) return ''
+  const first = e.replace(/\s+/g, ' ').trim()
+  return first.length > 72 ? first.slice(0, 72) + '…' : first
+}
 </script>
 
 <template>
@@ -100,7 +106,7 @@ const todoCount = () =>
 
           <div v-for="j in d.todos.jobs" :key="'j' + j.id" class="todo-row">
             <span class="badge badge-confirmed">任务</span>
-            <span>任务 #{{ j.id }}（{{ j.kind }}）{{ j.error ? '失败：' + j.error : '失败' }}</span>
+            <span>任务 #{{ j.id }}（{{ j.kind }}）{{ j.error ? '失败：' + shortErr(j.error) : '失败' }}</span>
             <router-link to="/jobs" class="todo-link">去处理 →</router-link>
           </div>
 

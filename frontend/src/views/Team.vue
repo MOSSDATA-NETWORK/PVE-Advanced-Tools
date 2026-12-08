@@ -235,7 +235,7 @@ function inviteStatusClass(st: string) {
     </div>
 
     <!-- 成员列表 -->
-    <div class="card" style="margin-bottom: 16px;">
+    <div class="card card-list-shell" style="margin-bottom: 16px;">
       <h3 style="margin: 0 0 12px; font-size: 16px;">团队成员（{{ users.length }}）</h3>
       <div v-if="loading" style="text-align: center; padding: 32px;"><div class="spinner" style="margin: 0 auto;"></div></div>
       <div v-else class="table-container m-card-wrap">
@@ -301,7 +301,7 @@ function inviteStatusClass(st: string) {
     </div>
 
     <!-- 邀请记录 -->
-    <div class="card">
+    <div class="card card-list-shell">
       <h3 style="margin: 0 0 12px; font-size: 16px;">邀请记录</h3>
       <div class="table-container m-card-wrap">
         <table class="m-card-table">

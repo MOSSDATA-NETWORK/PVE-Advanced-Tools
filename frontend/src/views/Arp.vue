@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { ref, onMounted, computed , watch } from 'vue'
+import { ref, onMounted, computed, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { arpApi, hostsApi, arpStatsApi, jobsApi } from '../api'
+import { formatTime } from '../time'
 import AppleSelect from '../components/AppleSelect.vue'
 
 const route = useRoute()
@@ -222,7 +223,7 @@ async function loadStats() {
       <button class="btn btn-sm btn-secondary" @click="notice = null">关闭</button>
     </div>
 
-    <div class="card" v-if="tab === 'mode'" id="mode">
+    <div class="card card-list-shell" v-if="tab === 'mode'" id="mode">
       <p style="font-size: 13px; color: var(--text-secondary); margin: 0 0 12px;">被动学习：新网卡先监听 4 小时，再开始过滤。静态映射：写进映射表的 VM 要写全它的每个 IP，漏掉的基本不通。</p>
       <div v-if="loading" style="text-align: center; padding: 40px;"><div class="spinner" style="margin: 0 auto;"></div></div>
       <div v-else class="table-container m-card-wrap">
@@ -230,9 +231,12 @@ async function loadStats() {
           <thead><tr><th>主机</th><th>运行模式</th><th>运行详情</th><th>操作</th></tr></thead>
           <tbody>
             <tr v-for="h in hosts" :key="h.id">
-              <td class="m-card-title" style="font-weight: 600;">{{ h.name }}</td>
-              <td data-label="运行模式"><span :class="['badge', modeBadgeClass(h.id)]">{{ modeLabel(modes[h.id]) }}</span></td>
-              <td data-label="运行详情" style="font-size: 13px; color: var(--text-secondary);">{{ modeDetails[h.id] || '—' }}</td>
+              <td class="m-card-title" style="font-weight: 600;">
+                <span>{{ h.name }}</span>
+                <span :class="['badge', modeBadgeClass(h.id)]" class="m-only-badge">{{ modeLabel(modes[h.id]) }}</span>
+              </td>
+              <td class="m-card-hide" data-label="运行模式"><span :class="['badge', modeBadgeClass(h.id)]">{{ modeLabel(modes[h.id]) }}</span></td>
+              <td class="m-card-block" :class="{ 'm-card-hide': !modeDetails[h.id] }" data-label="运行详情" style="font-size: 13px; color: var(--text-secondary);">{{ modeDetails[h.id] || '—' }}</td>
               <td class="m-card-actions">
                 <div style="display: flex; gap: 8px; flex-wrap: wrap;">
                   <button class="btn btn-sm btn-secondary" @click="detectOne(h)" :disabled="detectingHost === h.id || detectingAll">
@@ -268,7 +272,7 @@ async function loadStats() {
           <thead><tr><th>采集时间</th><th>VM 链丢弃（按链）</th><th>BPDU 丢弃</th></tr></thead>
           <tbody>
             <tr v-for="r in statsRows" :key="r.id">
-              <td class="m-card-title" style="white-space: nowrap;">{{ r.collected_at }}</td>
+              <td class="m-card-title" style="white-space: nowrap;">{{ formatTime(r.collected_at) }}</td>
               <td class="m-card-block" data-label="VM 链丢弃" style="font-family: monospace; font-size: 12px;">
                 {{ Object.entries(r.vm_drops).map(([k, v]) => `${k}:${v}`).join(' ') || '—' }}
               </td>
@@ -281,7 +285,7 @@ async function loadStats() {
     </div>
 
     <!-- 白名单管理：选主机后进入白名单/映射管理 -->
-    <div class="card" v-if="tab === 'whitelist'" id="whitelist" style="margin-top: 16px;">
+    <div class="card card-list-shell" v-if="tab === 'whitelist'" id="whitelist" style="margin-top: 16px;">
       <h3 style="margin: 0 0 12px; font-size: 16px;">白名单与静态映射管理</h3>
       <p style="font-size: 13px; color: var(--text-tertiary); margin: 0 0 12px;">灰度白名单：非空时只有列出的 VM 装过滤规则；静态映射表：static 模式的权威数据源。</p>
       <div class="table-container m-card-wrap">
@@ -289,8 +293,11 @@ async function loadStats() {
           <thead><tr><th>主机</th><th>运行模式</th><th>操作</th></tr></thead>
           <tbody>
             <tr v-for="h in hosts.filter(h => modes[h.id])" :key="h.id">
-              <td class="m-card-title" style="font-weight: 600;">{{ h.name }}</td>
-              <td data-label="运行模式"><span class="badge badge-online">{{ modeLabel(modes[h.id]) }}</span></td>
+              <td class="m-card-title" style="font-weight: 600;">
+                <span>{{ h.name }}</span>
+                <span class="badge badge-online m-only-badge">{{ modeLabel(modes[h.id]) }}</span>
+              </td>
+              <td class="m-card-hide" data-label="运行模式"><span class="badge badge-online">{{ modeLabel(modes[h.id]) }}</span></td>
               <td class="m-card-actions"><div><button class="btn btn-sm btn-primary" @click="openDetail(h.id)">管理白名单/映射</button></div></td>
             </tr>
             <tr v-if="!hosts.some(h => modes[h.id])" class="m-card-empty"><td colspan="3" style="text-align: center; color: #888;">暂无已启用 ARP 降噪的主机（先在「运行模式」页启用）</td></tr>

@@ -224,9 +224,10 @@ async function remove(row: any) {
             <tr v-for="row in rows" :key="row.id">
               <td class="m-card-title">
                 <span>{{ row.host_id == null ? '全部主机' : (hostMap[row.host_id] || `主机 #${row.host_id}`) }}</span>
+                <span :class="['badge', row.enabled ? 'badge-clean' : 'badge-unknown']" class="m-only-badge">{{ row.enabled ? '启用' : '停用' }}</span>
               </td>
               <td data-label="执行时间">{{ cronText(row.cron_expr) }}</td>
-              <td data-label="QA 不可用磁盘检测">
+              <td data-label="QA 不可用磁盘">
                 <div style="display: inline-flex; align-items: center; gap: 8px;">
                   <span :class="['badge', row.disk_fallback ? 'badge-confirmed' : 'badge-unknown']">
                     {{ row.disk_fallback ? '开启' : '关闭' }}
@@ -238,7 +239,7 @@ async function remove(row: any) {
               </td>
               <td data-label="下次执行" style="font-size: 13px; color: var(--text-secondary);">{{ formatTime(row.next_run) }}</td>
               <td data-label="上次执行" style="font-size: 13px; color: var(--text-secondary);">{{ formatTime(row.last_run) }}</td>
-              <td data-label="状态">
+              <td class="m-card-hide" data-label="状态">
                 <span :class="['badge', row.enabled ? 'badge-clean' : 'badge-unknown']">{{ row.enabled ? '启用' : '停用' }}</span>
               </td>
               <td class="m-card-actions">

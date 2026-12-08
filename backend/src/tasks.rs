@@ -117,7 +117,12 @@ pub fn netguard_logs() -> JobSpec {
         failure_policy: POLICY_FAIL_OPEN.into(),
         timeout_secs: 60,
         queue_ttl_secs: 600,
-        steps: vec![step("读取拦截日志", "/usr/local/sbin/vm-netguard.sh logs".into(), None)],
+        // 直接读内核日志，兼容外部已有部署/旧版脚本，且无命中日志时不返回非零退出码
+        steps: vec![step(
+            "读取拦截日志",
+            "(journalctl -k --since '-2 hours' --no-pager 2>/dev/null || dmesg 2>/dev/null || true) | grep -E 'NG_PORT:|NG_DOMAIN' | tail -100 || true".into(),
+            None,
+        )],
     }
 }
 

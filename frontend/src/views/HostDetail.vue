@@ -2,6 +2,7 @@
 import { ref, onMounted, computed, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { hostsApi, vmsApi, jobsApi, qosApi, netguardApi, arpApi, optimizeApi } from '../api'
+import { formatTime } from '../time'
 
 const route = useRoute()
 const router = useRouter()
@@ -120,7 +121,7 @@ const jobStatusLabel: Record<string, string> = {
             <tr><td style="color: var(--text-secondary); white-space: nowrap;">主机密钥指纹</td><td style="font-family: monospace; font-size: 12px; word-break: break-all;">{{ host.host_key_fingerprint || '未获取' }}</td></tr>
             <tr><td style="color: var(--text-secondary); white-space: nowrap;">PVE 版本</td><td>{{ host.pve_version || '未知（点「探测」获取）' }}</td></tr>
             <tr><td style="color: var(--text-secondary); white-space: nowrap;">检测脚本</td><td>{{ host.agent_deployed ? '已部署' : '未部署' }}</td></tr>
-            <tr><td style="color: var(--text-secondary); white-space: nowrap;">最近检查</td><td>{{ host.last_check || '—' }}</td></tr>
+            <tr><td style="color: var(--text-secondary); white-space: nowrap;">最近检查</td><td>{{ host.last_check ? formatTime(host.last_check) : '—' }}</td></tr>
           </tbody>
         </table>
       </div>
@@ -188,7 +189,7 @@ const jobStatusLabel: Record<string, string> = {
               <td class="m-card-title">#{{ j.id }}</td>
               <td data-label="类型">{{ j.kind }}</td>
               <td data-label="状态">{{ jobStatusLabel[j.status] || j.status }}</td>
-              <td data-label="创建时间" style="white-space: nowrap;">{{ j.created_at }}</td>
+              <td data-label="创建时间" style="white-space: nowrap;">{{ formatTime(j.created_at) }}</td>
               <td class="m-card-actions" style="white-space: nowrap;">
                 <div style="display: inline-flex; align-items: center; gap: 8px;">
                   <router-link class="btn btn-sm btn-secondary" :to="'/jobs'" style="text-decoration: none;">详情</router-link>

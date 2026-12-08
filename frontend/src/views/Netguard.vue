@@ -224,20 +224,23 @@ async function fetchLogs() {
 
     <!-- 页签 -->
     <!-- 管控总览 -->
-    <div class="card" v-if="tab === 'overview'" id="overview" style="margin-bottom: 16px;">
+    <div class="card card-list-shell" v-if="tab === 'overview'" id="overview" style="margin-bottom: 16px;">
       <h3 style="margin: 0 0 12px; font-size: 16px;">管控总览（各节点组件状态）</h3>
       <div class="table-container m-card-wrap">
         <table class="m-card-table">
           <thead><tr><th>节点</th><th>组件状态</th><th>明细</th><th style="text-align: right;">操作</th></tr></thead>
           <tbody>
             <tr v-for="h in hosts" :key="h.id">
-              <td class="m-card-title" style="font-weight: 600;">{{ h.name }}</td>
-              <td data-label="组件状态">
+              <td class="m-card-title" style="font-weight: 600;">
+                <span>{{ h.name }}</span>
+                <span class="badge m-only-badge" :class="componentBadgeClass(h.id)">{{ componentBadge(h.id) }}</span>
+              </td>
+              <td class="m-card-hide" data-label="组件状态">
                 <span class="badge" :class="componentBadgeClass(h.id)">
                   {{ componentBadge(h.id) }}
                 </span>
               </td>
-              <td data-label="明细" style="font-size: 13px; color: var(--text-secondary);">{{ components[h.id]?.netguard?.detail || '—' }}</td>
+              <td class="m-card-block" :class="{ 'm-card-hide': !components[h.id]?.netguard?.detail }" data-label="明细" style="font-size: 13px; color: var(--text-secondary);">{{ components[h.id]?.netguard?.detail || '—' }}</td>
               <td class="m-card-actions" style="text-align: right;">
                 <div>
                   <button class="btn btn-sm btn-secondary" @click="detectOne(h)" :disabled="detectingHost === h.id || detectingAll">
@@ -250,10 +253,10 @@ async function fetchLogs() {
           </tbody>
         </table>
       </div>
-      <div style="margin-top: 12px;">
-        <label style="display: flex; align-items: center; gap: 8px; font-size: 14px;">
-          <input type="checkbox" v-model="logEnabled" @change="toggleLog" />
-          记录拦截日志（节点内核日志，限速 5 条/分钟；下发配置后生效）
+      <div class="ng-log-toggle">
+        <label style="display: flex; align-items: flex-start; gap: 8px; font-size: 13.5px; line-height: 1.5; cursor: pointer;">
+          <input type="checkbox" v-model="logEnabled" @change="toggleLog" style="margin-top: 3px;" />
+          <span>记录拦截日志（节点内核日志，限速 5 条/分钟；下发配置后生效）</span>
         </label>
       </div>
     </div>
@@ -275,23 +278,29 @@ async function fetchLogs() {
     <div v-if="loading" style="text-align: center; padding: 40px;"><div class="spinner" style="margin: 0 auto;"></div></div>
     <template v-else>
       <!-- 生效范围 -->
-      <div class="card" v-if="tab === 'scope'" id="scope" style="margin-bottom: 16px;">
+      <div class="card card-list-shell" v-if="tab === 'scope'" id="scope" style="margin-bottom: 16px;">
         <h3 style="margin: 0 0 12px; font-size: 16px;">生效范围（按宿主机）</h3>
         <div class="table-container m-card-wrap">
           <table class="m-card-table">
             <thead><tr><th>主机</th><th>组件状态</th><th>明细</th><th>纳入管控</th><th style="text-align: right;">操作</th></tr></thead>
             <tbody>
               <tr v-for="h in hosts" :key="h.id">
-                <td class="m-card-title" style="font-weight: 600;">{{ h.name }}</td>
-                <td data-label="组件状态"><span :class="['badge', componentBadgeClass(h.id)]">{{ componentBadge(h.id) }}</span></td>
-                <td data-label="明细" style="font-size: 13px; color: var(--text-secondary);">{{ components[h.id]?.netguard?.detail || '—' }}</td>
-                <td data-label="纳入管控">
+                <td class="m-card-title" style="font-weight: 600;">
+                  <span>{{ h.name }}</span>
+                  <span :class="['badge', componentBadgeClass(h.id)]" class="m-only-badge">{{ componentBadge(h.id) }}</span>
+                </td>
+                <td class="m-card-hide" data-label="组件状态"><span :class="['badge', componentBadgeClass(h.id)]">{{ componentBadge(h.id) }}</span></td>
+                <td class="m-card-block" :class="{ 'm-card-hide': !components[h.id]?.netguard?.detail }" data-label="明细" style="font-size: 13px; color: var(--text-secondary);">{{ components[h.id]?.netguard?.detail || '—' }}</td>
+                <td class="m-card-hide" data-label="纳入管控">
                   <button class="btn btn-sm" :class="scope[h.id] ? 'btn-primary' : 'btn-secondary'" @click="toggleScope(h)">
                     {{ scope[h.id] ? '已纳入' : '未纳入' }}
                   </button>
                 </td>
                 <td class="m-card-actions" style="text-align: right;">
                   <div>
+                    <button class="btn btn-sm m-only-badge" :class="scope[h.id] ? 'btn-primary' : 'btn-secondary'" @click="toggleScope(h)">
+                      {{ scope[h.id] ? '已纳入管控' : '未纳入管控' }}
+                    </button>
                     <button class="btn btn-sm btn-secondary" @click="detectOne(h)" :disabled="detectingHost === h.id || detectingAll">
                       {{ detectingHost === h.id ? '检测中...' : '检测' }}
                     </button>
@@ -409,3 +418,18 @@ async function fetchLogs() {
     </template>
   </div>
 </template>
+
+<style scoped>
+.ng-log-toggle {
+  margin-top: 12px;
+}
+@media (max-width: 768px) {
+  .ng-log-toggle {
+    background: var(--bg-secondary);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 12px 14px;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
+  }
+}
+</style>

@@ -2,6 +2,7 @@
 import { ref, onMounted, computed, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { qosApi, hostsApi } from '../api'
+import { formatTime } from '../time'
 import AppleSelect from '../components/AppleSelect.vue'
 
 const originOptions = [
@@ -161,8 +162,8 @@ const purposeLabel: Record<string, string> = { snapshot: '快照', report: '上�
                   @update:model-value="v => assignTemplate(n.host_id, v != null ? Number(v) : null)"
                 />
               </td>
-              <td data-label="最近快照" style="white-space: nowrap;">{{ n.last_snapshot_at || '—' }}</td>
-              <td data-label="最近事件" style="white-space: nowrap;">{{ n.last_report_at || '—' }}</td>
+              <td data-label="最近快照" style="white-space: nowrap;">{{ n.last_snapshot_at ? formatTime(n.last_snapshot_at) : '—' }}</td>
+              <td data-label="最近事件" style="white-space: nowrap;">{{ n.last_report_at ? formatTime(n.last_report_at) : '—' }}</td>
               <td class="m-card-actions" style="white-space: nowrap;">
                 <div style="display: inline-flex; gap: 6px; flex-wrap: wrap;">
                   <button class="btn btn-sm btn-primary" @click="action(qosApi.install, n.host_id, '安装')">安装</button>
@@ -266,7 +267,7 @@ const purposeLabel: Record<string, string> = { snapshot: '快照', report: '上�
           <thead><tr><th>时间</th><th>主机</th><th>VMID</th><th>来源</th><th>档位</th><th>限速值</th></tr></thead>
           <tbody>
             <tr v-for="e in events" :key="e.id">
-              <td class="m-card-title" style="white-space: nowrap;">{{ e.reported_at }}</td>
+              <td class="m-card-title" style="white-space: nowrap;">{{ formatTime(e.reported_at) }}</td>
               <td data-label="主机">{{ e.host }}</td>
               <td data-label="VMID">{{ e.vmid }}</td>
               <td data-label="来源">{{ e.origin === 'domestic' ? '国内' : '国际' }}</td>
@@ -305,8 +306,8 @@ const purposeLabel: Record<string, string> = { snapshot: '快照', report: '上�
               <tr v-for="t in tokenPanel.tokens" :key="t.id">
                 <td class="m-card-title">{{ purposeLabel[t.purpose] || t.purpose }}</td>
                 <td data-label="状态">{{ t.status === 'active' ? '生效' : '轮换中（下次配置下发后撤销）' }}</td>
-                <td data-label="签发时间" style="white-space: nowrap;">{{ t.created_at }}</td>
-                <td data-label="最近使用" style="white-space: nowrap;">{{ t.last_used_at || '—' }}</td>
+                <td data-label="签发时间" style="white-space: nowrap;">{{ formatTime(t.created_at) }}</td>
+                <td data-label="最近使用" style="white-space: nowrap;">{{ t.last_used_at ? formatTime(t.last_used_at) : '—' }}</td>
               </tr>
               <tr v-if="!tokenPanel.tokens.length" class="m-card-empty"><td colspan="4" style="text-align: center; color: #888;">尚未签发</td></tr>
             </tbody>

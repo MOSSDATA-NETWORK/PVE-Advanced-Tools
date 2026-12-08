@@ -1618,7 +1618,7 @@ dependencies = [
 
 [[package]]
 name = "pve-advanced-tools-backend"
-version = "0.0.3"
+version = "0.0.3-rc.1"
 dependencies = [
  "aes-gcm",
  "anyhow",

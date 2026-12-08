@@ -93,6 +93,35 @@ function stepStatusLabel(s: string) {
 function policyLabel(p: string) {
   return p === 'fail_open' ? 'fail-open（不断网）' : 'fail-closed（失败回滚）'
 }
+
+const KIND_LABELS: Record<string, string> = {
+  'inspect.host': '主机巡检',
+  'netguard.install': '安装/更新出网管控',
+  'netguard.uninstall': '卸载出网管控',
+  'netguard.logs': '拉取出网拦截日志',
+  'netguard.status': '查询出网管控状态',
+  'arpfilter.stats': '采集 ARP 降噪统计',
+  'arpfilter.status': '查询 ARP 降噪状态',
+  'detect.signatures': '下发防滥用特征库',
+  'optimize.init': '母机一键初始化',
+  'optimize.upgrade': '母机系统更新',
+  'optimize.tune': '母机内核优化',
+  'optimize.status': '查询母机优化状态',
+  'qos.install': '安装 vmqos',
+  'qos.config_apply': '下发 vmqos 配置',
+  'qos.uninstall': '卸载 vmqos',
+  'qos.status': '查询 vmqos 状态',
+}
+
+function kindLabel(kind: string) {
+  if (KIND_LABELS[kind]) return KIND_LABELS[kind]
+  if (kind.startsWith('arpfilter.install.')) return `安装 ARP 降噪（${kind.slice('arpfilter.install.'.length)}）`
+  if (kind.startsWith('arpfilter.uninstall.')) return `卸载 ARP 降噪（${kind.slice('arpfilter.uninstall.'.length)}）`
+  if (kind.startsWith('arpfilter.switch.')) return `切换 ARP 模式`
+  if (kind.startsWith('arpfilter.sync.')) return `同步 ARP 规则`
+  if (kind.startsWith('optimize.rollback.')) return `回滚母机优化`
+  return kind
+}
 </script>
 
 <template>
@@ -152,7 +181,12 @@ function policyLabel(p: string) {
                 <span :class="['badge', statusBadge(j.status)]" class="m-only-badge">{{ statusLabel(j.status) }}</span>
               </td>
               <td data-label="主机">{{ hostMap[j.host_id] || `#${j.host_id}` }}</td>
-              <td data-label="类型"><code style="font-size: 12px;">{{ j.kind }}</code></td>
+              <td data-label="类型">
+                <div>
+                  <div style="font-weight: 500; font-size: 13px;">{{ kindLabel(j.kind) }}</div>
+                  <code v-if="kindLabel(j.kind) !== j.kind" style="font-size: 11px; color: var(--text-tertiary);">{{ j.kind }}</code>
+                </div>
+              </td>
               <td data-label="序号">{{ j.seq }}</td>
               <td class="m-card-hide" data-label="状态"><span :class="['badge', statusBadge(j.status)]">{{ statusLabel(j.status) }}</span></td>
               <td data-label="失败策略" style="font-size: 12px;">{{ policyLabel(j.failure_policy) }}</td>
