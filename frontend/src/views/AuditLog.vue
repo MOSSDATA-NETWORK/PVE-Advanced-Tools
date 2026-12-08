@@ -10,7 +10,158 @@ const pageSize = ref(50)
 const currentPage = ref(1)
 const filterAction = ref('')
 const filterActor = ref('')
+const excludeSystem = ref(false)
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
+
+const ACTION_LABELS: Record<string, string> = {
+  'host.create': '添加主机',
+  'host.update': '编辑主机',
+  'host.delete': '删除主机',
+  'host.reorder': '调整主机排序',
+  'host.hostkey_confirm': '确认 SSH 指纹',
+  'host.deploy_agent': '部署检测脚本',
+  'host.scan_vm': '扫描单台 VM 磁盘',
+  'notification.create': '新增通知渠道',
+  'notification.update': '修改通知渠道',
+  'notification.test': '测试通知渠道',
+  'alert.rule_add': '新增告警规则',
+  'alert.rule_toggle': '切换告警规则',
+  'alert.rule_delete': '删除告警规则',
+  'inspect.settings': '修改定时巡检设置',
+  'scan.create': '发起防滥用扫描',
+  'schedule.create': '新增定时扫描',
+  'schedule.update': '修改定时扫描',
+  'schedule.delete': '删除定时扫描',
+  'signature.create': '新增检测特征',
+  'signature.toggle': '切换检测特征状态',
+  'signature.delete': '删除检测特征',
+  'signature.push': '下发检测特征',
+  'signature.push_batch': '批量下发检测特征',
+  'netguard.port_add': '新增封堵端口',
+  'netguard.port_del': '删除封堵端口',
+  'netguard.domain_add': '新增拦截域名',
+  'netguard.domain_import': '批量导入拦截域名',
+  'netguard.domain_del': '删除拦截域名',
+  'netguard.scope': '调整出网管控主机范围',
+  'netguard.whitelist_add': '添加出网白名单',
+  'netguard.whitelist_del': '移除出网白名单',
+  'netguard.deploy': '下发出网管控规则',
+  'netguard.detect': '检测出网管控状态',
+  'netguard.log.toggle': '切换出网拦截日志',
+  'arp.set_mode': '设置 ARP 降噪模式',
+  'arp.switch_mode': '切换 ARP 降噪模式',
+  'arp.uninstall': '卸载 ARP 降噪',
+  'arp.sync': '同步 ARP 规则',
+  'arp.detect': '检测 ARP 降噪状态',
+  'optimize.init': '母机一键初始化',
+  'optimize.upgrade': '母机系统更新',
+  'optimize.tune': '母机内核参数优化',
+  'optimize.rollback': '回滚母机优化',
+  'optimize.status': '采集母机优化状态',
+  'optimize.batch': '批量母机优化',
+  'qos.install': '安装 QoS 守护进程',
+  'qos.config_apply': '下发 QoS 配置',
+  'qos.uninstall': '卸载 QoS 守护进程',
+  'qos.status': '查询 QoS 状态',
+  'qos.template.create': '新增 QoS 档位模板',
+  'qos.template.delete': '删除 QoS 档位模板',
+  'qos.template.assign': '分配主机 QoS 模板',
+  'qos.policy.upsert': '保存 VM 限速策略',
+  'qos.policy.delete': '删除 VM 限速策略',
+  'qos.token.issue': '签发节点接入令牌',
+  'settings.put': '修改平台设置',
+  'system.update': '平台在线更新',
+  'vm.rebind': 'VM 标识自动重绑',
+  'job.create': '创建主机任务',
+  'job.retry': '重试主机任务',
+}
+
+const JOB_KIND_LABELS: Record<string, string> = {
+  'inspect.host': '主机巡检',
+  'netguard.install': '安装/更新出网管控',
+  'netguard.uninstall': '卸载出网管控',
+  'netguard.logs': '拉取出网拦截日志',
+  'netguard.status': '查询出网管控状态',
+  'arpfilter.stats': '采集 ARP 降噪统计',
+  'arpfilter.status': '查询 ARP 降噪状态',
+  'detect.signatures': '下发防滥用特征库',
+  'optimize.init': '母机一键初始化',
+  'optimize.upgrade': '母机系统更新',
+  'optimize.tune': '母机内核优化',
+  'optimize.status': '查询母机优化状态',
+  'qos.install': '安装 vmqos',
+  'qos.config_apply': '下发 vmqos 配置',
+  'qos.uninstall': '卸载 vmqos',
+  'qos.status': '查询 vmqos 状态',
+}
+
+const TARGET_TYPE_LABELS: Record<string, string> = {
+  host: '主机',
+  notification: '通知渠道',
+  alert_rule: '告警规则',
+  schedule: '定时扫描',
+  scan: '扫描任务',
+  qos_template: 'QoS 模板',
+  qos_policy: 'QoS 策略',
+  detect_signatures: '检测特征',
+  settings: '平台设置',
+  system: '平台系统',
+}
+
+function actionLabel(action: string): string {
+  return ACTION_LABELS[action] || action
+}
+
+function jobKindLabel(kind: string): string {
+  if (JOB_KIND_LABELS[kind]) return JOB_KIND_LABELS[kind]
+  if (kind.startsWith('arpfilter.install.')) return `安装 ARP 降噪（${kind.slice('arpfilter.install.'.length)}）`
+  if (kind.startsWith('arpfilter.uninstall.')) return `卸载 ARP 降噪（${kind.slice('arpfilter.uninstall.'.length)}）`
+  if (kind.startsWith('arpfilter.switch.')) return `切换 ARP 模式（${kind.slice('arpfilter.switch.'.length).replace('.', ' → ')}）`
+  if (kind.startsWith('arpfilter.sync.')) return `同步 ARP 规则（${kind.slice('arpfilter.sync.'.length)}）`
+  if (kind.startsWith('optimize.rollback.')) return `回滚母机优化（${kind.slice('optimize.rollback.'.length)}）`
+  return kind
+}
+
+function formatTarget(l: any): string {
+  if (!l.target_type) return '-'
+  const typeLabel = TARGET_TYPE_LABELS[l.target_type] || l.target_type
+  if (l.target_name && l.target_id) return `${typeLabel} · ${l.target_name} (#${l.target_id})`
+  if (l.target_name) return `${typeLabel} · ${l.target_name}`
+  if (l.target_id) return `${typeLabel} #${l.target_id}`
+  return typeLabel
+}
+
+function formatDetail(l: any): string {
+  const raw: string = l.detail || ''
+  if (!raw) return '-'
+
+  // 兼容历史/现有 job.create 的 "job_id=7 kind=inspect.host seq=1"
+  if (l.action === 'job.create') {
+    const m = raw.match(/^job_id=(\d+)\s+kind=(\S+)(?:\s+seq=(\d+))?$/)
+    if (m) {
+      const [, jobId, kind, seq] = m
+      const prefix = l.actor === 'system' ? '定时' : ''
+      return `${prefix}${jobKindLabel(kind)}（任务 #${jobId}${seq ? `，步骤 ${seq}` : ''}）`
+    }
+  }
+  if (l.action === 'job.retry') {
+    const m = raw.match(/^job_id=(\d+)$/)
+    if (m) return `重试任务 #${m[1]}`
+  }
+  if (l.action === 'host.reorder') {
+    const m = raw.match(/^count=(\d+)$/)
+    if (m) return `已更新 ${m[1]} 台主机的展示顺序`
+  }
+  if (l.action === 'schedule.update') {
+    if (raw === 'enabled=true') return '已启用定时扫描'
+    if (raw === 'enabled=false') return '已停用定时扫描'
+  }
+  if (l.action === 'schedule.create') {
+    const m = raw.match(/^cron_expr=(.+?)\s+host_id=(\S+)$/)
+    if (m) return `计划：${m[1]}，范围：${m[2] === 'null' ? '全部主机' : '主机 #' + m[2]}`
+  }
+  return raw
+}
 
 onMounted(loadLogs)
 
@@ -20,6 +171,7 @@ async function loadLogs() {
     const params: any = { limit: pageSize.value, offset: (currentPage.value - 1) * pageSize.value }
     if (filterAction.value) params.action = filterAction.value
     if (filterActor.value) params.actor = filterActor.value
+    if (excludeSystem.value) params.exclude_system = true
     const res = await auditApi.list(params)
     if (res.ok) {
       logs.value = res.data
@@ -44,14 +196,18 @@ function changePage(page: number) {
 
 <template>
   <div>
-    <div class="page-header" style="display: flex; justify-content: space-between; align-items: flex-start;">
+    <div class="page-header" style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap;">
       <div>
         <h1 class="page-title">审计日志</h1>
-        <p class="page-subtitle">谁在什么时候对哪台主机做了什么</p>
+        <p class="page-subtitle">记录管理员操作与系统后台任务，含操作人、对象与明细</p>
       </div>
-      <div style="display: flex; gap: 12px;">
-        <input class="form-input" style="width: 160px;" v-model="filterAction" placeholder="操作，如 host." @change="onFilterChange" />
-        <input class="form-input" style="width: 140px;" v-model="filterActor" placeholder="操作者" @change="onFilterChange" />
+      <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
+        <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-secondary); cursor: pointer; user-select: none;">
+          <input type="checkbox" v-model="excludeSystem" @change="onFilterChange" />
+          隐藏系统定时任务
+        </label>
+        <input class="form-input" style="width: 170px;" v-model="filterAction" placeholder="操作前缀，如 host." @change="onFilterChange" />
+        <input class="form-input" style="width: 130px;" v-model="filterActor" placeholder="操作者" @change="onFilterChange" />
       </div>
     </div>
 
@@ -78,10 +234,16 @@ function changePage(page: number) {
             <tbody>
               <tr v-for="l in logs" :key="l.id">
                 <td style="font-size: 13px; color: var(--text-secondary); white-space: nowrap;">{{ formatTime(l.created_at) }}</td>
-                <td style="font-weight: 600;">{{ l.actor }}</td>
-                <td><code style="font-size: 12px;">{{ l.action }}</code></td>
-                <td style="font-size: 13px;">{{ l.target_type ? `${l.target_type}${l.target_id ? ' #' + l.target_id : ''}` : '-' }}</td>
-                <td style="font-size: 13px; color: var(--text-secondary); max-width: 320px; word-break: break-all;">{{ l.detail || '-' }}</td>
+                <td style="white-space: nowrap;">
+                  <span v-if="l.actor === 'system'" class="badge badge-unknown" title="后台调度器自动触发">系统定时</span>
+                  <span v-else style="font-weight: 600;">{{ l.actor }}</span>
+                </td>
+                <td>
+                  <div style="font-weight: 500; font-size: 13px;">{{ actionLabel(l.action) }}</div>
+                  <div v-if="actionLabel(l.action) !== l.action" style="font-size: 11px; color: var(--text-tertiary); font-family: monospace;">{{ l.action }}</div>
+                </td>
+                <td style="font-size: 13px; white-space: nowrap;">{{ formatTarget(l) }}</td>
+                <td style="font-size: 13px; color: var(--text-secondary); max-width: 360px; word-break: break-all;">{{ formatDetail(l) }}</td>
                 <td style="font-size: 12px; color: var(--text-tertiary);">{{ l.ip || '-' }}</td>
               </tr>
             </tbody>

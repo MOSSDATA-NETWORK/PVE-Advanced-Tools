@@ -6,6 +6,14 @@ import { registerPasskey, isWebAuthnSupported, passkeyUnavailableReason } from '
 import axios from 'axios'
 import { generateQrDataUrl } from '../qr'
 import { formatTime } from '../time'
+import AppleSelect from '../components/AppleSelect.vue'
+
+const notifyLevelOptions = [
+  { value: 'all', label: '全部通知' },
+  { value: 'detected_only', label: '仅新发现' },
+  { value: 'detected_and_cleaned', label: '新发现 + 已清除' },
+  { value: 'detected_and_confirmed', label: '新发现 + 持续发现' },
+]
 
 
 const route = useRoute()
@@ -620,12 +628,7 @@ async function deletePasskey() {
 
           <div class="form-group">
             <label class="form-label">通知级别</label>
-            <select class="form-input" v-model="notifyLevel">
-              <option value="all">全部通知</option>
-              <option value="detected_only">仅新发现</option>
-              <option value="detected_and_cleaned">新发现 + 已清除</option>
-              <option value="detected_and_confirmed">新发现 + 持续发现</option>
-            </select>
+            <AppleSelect v-model="notifyLevel" :options="notifyLevelOptions" />
           </div>
         </div>
         <div class="modal-footer">

@@ -2,6 +2,7 @@
 import { ref, onMounted, computed , watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { arpApi, hostsApi, arpStatsApi, jobsApi } from '../api'
+import AppleSelect from '../components/AppleSelect.vue'
 
 const route = useRoute()
 const tab = ref<string>((route.query.tab as string) || 'mode')
@@ -9,7 +10,10 @@ watch(() => route.query.tab, t => { tab.value = (t as string) || 'mode' })
 
 const hosts = ref<any[]>([])
 const modes = ref<Record<number, string>>({})
+const modeDetails = ref<Record<number, string>>({})
 const loading = ref(true)
+const detectingAll = ref(false)
+const detectingHost = ref<number | null>(null)
 const statsHost = ref<number | null>(null)
 const statsRows = ref<any[]>([])
 const statsLoading = ref(false)
@@ -36,8 +40,13 @@ async function loadAll() {
     if (h.ok) hosts.value = h.data
     if (m.ok) {
       const mm: Record<number, string> = {}
-      m.data.forEach((r: any) => { mm[r.host_id] = r.mode })
+      const dm: Record<number, string> = {}
+      m.data.forEach((r: any) => {
+        mm[r.host_id] = r.mode
+        if (r.detail) dm[r.host_id] = r.detail
+      })
       modes.value = mm
+      modeDetails.value = dm
     }
   } finally {
     loading.value = false
@@ -114,6 +123,49 @@ function modeLabel(m: string | undefined) {
   return '未安装'
 }
 
+function modeBadgeClass(hostId: number) {
+  if (!modes.value[hostId]) return 'badge-unknown'
+  if ((modeDetails.value[hostId] || '').includes('已有部署')) return 'badge-confirmed'
+  return 'badge-online'
+}
+
+async function detectAll() {
+  detectingAll.value = true
+  try {
+    const res = await arpApi.detectAll()
+    if (res.ok) {
+      const s = res.summary || {}
+      const extText = s.external ? `（含外部已有部署 ${s.external} 台）` : ''
+      const failText = s.failed ? `，连接/指纹异常 ${s.failed} 台` : ''
+      showNotice(true, `检测完成（共 ${s.total || 0} 台）：被动学习 ${s.passive || 0} 台、静态映射 ${s.static || 0} 台${extText}${failText}`)
+      await loadAll()
+    } else {
+      showNotice(false, res.error || '检测失败')
+    }
+  } catch (e: any) {
+    showNotice(false, e.response?.data?.error || '检测请求失败')
+  } finally {
+    detectingAll.value = false
+  }
+}
+
+async function detectOne(h: any) {
+  detectingHost.value = h.id
+  try {
+    const res = await arpApi.detectHost(h.id)
+    if (res.ok) {
+      showNotice(true, `${h.name}：${res.data.detail}`)
+      await loadAll()
+    } else {
+      showNotice(false, `${h.name} 检测失败：${res.error || '未知错误'}`)
+    }
+  } catch (e: any) {
+    showNotice(false, `${h.name} 检测失败：${e.response?.data?.error || '请求错误'}`)
+  } finally {
+    detectingHost.value = null
+  }
+}
+
 async function collectStats() {
   if (!statsHost.value) { showNotice(false, '请选择主机'); return }
   statsLoading.value = true
@@ -152,14 +204,20 @@ async function loadStats() {
 
 <template>
   <div>
-    <div class="page-header">
-      <h1 class="page-title">ARP 降噪</h1>
-      <p class="page-subtitle">过滤上游网关的 ARP 广播风暴（fail-open 设计：拿不到 IP 的 VM 不装规则，绝不影响通信）</p>
+    <div class="page-header" style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap;">
+      <div>
+        <h1 class="page-title">ARP 降噪</h1>
+        <p class="page-subtitle">过滤上游网关的 ARP 广播风暴（fail-open 设计），支持自动识别节点已有部署</p>
+      </div>
+      <button class="btn btn-secondary" @click="detectAll" :disabled="detectingAll">
+        {{ detectingAll ? '检测中...' : '检测节点状态' }}
+      </button>
     </div>
 
-    <div v-if="notice" style="margin-bottom: 16px; padding: 12px 16px; border-radius: 12px;"
+    <div v-if="notice" style="margin-bottom: 16px; display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-radius: 12px;"
       :style="{ background: notice.ok ? 'rgba(52,199,89,0.08)' : 'rgba(255,59,48,0.08)', border: '1px solid ' + (notice.ok ? 'rgba(52,199,89,0.2)' : 'rgba(255,59,48,0.2)') }">
-      <span style="font-size: 14px;">{{ notice.text }}</span>
+      <span style="font-size: 14px; flex: 1;">{{ notice.text }}</span>
+      <button class="btn btn-sm btn-secondary" @click="notice = null">关闭</button>
     </div>
 
     <div class="card" v-if="tab === 'mode'" id="mode">
@@ -167,13 +225,17 @@ async function loadStats() {
       <div v-if="loading" style="text-align: center; padding: 40px;"><div class="spinner" style="margin: 0 auto;"></div></div>
       <div v-else class="table-container">
         <table>
-          <thead><tr><th>主机</th><th>运行模式</th><th>操作</th></tr></thead>
+          <thead><tr><th>主机</th><th>运行模式</th><th>运行详情</th><th>操作</th></tr></thead>
           <tbody>
             <tr v-for="h in hosts" :key="h.id">
               <td style="font-weight: 600;">{{ h.name }}</td>
-              <td><span :class="['badge', modes[h.id] ? 'badge-online' : 'badge-unknown']">{{ modeLabel(modes[h.id]) }}</span></td>
+              <td><span :class="['badge', modeBadgeClass(h.id)]">{{ modeLabel(modes[h.id]) }}</span></td>
+              <td style="font-size: 13px; color: var(--text-secondary);">{{ modeDetails[h.id] || '—' }}</td>
               <td>
                 <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                  <button class="btn btn-sm btn-secondary" @click="detectOne(h)" :disabled="detectingHost === h.id || detectingAll">
+                    {{ detectingHost === h.id ? '检测中...' : '检测' }}
+                  </button>
                   <button v-if="modes[h.id] !== 'passive'" class="btn btn-sm btn-secondary" @click="setMode(h.id, 'passive')">被动学习</button>
                   <button v-if="modes[h.id] !== 'static'" class="btn btn-sm btn-secondary" @click="setMode(h.id, 'static')">静态映射</button>
                   <button v-if="modes[h.id]" class="btn btn-sm btn-secondary" @click="syncHost(h.id)">同步数据</button>
@@ -191,10 +253,12 @@ async function loadStats() {
     <div class="card" v-if="tab === 'stats'" id="stats" style="margin-top: 16px;">
       <h3 style="margin: 0 0 12px; font-size: 16px;">效果统计（广播包丢弃计数，节点最近一次应用以来）</h3>
       <div style="display: flex; gap: 8px; margin-bottom: 12px;">
-        <select class="form-input" v-model="statsHost" @change="loadStats" style="width: 200px;">
-          <option :value="null">选择主机</option>
-          <option v-for="h in hosts" :key="h.id" :value="h.id">{{ h.name }}</option>
-        </select>
+        <AppleSelect
+          v-model="statsHost"
+          :options="[{ value: null, label: '选择主机' }, ...hosts.map(h => ({ value: h.id, label: h.name }))]"
+          style="width: 200px;"
+          @change="loadStats"
+        />
         <button class="btn btn-primary" @click="collectStats" :disabled="statsLoading">{{ statsLoading ? '采集中…' : '立即采集' }}</button>
       </div>
       <table v-if="statsRows.length">

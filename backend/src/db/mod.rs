@@ -21,6 +21,7 @@ pub struct Host {
     pub host_key_status: Option<String>,
     pub pve_version: Option<String>,
     pub capabilities: Option<String>,
+    pub sort_order: i64,
     pub created_at: Option<NaiveDateTime>,
     pub updated_at: Option<NaiveDateTime>,
 }
@@ -42,6 +43,7 @@ pub struct HostPublic {
     pub host_key_fingerprint: Option<String>,
     pub host_key_status: Option<String>,
     pub pve_version: Option<String>,
+    pub sort_order: i64,
     pub created_at: Option<NaiveDateTime>,
     pub updated_at: Option<NaiveDateTime>,
 }
@@ -64,6 +66,7 @@ impl Host {
             host_key_fingerprint: self.host_key_fingerprint.clone(),
             host_key_status: self.host_key_status.clone(),
             pve_version: self.pve_version.clone(),
+            sort_order: self.sort_order,
             created_at: self.created_at,
             updated_at: self.updated_at,
         }
@@ -184,7 +187,7 @@ pub struct Schedule {
 // ---- Host CRUD ----
 
 pub async fn list_hosts(pool: &SqlitePool) -> anyhow::Result<Vec<Host>> {
-    Ok(sqlx::query_as::<_, Host>("SELECT * FROM hosts ORDER BY id DESC").fetch_all(pool).await?)
+    Ok(sqlx::query_as::<_, Host>("SELECT * FROM hosts ORDER BY sort_order ASC, id DESC").fetch_all(pool).await?)
 }
 
 pub async fn get_host(pool: &SqlitePool, id: i64) -> anyhow::Result<Host> {
@@ -200,11 +203,53 @@ pub async fn create_host(pool: &SqlitePool, h: CreateHost, master_key: &[u8]) ->
     let token_enc = h.api_token.map(|t| crate::crypto::encrypt(&t, master_key));
 
     let id = sqlx::query(
-        "INSERT INTO hosts (name, host, port, username, auth_type, password_encrypted, ssh_key_encrypted, api_token_encrypted, cluster_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        "INSERT INTO hosts (name, host, port, username, auth_type, password_encrypted, ssh_key_encrypted, api_token_encrypted, cluster_id, sort_order) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM hosts))"
     )
     .bind(&h.name).bind(&h.host).bind(port).bind(&username).bind(&auth_type).bind(&password_enc).bind(&key_enc).bind(&token_enc).bind(h.cluster_id.unwrap_or(1))
     .execute(pool).await?.last_insert_rowid();
     get_host(pool, id).await
+}
+
+pub async fn reorder_hosts(pool: &SqlitePool, host_ids: &[i64]) -> anyhow::Result<()> {
+    if host_ids.is_empty() {
+        anyhow::bail!("主机排序列表不能为空");
+    }
+    let mut seen = std::collections::HashSet::with_capacity(host_ids.len());
+    for &id in host_ids {
+        if !seen.insert(id) {
+            anyhow::bail!("主机排序列表中存在重复 ID: {}", id);
+        }
+    }
+
+    let mut tx = pool.begin().await?;
+    let existing_ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM hosts ORDER BY sort_order ASC, id DESC")
+        .fetch_all(&mut *tx)
+        .await?;
+    let existing_set: std::collections::HashSet<i64> = existing_ids.iter().copied().collect();
+    for &id in host_ids {
+        if !existing_set.contains(&id) {
+            anyhow::bail!("主机 ID {} 不存在", id);
+        }
+    }
+
+    let mut final_order: Vec<i64> = Vec::with_capacity(existing_ids.len());
+    final_order.extend_from_slice(host_ids);
+    for id in existing_ids {
+        if !seen.contains(&id) {
+            final_order.push(id);
+        }
+    }
+
+    for (idx, id) in final_order.iter().enumerate() {
+        sqlx::query("UPDATE hosts SET sort_order = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+            .bind(idx as i64)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 pub async fn update_host(pool: &SqlitePool, id: i64, h: UpdateHost, master_key: &[u8]) -> anyhow::Result<Host> {

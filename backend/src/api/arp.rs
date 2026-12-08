@@ -101,15 +101,47 @@ pub(crate) async fn save_node_lists(pool: &sqlx::SqlitePool, host_id: i64, out: 
 // ---- 模式管理 ----
 
 pub async fn list_modes(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let r = sqlx::query_as::<_, (i64, String, Option<chrono::NaiveDateTime>)>(
-        "SELECT host_id, mode, updated_at FROM arp_mode"
+    let r = sqlx::query_as::<_, (i64, String, Option<chrono::NaiveDateTime>, Option<String>)>(
+        "SELECT m.host_id, m.mode, m.updated_at, c.detail \
+         FROM arp_mode m \
+         LEFT JOIN host_components c ON c.host_id = m.host_id AND c.component = 'arpfilter'"
     ).fetch_all(&state.db).await;
     match r {
         Ok(rows) => Json(json!({"ok": true, "data": rows.iter().map(|r| json!({
-            "host_id": r.0, "mode": r.1, "updated_at": r.2
+            "host_id": r.0, "mode": r.1, "updated_at": r.2, "detail": r.3
         })).collect::<Vec<_>>()})),
         Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
     }
+}
+
+/// 检测全部主机是否已部署 ARP 降噪（含接入面板前的已有部署），并回写 arp_mode 与组件表
+pub async fn detect_all(State(state): State<Arc<AppState>>, jar: CookieJar) -> Json<Value> {
+    let actor = crate::audit::actor_from_cookie(&state.db, &jar).await;
+    match crate::probe::detect_arp_all(&state).await {
+        Ok(results) => {
+            let passive = results.iter().filter(|r| r.ok && r.mode.as_deref() == Some("passive")).count();
+            let stat = results.iter().filter(|r| r.ok && r.mode.as_deref() == Some("static")).count();
+            let external = results.iter().filter(|r| r.ok && r.source == "external").count();
+            let failed = results.iter().filter(|r| !r.ok).count();
+            let detail = format!("扫描 {} 台：被动 {} / 静态 {}（外部已有 {}），失败 {}", results.len(), passive, stat, external, failed);
+            crate::audit::log(&state.db, &actor, "arp.detect", Some("host"), None, Some(&detail), None).await;
+            Json(json!({
+                "ok": true,
+                "data": results,
+                "summary": {"total": results.len(), "passive": passive, "static": stat, "external": external, "failed": failed},
+            }))
+        }
+        Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
+    }
+}
+
+/// 检测单台主机是否已部署 ARP 降噪
+pub async fn detect_host(State(state): State<Arc<AppState>>, jar: CookieJar, Path(host_id): Path<i64>) -> Json<Value> {
+    let actor = crate::audit::actor_from_cookie(&state.db, &jar).await;
+    let r = crate::probe::detect_arp_host(&state, host_id).await;
+    let detail = if r.ok { r.detail.clone() } else { r.error.clone().unwrap_or_default() };
+    crate::audit::log(&state.db, &actor, "arp.detect", Some("host"), Some(host_id), Some(&detail), None).await;
+    Json(json!({"ok": r.ok, "data": r, "error": r.error}))
 }
 
 #[derive(Deserialize)]

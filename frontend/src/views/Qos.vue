@@ -2,6 +2,12 @@
 import { ref, onMounted, computed, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { qosApi, hostsApi } from '../api'
+import AppleSelect from '../components/AppleSelect.vue'
+
+const originOptions = [
+  { value: 'domestic', label: '国内源' },
+  { value: 'international', label: '国际源' },
+]
 
 const route = useRoute()
 const tab = ref<string>(
@@ -146,10 +152,13 @@ const purposeLabel: Record<string, string> = { snapshot: '快照', report: '上�
             <td>{{ n.host }}</td>
             <td><span :class="'status-' + n.status">{{ statusLabel[n.status] || n.status }}</span></td>
             <td>
-              <select class="form-input" :value="n.template_id" @change="assignTemplate(n.host_id, ($event.target as any).value ? Number(($event.target as any).value) : null)">
-                <option :value="null">默认阶梯</option>
-                <option v-for="t in templates" :key="t.id" :value="t.id">{{ t.name }}</option>
-              </select>
+              <AppleSelect
+                size="sm"
+                style="min-width: 130px;"
+                :model-value="n.template_id"
+                :options="[{ value: null, label: '默认阶梯' }, ...templates.map(t => ({ value: t.id, label: t.name }))]"
+                @update:model-value="v => assignTemplate(n.host_id, v != null ? Number(v) : null)"
+              />
             </td>
             <td>{{ n.last_snapshot_at || '—' }}</td>
             <td>{{ n.last_report_at || '—' }}</td>
@@ -170,15 +179,17 @@ const purposeLabel: Record<string, string> = { snapshot: '快照', report: '上�
     <div v-if="tab === 'policies'" class="card">
       <h3 style="margin-bottom: 12px;">VM 带宽策略（initial_mbps 为基础速率，0 = 保留记录但跳过限速；国内/国际为双数据来源，国内优先合并）</h3>
       <div style="display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap;">
-        <select class="form-input" v-model="newPolicy.host_id" style="width: 160px;">
-          <option :value="null">选择主机</option>
-          <option v-for="h in hosts" :key="h.id" :value="h.id">{{ h.name }}</option>
-        </select>
+        <AppleSelect
+          v-model="newPolicy.host_id"
+          :options="[{ value: null, label: '选择主机' }, ...hosts.map(h => ({ value: h.id, label: h.name }))]"
+          style="width: 170px;"
+        />
         <input class="form-input" v-model="newPolicy.vmid" placeholder="VMID" style="width: 100px;" />
-        <select class="form-input" v-model="newPolicy.origin" style="width: 120px;">
-          <option value="domestic">国内源</option>
-          <option value="international">国际源</option>
-        </select>
+        <AppleSelect
+          v-model="newPolicy.origin"
+          :options="originOptions"
+          style="width: 120px;"
+        />
         <input class="form-input" type="number" v-model.number="newPolicy.initial_mbps" placeholder="基础速率 Mbps" style="width: 130px;" />
         <input v-if="newPolicy.origin === 'domestic'" class="form-input" type="number" v-model.number="newPolicy.net2_mbps" placeholder="net2 专线 Mbps（可选）" style="width: 170px;" />
         <button class="btn btn-primary" @click="savePolicy">保存策略</button>
@@ -232,10 +243,11 @@ const purposeLabel: Record<string, string> = { snapshot: '快照', report: '上�
     <div v-if="tab === 'events'" class="card">
       <h3 style="margin-bottom: 12px;">限速事件流（vmqos 上报；同内容 2 分钟内去重）</h3>
       <div style="display: flex; gap: 8px; margin-bottom: 12px;">
-        <select class="form-input" v-model="eventFilter.host_id" style="width: 160px;">
-          <option :value="null">全部主机</option>
-          <option v-for="h in hosts" :key="h.id" :value="h.id">{{ h.name }}</option>
-        </select>
+        <AppleSelect
+          v-model="eventFilter.host_id"
+          :options="[{ value: null, label: '全部主机' }, ...hosts.map(h => ({ value: h.id, label: h.name }))]"
+          style="width: 170px;"
+        />
         <input class="form-input" v-model="eventFilter.vmid" placeholder="VMID" style="width: 100px;" />
         <button class="btn btn-primary" @click="loadEvents">查询</button>
       </div>
@@ -263,10 +275,13 @@ const purposeLabel: Record<string, string> = { snapshot: '快照', report: '上�
         轮换采用重叠期：新 token 签发后旧 token 仍可用，「下发配置」成功后旧 token 自动撤销。
       </p>
       <div style="margin-bottom: 12px;">
-        <select class="form-input" style="width: 200px;" @change="showTokens(Number(($event.target as any).value))">
-          <option value="">选择主机管理 token</option>
-          <option v-for="h in hosts" :key="h.id" :value="h.id">{{ h.name }}（{{ h.host }}）</option>
-        </select>
+        <AppleSelect
+          style="width: 240px;"
+          :model-value="tokenPanel?.host_id ?? null"
+          placeholder="选择主机管理 token"
+          :options="hosts.map(h => ({ value: h.id, label: `${h.name}（${h.host}）` }))"
+          @update:model-value="v => { if (v != null) showTokens(Number(v)) }"
+        />
       </div>
 
       <div v-if="tokenPanel">

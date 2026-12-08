@@ -354,3 +354,32 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Json<Value> {
         Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
     }
 }
+
+/// 检测全部主机是否已部署出网管控（含接入面板前的已有部署），并回写组件表与默认范围
+pub async fn detect_all(State(state): State<Arc<AppState>>, jar: CookieJar) -> Json<Value> {
+    let actor = crate::audit::actor_from_cookie(&state.db, &jar).await;
+    match crate::probe::detect_netguard_all(&state).await {
+        Ok(results) => {
+            let installed = results.iter().filter(|r| r.ok && r.installed).count();
+            let external = results.iter().filter(|r| r.ok && r.source == "external").count();
+            let failed = results.iter().filter(|r| !r.ok).count();
+            let detail = format!("扫描 {} 台：已部署 {}（外部已有 {}），失败 {}", results.len(), installed, external, failed);
+            crate::audit::log(&state.db, &actor, "netguard.detect", Some("host"), None, Some(&detail), None).await;
+            Json(json!({
+                "ok": true,
+                "data": results,
+                "summary": {"total": results.len(), "installed": installed, "external": external, "failed": failed},
+            }))
+        }
+        Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
+    }
+}
+
+/// 检测单台主机是否已部署出网管控
+pub async fn detect_host(State(state): State<Arc<AppState>>, jar: CookieJar, Path(host_id): Path<i64>) -> Json<Value> {
+    let actor = crate::audit::actor_from_cookie(&state.db, &jar).await;
+    let r = crate::probe::detect_netguard_host(&state, host_id).await;
+    let detail = if r.ok { r.detail.clone() } else { r.error.clone().unwrap_or_default() };
+    crate::audit::log(&state.db, &actor, "netguard.detect", Some("host"), Some(host_id), Some(&detail), None).await;
+    Json(json!({"ok": r.ok, "data": r, "error": r.error}))
+}

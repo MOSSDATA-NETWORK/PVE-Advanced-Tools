@@ -32,7 +32,7 @@ pub async fn overview(State(state): State<Arc<AppState>>) -> Json<Value> {
 
     // 待办：离线/未确认主机
     let todo_hosts = sqlx::query_as::<_, (i64, String, String)>(
-        "SELECT id, name, status FROM hosts WHERE status != 'online' OR host_key_status != 'confirmed' ORDER BY id"
+        "SELECT id, name, status FROM hosts WHERE status != 'online' OR host_key_status != 'confirmed' ORDER BY sort_order ASC, id DESC"
     ).fetch_all(db).await.unwrap_or_default();
     // 待办：最近失败任务
     let todo_jobs = sqlx::query_as::<_, (i64, i64, String, Option<String>)>(

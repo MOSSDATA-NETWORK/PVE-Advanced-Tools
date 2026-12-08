@@ -2,6 +2,7 @@
 import { ref, onMounted, onUnmounted, computed } from 'vue'
 import { scansApi, hostsApi } from '../api'
 import { formatTime, parseUtcDate } from '../time'
+import AppleSelect from '../components/AppleSelect.vue'
 
 const scans = ref<any[]>([])
 const hosts = ref<any[]>([])
@@ -205,9 +206,13 @@ function getPageNumbers() {
             共 {{ total }} 条，第 {{ currentPage }}/{{ totalPages }} 页
           </div>
           <div class="pagination-controls">
-            <select class="page-size-select" :value="pageSize" @change="changePageSize(Number(($event.target as HTMLSelectElement).value))">
-              <option v-for="opt in pageOptions" :key="opt" :value="opt">{{ opt }} 条/页</option>
-            </select>
+            <AppleSelect
+              size="sm"
+              style="width: 112px;"
+              :model-value="pageSize"
+              :options="pageOptions.map(opt => ({ value: opt, label: `${opt} 条/页` }))"
+              @update:model-value="v => changePageSize(Number(v))"
+            />
             <div class="page-buttons">
               <button class="page-btn" :disabled="currentPage <= 1" @click="changePage(1)">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><polyline points="11 17 6 12 11 7"/><polyline points="18 17 13 12 18 7"/></svg>

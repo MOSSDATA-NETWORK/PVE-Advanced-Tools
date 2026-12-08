@@ -237,7 +237,7 @@ pub async fn list_nodes(State(state): State<Arc<AppState>>) -> Json<Value> {
          FROM hosts h LEFT JOIN qos_node_status s ON s.host_id=h.id LEFT JOIN qos_templates t ON t.id=h.qos_template_id \
          WHERE EXISTS (SELECT 1 FROM host_components c WHERE c.host_id=h.id AND c.component='vmqos') \
             OR EXISTS (SELECT 1 FROM qos_tokens tk WHERE tk.host_id=h.id AND tk.status != 'revoked') \
-         ORDER BY h.id"
+         ORDER BY h.sort_order ASC, h.id DESC"
     ).fetch_all(&state.db).await;
     match rows {
         Ok(r) => Json(json!({"ok": true, "data": r.iter().map(|(id, name, addr, ks, snap, report, tid, tname, err)| {

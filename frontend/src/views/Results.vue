@@ -3,6 +3,16 @@ import { ref, onMounted, onUnmounted, computed } from 'vue'
 import { resultsApi, hostsApi } from '../api'
 import { formatTime } from '../time'
 import axios from 'axios'
+import AppleSelect from '../components/AppleSelect.vue'
+
+const resultStatusOptions = [
+  { value: '', label: '全部状态' },
+  { value: 'detected', label: '新发现' },
+  { value: 'confirmed', label: '持续存在' },
+  { value: 'cleaned', label: '已清除' },
+  { value: 'needs_disk_scan', label: '待检测' },
+  { value: 'error', label: '检测失败' },
+]
 
 const results = ref<any[]>([])
 const hosts = ref<any[]>([])
@@ -278,18 +288,18 @@ function getPageNumbers() {
         <p class="page-subtitle">查看所有 VM 的检测状态</p>
       </div>
       <div style="display: flex; gap: 12px;">
-        <select class="form-input" style="width: 160px;" v-model="filterHost" @change="onFilterChange">
-          <option :value="null">全部主机</option>
-          <option v-for="h in hosts" :key="h.id" :value="h.id">{{ h.name }}</option>
-        </select>
-        <select class="form-input" style="width: 140px;" v-model="filterStatus" @change="onFilterChange">
-          <option value="">全部状态</option>
-          <option value="detected">新发现</option>
-          <option value="confirmed">持续存在</option>
-          <option value="cleaned">已清除</option>
-          <option value="needs_disk_scan">待检测</option>
-          <option value="error">检测失败</option>
-        </select>
+        <AppleSelect
+          style="width: 170px;"
+          v-model="filterHost"
+          :options="[{ value: null, label: '全部主机' }, ...hosts.map(h => ({ value: h.id, label: h.name }))]"
+          @change="onFilterChange"
+        />
+        <AppleSelect
+          style="width: 140px;"
+          v-model="filterStatus"
+          :options="resultStatusOptions"
+          @change="onFilterChange"
+        />
       </div>
     </div>
 
@@ -364,9 +374,13 @@ function getPageNumbers() {
             共 {{ total }} 条，第 {{ currentPage }}/{{ totalPages }} 页
           </div>
           <div class="pagination-controls">
-            <select class="page-size-select" :value="pageSize" @change="changePageSize(Number(($event.target as HTMLSelectElement).value))">
-              <option v-for="opt in pageOptions" :key="opt" :value="opt">{{ opt }} 条/页</option>
-            </select>
+            <AppleSelect
+              size="sm"
+              style="width: 112px;"
+              :model-value="pageSize"
+              :options="pageOptions.map(opt => ({ value: opt, label: `${opt} 条/页` }))"
+              @update:model-value="v => changePageSize(Number(v))"
+            />
             <div class="page-buttons">
               <button class="page-btn" :disabled="currentPage <= 1" @click="changePage(1)">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><polyline points="11 17 6 12 11 7"/><polyline points="18 17 13 12 18 7"/></svg>

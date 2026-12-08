@@ -1,7 +1,16 @@
 use axum::{extract::{Path, State}, Json};
+use axum_extra::extract::CookieJar;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use crate::{AppState, db};
+
+fn notify_type_label(t: &str) -> &str {
+    match t {
+        "telegram" => "Telegram",
+        "wecom" => "企业微信",
+        other => other,
+    }
+}
 
 /// 脱敏配置：隐藏敏感字段
 fn mask_config(raw: &str, notify_type: &str) -> String {
@@ -56,21 +65,47 @@ pub async fn list(State(state): State<Arc<AppState>>) -> Json<Value> {
     }
 }
 
-pub async fn create(State(state): State<Arc<AppState>>, Json(body): Json<db::CreateNotification>) -> Json<Value> {
+pub async fn create(State(state): State<Arc<AppState>>, jar: CookieJar, Json(body): Json<db::CreateNotification>) -> Json<Value> {
+    let actor = crate::audit::actor_from_cookie(&state.db, &jar).await;
     match db::upsert_notification(&state.db, None, body, &state.master_key).await {
-        Ok(n) => Json(json!({"ok": true, "data": {"id": n.id, "type": n.r#type}})),
+        Ok(n) => {
+            let detail = format!(
+                "渠道：{}，状态：{}，级别：{}",
+                notify_type_label(&n.r#type),
+                if n.enabled { "启用" } else { "停用" },
+                n.notify_level
+            );
+            crate::audit::log(
+                &state.db, &actor, "notification.create", Some("notification"), Some(n.id),
+                Some(&detail), None,
+            ).await;
+            Json(json!({"ok": true, "data": {"id": n.id, "type": n.r#type}}))
+        }
         Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
     }
 }
 
-pub async fn update(State(state): State<Arc<AppState>>, Path(id): Path<i64>, Json(body): Json<db::CreateNotification>) -> Json<Value> {
+pub async fn update(State(state): State<Arc<AppState>>, jar: CookieJar, Path(id): Path<i64>, Json(body): Json<db::CreateNotification>) -> Json<Value> {
+    let actor = crate::audit::actor_from_cookie(&state.db, &jar).await;
     // 掩码值保护：含 "..." 的字段视为未修改，保留已存的真实配置
     let body = match preserve_masked_config(&state.db, id, &body, &state.master_key).await {
         Ok(b) => b,
         Err(e) => return Json(json!({"ok": false, "error": e.to_string()})),
     };
     match db::upsert_notification(&state.db, Some(id), body, &state.master_key).await {
-        Ok(n) => Json(json!({"ok": true, "data": {"id": n.id, "type": n.r#type}})),
+        Ok(n) => {
+            let detail = format!(
+                "渠道：{}，状态：{}，级别：{}",
+                notify_type_label(&n.r#type),
+                if n.enabled { "启用" } else { "停用" },
+                n.notify_level
+            );
+            crate::audit::log(
+                &state.db, &actor, "notification.update", Some("notification"), Some(n.id),
+                Some(&detail), None,
+            ).await;
+            Json(json!({"ok": true, "data": {"id": n.id, "type": n.r#type}}))
+        }
         Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
     }
 }
@@ -104,7 +139,8 @@ async fn preserve_masked_config(db: &sqlx::SqlitePool, id: i64, body: &db::Creat
     })
 }
 
-pub async fn test(State(state): State<Arc<AppState>>) -> Json<Value> {
+pub async fn test(State(state): State<Arc<AppState>>, jar: CookieJar) -> Json<Value> {
+    let actor = crate::audit::actor_from_cookie(&state.db, &jar).await;
     let notifications = match db::list_notifications(&state.db).await {
         Ok(n) => n,
         Err(e) => return Json(json!({"ok": false, "error": e.to_string()})),
@@ -128,6 +164,12 @@ pub async fn test(State(state): State<Arc<AppState>>) -> Json<Value> {
             "message": r.unwrap_or_else(|e| e.to_string()),
         }));
     }
+
+    let ok_cnt = results.iter().filter(|v| v["success"] == true).count();
+    crate::audit::log(
+        &state.db, &actor, "notification.test", Some("notification"), None,
+        Some(&format!("测试 {} 个启用渠道（成功 {}）", results.len(), ok_cnt)), None,
+    ).await;
 
     Json(json!({"ok": true, "data": results}))
 }

@@ -2,6 +2,13 @@
 import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue'
 import { schedulesApi, hostsApi } from '../api'
 import { formatTime } from '../time'
+import AppleSelect from '../components/AppleSelect.vue'
+
+const freqOptions = [
+  { value: 'daily', label: '每天' },
+  { value: 'weekly', label: '每周' },
+  { value: 'hourly', label: '每隔几小时' },
+]
 
 const rows = ref<any[]>([])
 const hosts = ref<any[]>([])
@@ -10,7 +17,7 @@ const message = ref('')
 const show = ref(false)
 const saving = ref(false)
 const saveError = ref('')
-const scopeInput = ref<HTMLSelectElement | null>(null)
+const scopeInput = ref<{ focus: () => void } | null>(null)
 
 const form = ref({
   hostId: '' as string | number,
@@ -218,24 +225,20 @@ async function remove(row: any) {
         <div class="modal-body">
           <div class="form-group">
             <label class="form-label" for="schedule-scope">扫描范围</label>
-            <select id="schedule-scope" ref="scopeInput" class="form-input" v-model="form.hostId">
-              <option value="">全部主机</option>
-              <option v-for="h in hosts" :key="h.id" :value="h.id">{{ h.name }}</option>
-            </select>
+            <AppleSelect
+              id="schedule-scope"
+              ref="scopeInput"
+              v-model="form.hostId"
+              :options="[{ value: '', label: '全部主机' }, ...hosts.map(h => ({ value: h.id, label: h.name }))]"
+            />
           </div>
           <div class="form-group">
             <label class="form-label" for="schedule-freq">频率</label>
-            <select id="schedule-freq" class="form-input" v-model="form.freq">
-              <option value="daily">每天</option>
-              <option value="weekly">每周</option>
-              <option value="hourly">每隔几小时</option>
-            </select>
+            <AppleSelect id="schedule-freq" v-model="form.freq" :options="freqOptions" />
           </div>
           <div v-if="form.freq === 'weekly'" class="form-group">
             <label class="form-label" for="schedule-dow">星期</label>
-            <select id="schedule-dow" class="form-input" v-model="form.dow">
-              <option v-for="d in weekdays" :key="d.value" :value="d.value">{{ d.label }}</option>
-            </select>
+            <AppleSelect id="schedule-dow" v-model="form.dow" :options="weekdays" />
           </div>
           <div v-if="form.freq !== 'hourly'" class="form-group">
             <label class="form-label" for="schedule-time">时间</label>
@@ -243,9 +246,11 @@ async function remove(row: any) {
           </div>
           <div v-if="form.freq === 'hourly'" class="form-group">
             <label class="form-label" for="schedule-interval">间隔</label>
-            <select id="schedule-interval" class="form-input" v-model.number="form.interval">
-              <option v-for="n in intervals" :key="n" :value="n">{{ n }} 小时</option>
-            </select>
+            <AppleSelect
+              id="schedule-interval"
+              v-model="form.interval"
+              :options="intervals.map(n => ({ value: n, label: `${n} 小时` }))"
+            />
           </div>
           <p v-if="saveError" style="color: var(--red); font-size: 13px; margin: 0;">{{ saveError }}</p>
         </div>

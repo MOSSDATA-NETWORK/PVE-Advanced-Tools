@@ -4,6 +4,7 @@ import { useRoute } from 'vue-router'
 import { hostsApi } from '../api'
 import { formatTime } from '../time'
 import axios from 'axios'
+import AppleSelect from '../components/AppleSelect.vue'
 
 const route = useRoute()
 const tab = ref<string>((route.query.tab as string) || 'inspect')
@@ -148,9 +149,10 @@ function changePage(p: number) {
             <tr>
               <td><input class="form-input" v-model="newRule.name" placeholder="规则名称" /></td>
               <td>
-                <select class="form-input" v-model="newRule.trigger_type">
-                  <option v-for="(label, key) in triggerLabels" :key="key" :value="key">{{ label }}</option>
-                </select>
+                <AppleSelect
+                  v-model="newRule.trigger_type"
+                  :options="Object.entries(triggerLabels).map(([value, label]) => ({ value, label }))"
+                />
               </td>
               <td><input v-if="newRule.trigger_type === 'resource_high'" class="form-input" style="width: 80px;" type="number" v-model="newRule.threshold" min="1" max="100" /><span v-else>-</span></td>
               <td colspan="2"><button class="btn btn-sm btn-primary" @click="addRule">添加</button></td>

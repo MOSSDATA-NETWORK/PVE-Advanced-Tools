@@ -1,7 +1,14 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute } from 'vue-router'
 import { hostsApi, scansApi, hostkeyApi, vmsApi } from '../api'
+import AppleSelect from '../components/AppleSelect.vue'
+
+const authTypeOptions = [
+  { value: 'password', label: 'SSH 密码' },
+  { value: 'ssh_key', label: 'SSH 私钥' },
+  { value: 'api_token', label: 'PVE API Token' },
+]
 
 const route = useRoute()
 const hosts = ref<any[]>([])
@@ -16,9 +23,29 @@ const testing = ref<number | null>(null)
 const scanning = ref(false)
 const deploying = ref<number | null>(null)
 
+// 拖动排序状态
+const dragArmedId = ref<number | null>(null)
+const draggingId = ref<number | null>(null)
+const dragOverId = ref<number | null>(null)
+const dragOverPosition = ref<'before' | 'after' | null>(null)
+const reordering = ref(false)
+const sortSaved = ref(false)
+let sortSavedTimer: ReturnType<typeof setTimeout> | null = null
+
+function disarmDrag() {
+  dragArmedId.value = null
+}
+
 onMounted(() => {
   loadHosts()
   if (route.hash === '#add' || route.query.add) openAdd()
+  window.addEventListener('mouseup', disarmDrag)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('mouseup', disarmDrag)
+  if (sortSavedTimer) clearTimeout(sortSavedTimer)
+  if (noticeTimer) clearTimeout(noticeTimer)
 })
 
 async function loadHosts() {
@@ -227,6 +254,115 @@ function triggerKeyUpload() {
 function clearKey() {
   form.value.ssh_key_content = ''
 }
+
+// 主机行拖动排序
+function armDrag(id: number) {
+  if (hosts.value.length <= 1 || reordering.value) return
+  dragArmedId.value = id
+}
+
+function resetDragState() {
+  dragArmedId.value = null
+  draggingId.value = null
+  dragOverId.value = null
+  dragOverPosition.value = null
+}
+
+function onRowDragStart(e: DragEvent, id: number) {
+  if (reordering.value || hosts.value.length <= 1 || dragArmedId.value !== id) {
+    e.preventDefault()
+    return
+  }
+  draggingId.value = id
+  if (e.dataTransfer) {
+    e.dataTransfer.effectAllowed = 'move'
+    e.dataTransfer.setData('text/plain', String(id))
+  }
+}
+
+function onRowDragOver(e: DragEvent, targetId: number) {
+  if (draggingId.value === null) return
+  e.preventDefault()
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
+  if (draggingId.value === targetId) {
+    dragOverId.value = null
+    dragOverPosition.value = null
+    return
+  }
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+  dragOverId.value = targetId
+  dragOverPosition.value = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
+}
+
+function onRowDragLeave(e: DragEvent, targetId: number) {
+  const row = e.currentTarget as HTMLElement
+  const related = e.relatedTarget as Node | null
+  if (related && row.contains(related)) return
+  if (dragOverId.value === targetId) {
+    dragOverId.value = null
+    dragOverPosition.value = null
+  }
+}
+
+async function onRowDrop(e: DragEvent, targetId: number) {
+  e.preventDefault()
+  const fromId = draggingId.value
+  const pos = dragOverPosition.value
+  resetDragState()
+  if (fromId === null || fromId === targetId || !pos) return
+
+  const fromIdx = hosts.value.findIndex(h => h.id === fromId)
+  if (fromIdx === -1) return
+
+  const next = [...hosts.value]
+  const [moved] = next.splice(fromIdx, 1)
+  const targetIdx = next.findIndex(h => h.id === targetId)
+  if (targetIdx === -1) return
+
+  const insertIdx = pos === 'after' ? targetIdx + 1 : targetIdx
+  next.splice(insertIdx, 0, moved)
+
+  if (next.every((h, idx) => h.id === hosts.value[idx].id)) return
+  await commitOrder(next)
+}
+
+function onRowDragEnd() {
+  resetDragState()
+}
+
+async function moveHostByKey(index: number, delta: -1 | 1) {
+  if (reordering.value) return
+  const target = index + delta
+  if (target < 0 || target >= hosts.value.length) return
+  const next = [...hosts.value]
+  const [moved] = next.splice(index, 1)
+  next.splice(target, 0, moved)
+  await commitOrder(next)
+}
+
+async function commitOrder(next: any[]) {
+  const prev = [...hosts.value]
+  hosts.value = next
+  reordering.value = true
+  sortSaved.value = false
+  try {
+    const res = await hostsApi.reorder(next.map(h => h.id))
+    if (res.ok) {
+      if (Array.isArray(res.data)) hosts.value = res.data
+      sortSaved.value = true
+      if (sortSavedTimer) clearTimeout(sortSavedTimer)
+      sortSavedTimer = setTimeout(() => (sortSaved.value = false), 2200)
+    } else {
+      hosts.value = prev
+      showNotice(false, res.error || '主机排序保存失败')
+    }
+  } catch (e: any) {
+    hosts.value = prev
+    showNotice(false, e.response?.data?.error || '主机排序保存失败')
+  } finally {
+    reordering.value = false
+  }
+}
 </script>
 
 <template>
@@ -234,9 +370,12 @@ function clearKey() {
     <div class="page-header" style="display: flex; justify-content: space-between; align-items: flex-start;">
       <div>
         <h1 class="page-title">主机管理</h1>
-        <p class="page-subtitle">管理 PVE 宿主机，添加后需确认 SSH 指纹才会部署组件</p>
+        <p class="page-subtitle">管理 PVE 宿主机，添加后需确认 SSH 指纹才会部署组件；拖动左侧手柄可调整排序</p>
       </div>
-      <div style="display: flex; gap: 12px;">
+      <div style="display: flex; gap: 12px; align-items: center;">
+        <span v-if="reordering || sortSaved" class="sort-status" :class="{ 'sort-status-saved': sortSaved && !reordering }">
+          {{ reordering ? '保存排序中...' : '✓ 排序已保存' }}
+        </span>
         <button class="btn btn-secondary" @click="scanAll" :disabled="scanning">{{ scanning ? '扫描中...' : '扫描全部' }}</button>
         <button class="btn btn-primary" @click="openAdd">+ 添加主机</button>
       </div>
@@ -260,10 +399,47 @@ function clearKey() {
       <div v-else class="table-container">
         <table>
           <thead>
-            <tr><th>名称</th><th>地址</th><th>接入方式</th><th>状态</th><th>指纹 / PVE</th><th>Agent</th><th style="text-align: right;">操作</th></tr>
+            <tr><th style="width: 38px; padding-right: 4px;" aria-label="排序"></th><th>名称</th><th>地址</th><th>接入方式</th><th>状态</th><th>指纹 / PVE</th><th>Agent</th><th style="text-align: right;">操作</th></tr>
           </thead>
           <tbody>
-            <tr v-for="h in hosts" :key="h.id">
+            <tr
+              v-for="(h, idx) in hosts"
+              :key="h.id"
+              :draggable="hosts.length > 1 && !reordering && dragArmedId === h.id"
+              :class="{
+                'host-row-dragging': draggingId === h.id,
+                'host-row-drop-before': dragOverId === h.id && dragOverPosition === 'before',
+                'host-row-drop-after': dragOverId === h.id && dragOverPosition === 'after',
+              }"
+              @dragstart="onRowDragStart($event, h.id)"
+              @dragover="onRowDragOver($event, h.id)"
+              @dragleave="onRowDragLeave($event, h.id)"
+              @drop="onRowDrop($event, h.id)"
+              @dragend="onRowDragEnd"
+            >
+              <td class="drag-handle-cell">
+                <span
+                  class="drag-handle"
+                  :class="{ 'drag-handle-disabled': hosts.length <= 1 || reordering }"
+                  :tabindex="hosts.length > 1 ? 0 : -1"
+                  role="button"
+                  aria-label="按住拖动或使用上下方向键调整排序"
+                  :title="hosts.length > 1 ? '按住拖动调整排序（聚焦后支持 ↑/↓ 键）' : '至少两台主机时可排序'"
+                  @mousedown="armDrag(h.id)"
+                  @mouseup="disarmDrag"
+                  @keydown.up.prevent="moveHostByKey(idx, -1)"
+                  @keydown.down.prevent="moveHostByKey(idx, 1)"
+                >
+                  <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
+                    <circle cx="5.5" cy="3.5" r="1.25" />
+                    <circle cx="10.5" cy="3.5" r="1.25" />
+                    <circle cx="5.5" cy="8" r="1.25" />
+                    <circle cx="10.5" cy="8" r="1.25" />
+                    <circle cx="5.5" cy="12.5" r="1.25" />
+                    <circle cx="10.5" cy="12.5" r="1.25" />
+                  </svg>
+                </span>
+              </td>
               <td style="font-weight: 600;">
                 <router-link :to="'/hosts/' + h.id" style="color: inherit; text-decoration: none;">{{ h.name }}</router-link>
               </td>
@@ -321,11 +497,7 @@ function clearKey() {
 
           <div class="form-group">
             <label class="form-label">接入方式</label>
-            <select class="form-input" v-model="form.auth_type">
-              <option value="password">SSH 密码</option>
-              <option value="ssh_key">SSH 私钥</option>
-              <option value="api_token">PVE API Token</option>
-            </select>
+            <AppleSelect v-model="form.auth_type" :options="authTypeOptions" />
           </div>
 
           <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
@@ -478,5 +650,61 @@ function clearKey() {
 }
 .key-paste-details[open] summary::before {
   content: '▾ ';
+}
+.sort-status {
+  font-size: 13px;
+  color: var(--text-secondary);
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.04);
+  white-space: nowrap;
+}
+.sort-status-saved {
+  color: var(--green);
+  background: rgba(52, 199, 89, 0.1);
+}
+.drag-handle-cell {
+  width: 38px;
+  padding-right: 4px !important;
+  vertical-align: middle;
+}
+.drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  color: var(--text-tertiary);
+  cursor: grab;
+  user-select: none;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+.drag-handle:hover,
+.drag-handle:focus-visible {
+  color: var(--text);
+  background: rgba(0, 0, 0, 0.05);
+  outline: none;
+}
+.drag-handle:focus-visible {
+  box-shadow: 0 0 0 2px rgba(0, 122, 255, 0.35);
+}
+.drag-handle:active {
+  cursor: grabbing;
+}
+.drag-handle-disabled {
+  opacity: 0.35;
+  cursor: default;
+  pointer-events: none;
+}
+tr.host-row-dragging {
+  opacity: 0.45;
+  background: rgba(0, 122, 255, 0.04);
+}
+tr.host-row-drop-before td {
+  box-shadow: inset 0 2px 0 0 var(--accent);
+}
+tr.host-row-drop-after td {
+  box-shadow: inset 0 -2px 0 0 var(--accent);
 }
 </style>

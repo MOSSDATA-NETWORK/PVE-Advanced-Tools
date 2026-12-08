@@ -2,6 +2,17 @@
 import { ref, onMounted, computed } from 'vue'
 import { jobsApi, hostsApi } from '../api'
 import { formatTime } from '../time'
+import AppleSelect from '../components/AppleSelect.vue'
+
+const jobStatusOptions = [
+  { value: '', label: '全部状态' },
+  { value: 'queued', label: '排队中' },
+  { value: 'running', label: '执行中' },
+  { value: 'succeeded', label: '成功' },
+  { value: 'failed', label: '失败' },
+  { value: 'rolled_back', label: '已回滚' },
+  { value: 'abandoned', label: '已放弃' },
+]
 
 const jobs = ref<any[]>([])
 const hosts = ref<any[]>([])
@@ -92,19 +103,18 @@ function policyLabel(p: string) {
         <p class="page-subtitle">主机任务下发与执行回采（同主机串行，支持检查点续跑与回滚）</p>
       </div>
       <div style="display: flex; gap: 12px;">
-        <select class="form-input" style="width: 160px;" v-model="filterHost" @change="onFilterChange">
-          <option :value="null">全部主机</option>
-          <option v-for="h in hosts" :key="h.id" :value="h.id">{{ h.name }}</option>
-        </select>
-        <select class="form-input" style="width: 140px;" v-model="filterStatus" @change="onFilterChange">
-          <option value="">全部状态</option>
-          <option value="queued">排队中</option>
-          <option value="running">执行中</option>
-          <option value="succeeded">成功</option>
-          <option value="failed">失败</option>
-          <option value="rolled_back">已回滚</option>
-          <option value="abandoned">已放弃</option>
-        </select>
+        <AppleSelect
+          style="width: 170px;"
+          v-model="filterHost"
+          :options="[{ value: null, label: '全部主机' }, ...hosts.map(h => ({ value: h.id, label: h.name }))]"
+          @change="onFilterChange"
+        />
+        <AppleSelect
+          style="width: 140px;"
+          v-model="filterStatus"
+          :options="jobStatusOptions"
+          @change="onFilterChange"
+        />
       </div>
     </div>
 

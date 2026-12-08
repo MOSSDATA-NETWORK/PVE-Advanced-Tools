@@ -2,6 +2,7 @@
 import { ref, onMounted, computed, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { netguardApi, hostsApi, jobsApi } from '../api'
+import AppleSelect from '../components/AppleSelect.vue'
 
 const ports = ref<any[]>([])
 const domains = ref<any[]>([])
@@ -23,6 +24,8 @@ const logEnabled = ref(false)
 const logHost = ref<number | null>(null)
 const logOutput = ref('')
 const logLoading = ref(false)
+const detectingAll = ref(false)
+const detectingHost = ref<number | null>(null)
 const newWl = ref<{ host_id: number | null; vmid: string }>({ host_id: null, vmid: '' })
 
 const hostMap = computed(() => {
@@ -118,7 +121,53 @@ async function deployAll() {
 
 function componentBadge(hostId: number) {
   const c = components.value[String(hostId)]?.netguard
-  return c ? '已安装' : '未安装'
+  if (!c) return '未安装'
+  if (typeof c.detail === 'string' && c.detail.includes('已有部署')) return '已有部署'
+  return '已安装'
+}
+
+function componentBadgeClass(hostId: number) {
+  const label = componentBadge(hostId)
+  if (label === '已有部署') return 'badge-confirmed'
+  if (label === '已安装') return 'badge-online'
+  return 'badge-unknown'
+}
+
+async function detectAll() {
+  detectingAll.value = true
+  try {
+    const res = await netguardApi.detectAll()
+    if (res.ok) {
+      const s = res.summary || {}
+      const extText = s.external ? `（含外部已有部署 ${s.external} 台）` : ''
+      const failText = s.failed ? `，连接/指纹异常 ${s.failed} 台` : ''
+      showNotice(true, `检测完成（共 ${s.total || 0} 台）：已部署 ${s.installed || 0} 台${extText}${failText}`)
+      await loadAll()
+    } else {
+      showNotice(false, res.error || '检测失败')
+    }
+  } catch (e: any) {
+    showNotice(false, e.response?.data?.error || '检测请求失败')
+  } finally {
+    detectingAll.value = false
+  }
+}
+
+async function detectOne(h: any) {
+  detectingHost.value = h.id
+  try {
+    const res = await netguardApi.detectHost(h.id)
+    if (res.ok) {
+      showNotice(true, `${h.name}：${res.data.detail}`)
+      await loadAll()
+    } else {
+      showNotice(false, `${h.name} 检测失败：${res.error || '未知错误'}`)
+    }
+  } catch (e: any) {
+    showNotice(false, `${h.name} 检测失败：${e.response?.data?.error || '请求错误'}`)
+  } finally {
+    detectingHost.value = null
+  }
 }
 
 async function toggleLog() {
@@ -154,33 +203,51 @@ async function fetchLogs() {
 
 <template>
   <div>
-    <div class="page-header" style="display: flex; justify-content: space-between; align-items: flex-start;">
+    <div class="page-header" style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap;">
       <div>
         <h1 class="page-title">出网管控</h1>
-        <p class="page-subtitle">VM 出网端口封堵与域名拦截（SNI/DNS 双通道，IPv4+IPv6），按宿主机生效</p>
+        <p class="page-subtitle">VM 出网端口封堵与域名拦截（SNI/DNS 双通道，IPv4+IPv6），支持自动识别节点已有部署</p>
       </div>
-      <button class="btn btn-primary" @click="deployAll">下发到生效主机</button>
+      <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+        <button class="btn btn-secondary" @click="detectAll" :disabled="detectingAll">
+          {{ detectingAll ? '检测中...' : '检测节点状态' }}
+        </button>
+        <button class="btn btn-primary" @click="deployAll">下发到生效主机</button>
+      </div>
+    </div>
+
+    <div v-if="notice" style="margin-bottom: 16px; display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-radius: 12px;"
+      :style="{ background: notice.ok ? 'rgba(52,199,89,0.08)' : 'rgba(255,59,48,0.08)', border: '1px solid ' + (notice.ok ? 'rgba(52,199,89,0.2)' : 'rgba(255,59,48,0.2)') }">
+      <span style="font-size: 14px; flex: 1;">{{ notice.text }}</span>
+      <button class="btn btn-sm btn-secondary" @click="notice = null">关闭</button>
     </div>
 
     <!-- 页签 -->
     <!-- 管控总览 -->
     <div class="card" v-if="tab === 'overview'" id="overview" style="margin-bottom: 16px;">
       <h3 style="margin: 0 0 12px; font-size: 16px;">管控总览（各节点组件状态）</h3>
-      <table>
-        <thead><tr><th>节点</th><th>组件状态</th><th>明细</th></tr></thead>
-        <tbody>
-          <tr v-for="h in hosts" :key="h.id">
-            <td style="font-weight: 600;">{{ h.name }}</td>
-            <td>
-              <span class="badge" :class="components[h.id]?.netguard ? 'badge-online' : 'badge-unknown'">
-                {{ components[h.id]?.netguard ? '已安装' : '未安装' }}
-              </span>
-            </td>
-            <td style="font-size: 13px; color: var(--text-secondary);">{{ components[h.id]?.netguard?.detail || '—' }}</td>
-          </tr>
-          <tr v-if="!hosts.length"><td colspan="3" style="text-align: center; color: #888;">暂无主机</td></tr>
-        </tbody>
-      </table>
+      <div class="table-container">
+        <table>
+          <thead><tr><th>节点</th><th>组件状态</th><th>明细</th><th style="text-align: right;">操作</th></tr></thead>
+          <tbody>
+            <tr v-for="h in hosts" :key="h.id">
+              <td style="font-weight: 600;">{{ h.name }}</td>
+              <td>
+                <span class="badge" :class="componentBadgeClass(h.id)">
+                  {{ componentBadge(h.id) }}
+                </span>
+              </td>
+              <td style="font-size: 13px; color: var(--text-secondary);">{{ components[h.id]?.netguard?.detail || '—' }}</td>
+              <td style="text-align: right;">
+                <button class="btn btn-sm btn-secondary" @click="detectOne(h)" :disabled="detectingHost === h.id || detectingAll">
+                  {{ detectingHost === h.id ? '检测中...' : '检测' }}
+                </button>
+              </td>
+            </tr>
+            <tr v-if="!hosts.length"><td colspan="4" style="text-align: center; color: #888;">暂无主机</td></tr>
+          </tbody>
+        </table>
+      </div>
       <div style="margin-top: 12px;">
         <label style="display: flex; align-items: center; gap: 8px; font-size: 14px;">
           <input type="checkbox" v-model="logEnabled" @change="toggleLog" />
@@ -193,18 +260,14 @@ async function fetchLogs() {
     <div class="card" v-if="tab === 'logs'" id="logs" style="margin-bottom: 16px;">
       <h3 style="margin: 0 0 12px; font-size: 16px;">拦截日志（近 2 小时内核日志）</h3>
       <div style="display: flex; gap: 8px; margin-bottom: 12px;">
-        <select class="form-input" v-model="logHost" style="width: 200px;">
-          <option :value="null">选择主机</option>
-          <option v-for="h in hosts" :key="h.id" :value="h.id">{{ h.name }}</option>
-        </select>
+        <AppleSelect
+          v-model="logHost"
+          :options="[{ value: null, label: '选择主机' }, ...hosts.map(h => ({ value: h.id, label: h.name }))]"
+          style="width: 200px;"
+        />
         <button class="btn btn-primary" @click="fetchLogs" :disabled="logLoading">{{ logLoading ? '拉取中…' : '拉取日志' }}</button>
       </div>
       <pre v-if="logOutput" style="background: #1e1e1e; color: #d4d4d4; padding: 12px; border-radius: 8px; font-size: 12px; max-height: 320px; overflow: auto; white-space: pre-wrap;">{{ logOutput }}</pre>
-    </div>
-
-    <div v-if="notice" style="margin-bottom: 16px; padding: 12px 16px; border-radius: 12px;"
-      :style="{ background: notice.ok ? 'rgba(52,199,89,0.08)' : 'rgba(255,59,48,0.08)', border: '1px solid ' + (notice.ok ? 'rgba(52,199,89,0.2)' : 'rgba(255,59,48,0.2)') }">
-      <span style="font-size: 14px;">{{ notice.text }}</span>
     </div>
 
     <div v-if="loading" style="text-align: center; padding: 40px;"><div class="spinner" style="margin: 0 auto;"></div></div>
@@ -214,14 +277,20 @@ async function fetchLogs() {
         <h3 style="margin: 0 0 12px; font-size: 16px;">生效范围（按宿主机）</h3>
         <div class="table-container">
           <table>
-            <thead><tr><th>主机</th><th>组件状态</th><th>纳入管控</th></tr></thead>
+            <thead><tr><th>主机</th><th>组件状态</th><th>明细</th><th>纳入管控</th><th style="text-align: right;">操作</th></tr></thead>
             <tbody>
               <tr v-for="h in hosts" :key="h.id">
                 <td style="font-weight: 600;">{{ h.name }}</td>
-                <td><span :class="['badge', componentBadge(h.id) === '已安装' ? 'badge-online' : 'badge-unknown']">{{ componentBadge(h.id) }}</span></td>
+                <td><span :class="['badge', componentBadgeClass(h.id)]">{{ componentBadge(h.id) }}</span></td>
+                <td style="font-size: 13px; color: var(--text-secondary);">{{ components[h.id]?.netguard?.detail || '—' }}</td>
                 <td>
                   <button class="btn btn-sm" :class="scope[h.id] ? 'btn-primary' : 'btn-secondary'" @click="toggleScope(h)">
                     {{ scope[h.id] ? '已纳入' : '未纳入' }}
+                  </button>
+                </td>
+                <td style="text-align: right;">
+                  <button class="btn btn-sm btn-secondary" @click="detectOne(h)" :disabled="detectingHost === h.id || detectingAll">
+                    {{ detectingHost === h.id ? '检测中...' : '检测' }}
                   </button>
                 </td>
               </tr>
@@ -233,11 +302,25 @@ async function fetchLogs() {
       <!-- 端口封堵 -->
       <div class="card" v-if="tab === 'ports'" id="ports" style="margin-bottom: 16px;">
         <h3 style="margin: 0 0 12px; font-size: 16px;">端口封堵列表</h3>
-        <p style="font-size: 13px; color: var(--text-secondary); margin: 0 0 12px;">发往 Gmail（Google 自有地址段）的 465、587 始终放行，发往其他地方的照常封堵。</p>
+        <div style="display: flex; align-items: flex-start; gap: 10px; padding: 10px 14px; margin-bottom: 14px; border-radius: 10px; background: rgba(52,199,89,0.08); border: 1px solid rgba(52,199,89,0.22); font-size: 13px; line-height: 1.6;">
+          <span class="badge badge-online" style="flex-shrink: 0; margin-top: 1px;">内置放行</span>
+          <div>
+            <strong>Gmail 发信端口（TCP 465、587）已默认放行</strong>：下发防火墙规则时，发往 Google 自有 IPv4 / IPv6 地址段的 <code>465</code>、<code>587</code> 端口优先放行；发往其他目标的 465/587 以及所有 <code>25</code> 端口照常封堵。
+          </div>
+        </div>
         <div class="table-container">
           <table>
             <thead><tr><th>名称</th><th>端口（TCP）</th><th>状态</th><th>操作</th></tr></thead>
             <tbody>
+              <tr style="background: rgba(52,199,89,0.04);">
+                <td>
+                  <span style="font-weight: 500;">Gmail 发信例外</span>
+                  <span style="font-size: 11px; color: var(--text-tertiary);">（内置放行 · Google 地址段）</span>
+                </td>
+                <td><code style="font-size: 12px;">465,587</code></td>
+                <td><span class="badge badge-online">始终放行</span></td>
+                <td style="font-size: 12px; color: var(--text-tertiary);">优先于封堵规则</td>
+              </tr>
               <tr v-for="p in ports" :key="p.id">
                 <td>{{ p.name }}<span v-if="p.builtin" style="font-size: 11px; color: var(--text-tertiary);">（内置）</span></td>
                 <td><code style="font-size: 12px;">{{ p.ports }}</code></td>
@@ -304,10 +387,10 @@ async function fetchLogs() {
               </tr>
               <tr>
                 <td>
-                  <select class="form-input" v-model="newWl.host_id">
-                    <option :value="null">选择主机</option>
-                    <option v-for="h in hosts" :key="h.id" :value="h.id">{{ h.name }}</option>
-                  </select>
+                  <AppleSelect
+                    v-model="newWl.host_id"
+                    :options="[{ value: null, label: '选择主机' }, ...hosts.map(h => ({ value: h.id, label: h.name }))]"
+                  />
                 </td>
                 <td><input class="form-input" v-model="newWl.vmid" placeholder="100" /></td>
                 <td colspan="2"><button class="btn btn-sm btn-primary" @click="addWhitelist">添加</button></td>

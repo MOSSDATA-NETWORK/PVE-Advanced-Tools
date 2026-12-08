@@ -46,9 +46,12 @@ pub async fn create_rule(State(state): State<Arc<AppState>>, jar: CookieJar, Jso
         .bind(&body.name).bind(&body.trigger_type).bind(body.threshold).bind(body.enabled.unwrap_or(true))
         .execute(&state.db).await;
     match r {
-        Ok(_) => {
+        Ok(res) => {
             let actor = crate::audit::actor_from_cookie(&state.db, &jar).await;
-            crate::audit::log(&state.db, &actor, "alert.rule_add", None, None, Some(&body.name), None).await;
+            crate::audit::log(
+                &state.db, &actor, "alert.rule_add", Some("alert_rule"), Some(res.last_insert_rowid()),
+                Some(&body.name), None,
+            ).await;
             Json(json!({"ok": true}))
         }
         Err(e) if e.to_string().contains("UNIQUE") => {
@@ -58,19 +61,38 @@ pub async fn create_rule(State(state): State<Arc<AppState>>, jar: CookieJar, Jso
     }
 }
 
-pub async fn toggle_rule(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> Json<Value> {
+pub async fn toggle_rule(State(state): State<Arc<AppState>>, jar: CookieJar, Path(id): Path<i64>) -> Json<Value> {
     let r = sqlx::query("UPDATE alert_rules SET enabled = NOT enabled, updated_at=CURRENT_TIMESTAMP WHERE id=?")
         .bind(id).execute(&state.db).await;
     match r {
-        Ok(_) => Json(json!({"ok": true})),
+        Ok(_) => {
+            let actor = crate::audit::actor_from_cookie(&state.db, &jar).await;
+            let info: Option<(String, bool)> = sqlx::query_as("SELECT name, enabled FROM alert_rules WHERE id=?")
+                .bind(id).fetch_optional(&state.db).await.unwrap_or(None);
+            let detail = info.map(|(name, en)| format!("{}（{}）", name, if en { "启用" } else { "停用" }));
+            crate::audit::log(
+                &state.db, &actor, "alert.rule_toggle", Some("alert_rule"), Some(id),
+                detail.as_deref(), None,
+            ).await;
+            Json(json!({"ok": true}))
+        }
         Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
     }
 }
 
-pub async fn delete_rule(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> Json<Value> {
+pub async fn delete_rule(State(state): State<Arc<AppState>>, jar: CookieJar, Path(id): Path<i64>) -> Json<Value> {
+    let name: Option<String> = sqlx::query_scalar("SELECT name FROM alert_rules WHERE id=?")
+        .bind(id).fetch_optional(&state.db).await.unwrap_or(None);
     let r = sqlx::query("DELETE FROM alert_rules WHERE id=?").bind(id).execute(&state.db).await;
     match r {
-        Ok(_) => Json(json!({"ok": true})),
+        Ok(_) => {
+            let actor = crate::audit::actor_from_cookie(&state.db, &jar).await;
+            crate::audit::log(
+                &state.db, &actor, "alert.rule_delete", Some("alert_rule"), Some(id),
+                name.as_deref(), None,
+            ).await;
+            Json(json!({"ok": true}))
+        }
         Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
     }
 }
@@ -118,7 +140,7 @@ pub struct InspectSettings {
     pub interval_mins: i64,
 }
 
-pub async fn put_inspect_settings(State(state): State<Arc<AppState>>, Json(body): Json<InspectSettings>) -> Json<Value> {
+pub async fn put_inspect_settings(State(state): State<Arc<AppState>>, jar: CookieJar, Json(body): Json<InspectSettings>) -> Json<Value> {
     if !(15..=1440).contains(&body.interval_mins) {
         return Json(json!({"ok": false, "error": "巡检周期须在 15-1440 分钟之间"}));
     }
@@ -131,7 +153,12 @@ pub async fn put_inspect_settings(State(state): State<Arc<AppState>>, Json(body)
         tx.commit().await
     }.await;
     match r {
-        Ok(_) => Json(json!({"ok": true})),
+        Ok(_) => {
+            let actor = crate::audit::actor_from_cookie(&state.db, &jar).await;
+            let detail = format!("定时巡检：{}，周期：{} 分钟", if body.enabled { "开启" } else { "关闭" }, body.interval_mins);
+            crate::audit::log(&state.db, &actor, "inspect.settings", Some("settings"), None, Some(&detail), None).await;
+            Json(json!({"ok": true}))
+        }
         Err(e) => Json(json!({"ok": false, "error": format!("保存失败: {}", e)})),
     }
 }

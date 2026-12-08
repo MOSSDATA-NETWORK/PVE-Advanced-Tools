@@ -62,10 +62,17 @@ pub async fn create(State(state): State<Arc<AppState>>, jar: CookieJar, Json(bod
     }
 }
 
-pub async fn toggle(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> Json<Value> {
+pub async fn toggle(State(state): State<Arc<AppState>>, jar: CookieJar, Path(id): Path<i64>) -> Json<Value> {
     match sqlx::query("UPDATE detect_signatures SET enabled = 1 - enabled WHERE id=?")
         .bind(id).execute(&state.db).await {
-        Ok(_) => Json(json!({"ok": true})),
+        Ok(_) => {
+            let actor = crate::audit::actor_from_cookie(&state.db, &jar).await;
+            let info: Option<(String, i64)> = sqlx::query_as("SELECT name, enabled FROM detect_signatures WHERE id=?")
+                .bind(id).fetch_optional(&state.db).await.unwrap_or(None);
+            let detail = info.map(|(n, en)| format!("{}（{}）", n, if en == 1 { "启用" } else { "停用" }));
+            crate::audit::log(&state.db, &actor, "signature.toggle", Some("detect_signatures"), Some(id), detail.as_deref(), None).await;
+            Json(json!({"ok": true}))
+        }
         Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
     }
 }
@@ -98,4 +105,62 @@ pub async fn push(State(state): State<Arc<AppState>>, jar: CookieJar, Path(host_
         },
         Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
     }
+}
+
+#[derive(Deserialize)]
+pub struct BatchPushBody {
+    pub host_ids: Vec<i64>,
+}
+
+/// 批量下发特征库到多台主机
+pub async fn push_batch(State(state): State<Arc<AppState>>, jar: CookieJar, Json(body): Json<BatchPushBody>) -> Json<Value> {
+    let mut seen = std::collections::HashSet::new();
+    let host_ids: Vec<i64> = body.host_ids.into_iter().filter(|id| seen.insert(*id)).collect();
+    if host_ids.is_empty() {
+        return Json(json!({"ok": false, "error": "请至少选择一台主机"}));
+    }
+
+    let actor = crate::audit::actor_from_cookie(&state.db, &jar).await;
+    let host_names: std::collections::HashMap<i64, String> = sqlx::query_as::<_, (i64, String)>("SELECT id, name FROM hosts")
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+
+    let mut results = Vec::with_capacity(host_ids.len());
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+
+    for host_id in &host_ids {
+        let host_name = host_names.get(host_id).cloned().unwrap_or_else(|| format!("#{}", host_id));
+        match crate::tasks::detect_push_signatures(&state, *host_id).await {
+            Ok(spec) => match crate::jobs::create_and_enqueue(&state, *host_id, spec, &actor).await {
+                Ok(job_id) => {
+                    succeeded += 1;
+                    results.push(json!({"host_id": host_id, "host_name": host_name, "ok": true, "job_id": job_id}));
+                }
+                Err(e) => {
+                    failed += 1;
+                    results.push(json!({"host_id": host_id, "host_name": host_name, "ok": false, "error": e.to_string()}));
+                }
+            },
+            Err(e) => {
+                failed += 1;
+                results.push(json!({"host_id": host_id, "host_name": host_name, "ok": false, "error": e.to_string()}));
+            }
+        }
+    }
+
+    let detail = format!("目标 {} 台，成功 {} 台，失败 {} 台", host_ids.len(), succeeded, failed);
+    crate::audit::log(&state.db, &actor, "signature.push_batch", Some("detect_signatures"), None, Some(&detail), None).await;
+
+    Json(json!({
+        "ok": succeeded > 0,
+        "total": host_ids.len(),
+        "succeeded": succeeded,
+        "failed": failed,
+        "results": results,
+        "error": if succeeded == 0 { Some("所有选定主机下发均失败") } else { None::<&str> },
+    }))
 }

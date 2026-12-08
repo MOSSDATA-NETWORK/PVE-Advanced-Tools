@@ -10,7 +10,29 @@ pub struct ScanVmRequest {
     pub vmid: String,
 }
 
+#[derive(Deserialize)]
+pub struct ReorderHostsRequest {
+    pub ids: Vec<i64>,
+}
+
 pub async fn list(State(state): State<Arc<AppState>>) -> Json<Value> {
+    match db::list_hosts(&state.db).await {
+        Ok(hosts) => {
+            let public: Vec<_> = hosts.iter().map(|h| h.to_public()).collect();
+            Json(json!({"ok": true, "data": public}))
+        }
+        Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
+    }
+}
+
+/// 调整主机展示顺序（拖动排序）
+pub async fn reorder(State(state): State<Arc<AppState>>, jar: CookieJar, Json(body): Json<ReorderHostsRequest>) -> Json<Value> {
+    let actor = crate::audit::actor_from_cookie(&state.db, &jar).await;
+    if let Err(e) = db::reorder_hosts(&state.db, &body.ids).await {
+        return Json(json!({"ok": false, "error": e.to_string()}));
+    }
+    crate::audit::log(&state.db, &actor, "host.reorder", Some("host"), None,
+        Some(&format!("count={}", body.ids.len())), None).await;
     match db::list_hosts(&state.db).await {
         Ok(hosts) => {
             let public: Vec<_> = hosts.iter().map(|h| h.to_public()).collect();

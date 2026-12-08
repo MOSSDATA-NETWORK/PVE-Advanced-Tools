@@ -7,6 +7,7 @@ export const hostsApi = {
   get: (id: number) => api.get(`/hosts/${id}`).then(r => r.data),
   create: (data: any) => api.post('/hosts', data).then(r => r.data),
   update: (id: number, data: any) => api.put(`/hosts/${id}`, data).then(r => r.data),
+  reorder: (ids: number[]) => api.put('/hosts/reorder', { ids }).then(r => r.data),
   delete: (id: number) => api.delete(`/hosts/${id}`).then(r => r.data),
   test: (id: number) => api.post(`/hosts/${id}/test`).then(r => r.data),
   components: (id: number) => api.get(`/hosts/${id}/components`).then(r => r.data),
@@ -57,7 +58,7 @@ export const jobsApi = {
 }
 
 export const auditApi = {
-  list: (params?: { limit?: number; offset?: number; action?: string; actor?: string }) =>
+  list: (params?: { limit?: number; offset?: number; action?: string; actor?: string; exclude_system?: boolean }) =>
     api.get('/audit', { params }).then(r => r.data),
 }
 
@@ -102,6 +103,8 @@ export const netguardApi = {
   addWhitelist: (data: any) => api.post('/netguard/whitelist', data).then(r => r.data),
   delWhitelist: (id: number) => api.delete(`/netguard/whitelist/${id}`).then(r => r.data),
   deploy: () => api.post('/netguard/deploy').then(r => r.data),
+  detectAll: () => api.post('/netguard/detect').then(r => r.data),
+  detectHost: (hostId: number) => api.post(`/netguard/detect/${hostId}`).then(r => r.data),
   logs: (hostId: number) => api.post(`/netguard/logs/${hostId}`).then(r => r.data),
   getLogEnabled: () => api.get('/netguard/log-enabled').then(r => r.data),
   setLogEnabled: (enabled: boolean) => api.post('/netguard/log-enabled', { enabled }).then(r => r.data),
@@ -109,6 +112,8 @@ export const netguardApi = {
 
 export const arpApi = {
   modes: () => api.get('/arp/modes').then(r => r.data),
+  detectAll: () => api.post('/arp/detect').then(r => r.data),
+  detectHost: (hostId: number) => api.post(`/arp/detect/${hostId}`).then(r => r.data),
   setMode: (hostId: number, mode: string) => api.post(`/arp/mode/${hostId}`, { mode }).then(r => r.data),
   uninstall: (hostId: number) => api.post(`/arp/uninstall/${hostId}`).then(r => r.data),
   sync: (hostId: number) => api.post(`/arp/sync/${hostId}`).then(r => r.data),
@@ -157,6 +162,7 @@ export const signaturesApi = {
   toggle: (id: number) => api.post(`/signatures/${id}/toggle`).then(r => r.data),
   del: (id: number) => api.delete(`/signatures/${id}`).then(r => r.data),
   push: (hostId: number) => api.post(`/signatures/push/${hostId}`).then(r => r.data),
+  pushBatch: (host_ids: number[]) => api.post('/signatures/push', { host_ids }).then(r => r.data),
 }
 
 export const arpStatsApi = {

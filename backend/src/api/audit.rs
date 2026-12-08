@@ -1,6 +1,7 @@
 use axum::{extract::{Query, State}, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::Arc;
 use crate::AppState;
 
@@ -10,14 +11,15 @@ pub struct AuditQuery {
     pub offset: Option<i64>,
     pub action: Option<String>,
     pub actor: Option<String>,
+    pub exclude_system: Option<bool>,
 }
 
-/// 审计日志查询（分页 + 按操作/操作者过滤）
+/// 审计日志查询（分页 + 按操作/操作者过滤，并补充主机名称便于阅读）
 pub async fn list(State(state): State<Arc<AppState>>, Query(q): Query<AuditQuery>) -> Json<Value> {
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     let offset = q.offset.unwrap_or(0).max(0);
 
-    let mut sql = String::from("SELECT * FROM audit_log WHERE 1=1");
+    let mut sql = String::from("SELECT id, actor, action, target_type, target_id, detail, ip, created_at FROM audit_log WHERE 1=1");
     let mut count_sql = String::from("SELECT COUNT(*) FROM audit_log WHERE 1=1");
     let mut binds: Vec<String> = vec![];
 
@@ -37,6 +39,10 @@ pub async fn list(State(state): State<Arc<AppState>>, Query(q): Query<AuditQuery
             count_sql.push_str(&format!(" AND actor = ${}", binds.len()));
         }
     }
+    if q.exclude_system.unwrap_or(false) {
+        sql.push_str(" AND actor != 'system'");
+        count_sql.push_str(" AND actor != 'system'");
+    }
     sql.push_str(" ORDER BY id DESC");
     binds.push(limit.to_string());
     sql.push_str(&format!(" LIMIT ${}", binds.len()));
@@ -54,12 +60,26 @@ pub async fn list(State(state): State<Arc<AppState>>, Query(q): Query<AuditQuery
         count_q = count_q.bind(b);
     }
 
+    let host_names: HashMap<String, String> = sqlx::query_as::<_, (i64, String)>("SELECT id, name FROM hosts")
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, name)| (id.to_string(), name))
+        .collect();
+
     match (query.fetch_all(&state.db).await, count_q.fetch_one(&state.db).await) {
         (Ok(rows), Ok(total)) => {
-            let data: Vec<Value> = rows.into_iter().map(|r| json!({
-                "id": r.0, "actor": r.1, "action": r.2, "target_type": r.3,
-                "target_id": r.4, "detail": r.5, "ip": r.6, "created_at": r.7,
-            })).collect();
+            let data: Vec<Value> = rows.into_iter().map(|r| {
+                let target_name = match (r.3.as_deref(), r.4.as_deref()) {
+                    (Some("host"), Some(tid)) => host_names.get(tid).cloned(),
+                    _ => None,
+                };
+                json!({
+                    "id": r.0, "actor": r.1, "action": r.2, "target_type": r.3,
+                    "target_id": r.4, "target_name": target_name, "detail": r.5, "ip": r.6, "created_at": r.7,
+                })
+            }).collect();
             Json(json!({"ok": true, "data": data, "total": total}))
         }
         (Err(e), _) | (_, Err(e)) => Json(json!({"ok": false, "error": e.to_string()})),

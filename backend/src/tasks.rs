@@ -549,7 +549,7 @@ echo "VMRUN:$(qm list 2>/dev/null | awk 'NR>1' | wc -l)""#
 
     for (comp, _) in comps {
         match comp.as_str() {
-            "netguard" => cmd.push_str("\niptables -S VMNETGUARD >/dev/null 2>&1 || echo 'DEAD:netguard'"),
+            "netguard" => cmd.push_str("\n(iptables -S VMNETGUARD >/dev/null 2>&1 || systemctl is-active --quiet vm-netguard.service || iptables -S FORWARD 2>/dev/null | grep -qE 'vm-netguard|6880:6999') || echo 'DEAD:netguard'"),
             "vmqos" => cmd.push_str("\nsystemctl is-active --quiet vmqos || echo 'DEAD:vmqos'"),
             "arpfilter" => {
                 let unit = match arp_mode.as_ref().map(|m| m.0.as_str()) {
