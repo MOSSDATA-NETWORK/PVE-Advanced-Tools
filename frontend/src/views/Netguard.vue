@@ -208,7 +208,7 @@ async function fetchLogs() {
         <h1 class="page-title">出网管控</h1>
         <p class="page-subtitle">VM 出网端口封堵与域名拦截（SNI/DNS 双通道，IPv4+IPv6），支持自动识别节点已有部署</p>
       </div>
-      <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+      <div class="page-actions">
         <button class="btn btn-secondary" @click="detectAll" :disabled="detectingAll">
           {{ detectingAll ? '检测中...' : '检测节点状态' }}
         </button>
@@ -226,25 +226,27 @@ async function fetchLogs() {
     <!-- 管控总览 -->
     <div class="card" v-if="tab === 'overview'" id="overview" style="margin-bottom: 16px;">
       <h3 style="margin: 0 0 12px; font-size: 16px;">管控总览（各节点组件状态）</h3>
-      <div class="table-container">
-        <table>
+      <div class="table-container m-card-wrap">
+        <table class="m-card-table">
           <thead><tr><th>节点</th><th>组件状态</th><th>明细</th><th style="text-align: right;">操作</th></tr></thead>
           <tbody>
             <tr v-for="h in hosts" :key="h.id">
-              <td style="font-weight: 600;">{{ h.name }}</td>
-              <td>
+              <td class="m-card-title" style="font-weight: 600;">{{ h.name }}</td>
+              <td data-label="组件状态">
                 <span class="badge" :class="componentBadgeClass(h.id)">
                   {{ componentBadge(h.id) }}
                 </span>
               </td>
-              <td style="font-size: 13px; color: var(--text-secondary);">{{ components[h.id]?.netguard?.detail || '—' }}</td>
-              <td style="text-align: right;">
-                <button class="btn btn-sm btn-secondary" @click="detectOne(h)" :disabled="detectingHost === h.id || detectingAll">
-                  {{ detectingHost === h.id ? '检测中...' : '检测' }}
-                </button>
+              <td data-label="明细" style="font-size: 13px; color: var(--text-secondary);">{{ components[h.id]?.netguard?.detail || '—' }}</td>
+              <td class="m-card-actions" style="text-align: right;">
+                <div>
+                  <button class="btn btn-sm btn-secondary" @click="detectOne(h)" :disabled="detectingHost === h.id || detectingAll">
+                    {{ detectingHost === h.id ? '检测中...' : '检测' }}
+                  </button>
+                </div>
               </td>
             </tr>
-            <tr v-if="!hosts.length"><td colspan="4" style="text-align: center; color: #888;">暂无主机</td></tr>
+            <tr v-if="!hosts.length" class="m-card-empty"><td colspan="4" style="text-align: center; color: #888;">暂无主机</td></tr>
           </tbody>
         </table>
       </div>
@@ -259,7 +261,7 @@ async function fetchLogs() {
     <!-- 拦截日志 -->
     <div class="card" v-if="tab === 'logs'" id="logs" style="margin-bottom: 16px;">
       <h3 style="margin: 0 0 12px; font-size: 16px;">拦截日志（近 2 小时内核日志）</h3>
-      <div style="display: flex; gap: 8px; margin-bottom: 12px;">
+      <div class="toolbar-row" style="margin-bottom: 12px;">
         <AppleSelect
           v-model="logHost"
           :options="[{ value: null, label: '选择主机' }, ...hosts.map(h => ({ value: h.id, label: h.name }))]"
@@ -275,23 +277,25 @@ async function fetchLogs() {
       <!-- 生效范围 -->
       <div class="card" v-if="tab === 'scope'" id="scope" style="margin-bottom: 16px;">
         <h3 style="margin: 0 0 12px; font-size: 16px;">生效范围（按宿主机）</h3>
-        <div class="table-container">
-          <table>
+        <div class="table-container m-card-wrap">
+          <table class="m-card-table">
             <thead><tr><th>主机</th><th>组件状态</th><th>明细</th><th>纳入管控</th><th style="text-align: right;">操作</th></tr></thead>
             <tbody>
               <tr v-for="h in hosts" :key="h.id">
-                <td style="font-weight: 600;">{{ h.name }}</td>
-                <td><span :class="['badge', componentBadgeClass(h.id)]">{{ componentBadge(h.id) }}</span></td>
-                <td style="font-size: 13px; color: var(--text-secondary);">{{ components[h.id]?.netguard?.detail || '—' }}</td>
-                <td>
+                <td class="m-card-title" style="font-weight: 600;">{{ h.name }}</td>
+                <td data-label="组件状态"><span :class="['badge', componentBadgeClass(h.id)]">{{ componentBadge(h.id) }}</span></td>
+                <td data-label="明细" style="font-size: 13px; color: var(--text-secondary);">{{ components[h.id]?.netguard?.detail || '—' }}</td>
+                <td data-label="纳入管控">
                   <button class="btn btn-sm" :class="scope[h.id] ? 'btn-primary' : 'btn-secondary'" @click="toggleScope(h)">
                     {{ scope[h.id] ? '已纳入' : '未纳入' }}
                   </button>
                 </td>
-                <td style="text-align: right;">
-                  <button class="btn btn-sm btn-secondary" @click="detectOne(h)" :disabled="detectingHost === h.id || detectingAll">
-                    {{ detectingHost === h.id ? '检测中...' : '检测' }}
-                  </button>
+                <td class="m-card-actions" style="text-align: right;">
+                  <div>
+                    <button class="btn btn-sm btn-secondary" @click="detectOne(h)" :disabled="detectingHost === h.id || detectingAll">
+                      {{ detectingHost === h.id ? '检测中...' : '检测' }}
+                    </button>
+                  </div>
                 </td>
               </tr>
             </tbody>
@@ -302,38 +306,39 @@ async function fetchLogs() {
       <!-- 端口封堵 -->
       <div class="card" v-if="tab === 'ports'" id="ports" style="margin-bottom: 16px;">
         <h3 style="margin: 0 0 12px; font-size: 16px;">端口封堵列表</h3>
-        <div style="display: flex; align-items: flex-start; gap: 10px; padding: 10px 14px; margin-bottom: 14px; border-radius: 10px; background: rgba(52,199,89,0.08); border: 1px solid rgba(52,199,89,0.22); font-size: 13px; line-height: 1.6;">
+        <div style="display: flex; align-items: flex-start; gap: 10px; padding: 10px 14px; margin-bottom: 14px; border-radius: 10px; background: rgba(52,199,89,0.08); border: 1px solid rgba(52,199,89,0.22); font-size: 13px; line-height: 1.6; flex-wrap: wrap;">
           <span class="badge badge-online" style="flex-shrink: 0; margin-top: 1px;">内置放行</span>
-          <div>
+          <div style="flex: 1; min-width: 200px;">
             <strong>Gmail 发信端口（TCP 465、587）已默认放行</strong>：下发防火墙规则时，发往 Google 自有 IPv4 / IPv6 地址段的 <code>465</code>、<code>587</code> 端口优先放行；发往其他目标的 465/587 以及所有 <code>25</code> 端口照常封堵。
           </div>
         </div>
-        <div class="table-container">
-          <table>
+        <div class="table-container m-card-wrap">
+          <table class="m-card-table">
             <thead><tr><th>名称</th><th>端口（TCP）</th><th>状态</th><th>操作</th></tr></thead>
             <tbody>
               <tr style="background: rgba(52,199,89,0.04);">
-                <td>
-                  <span style="font-weight: 500;">Gmail 发信例外</span>
-                  <span style="font-size: 11px; color: var(--text-tertiary);">（内置放行 · Google 地址段）</span>
+                <td class="m-card-title">
+                  <span><span style="font-weight: 500;">Gmail 发信例外</span><span style="font-size: 11px; color: var(--text-tertiary);">（内置放行）</span></span>
                 </td>
-                <td><code style="font-size: 12px;">465,587</code></td>
-                <td><span class="badge badge-online">始终放行</span></td>
-                <td style="font-size: 12px; color: var(--text-tertiary);">优先于封堵规则</td>
+                <td data-label="端口（TCP）"><code style="font-size: 12px;">465,587</code></td>
+                <td data-label="状态"><span class="badge badge-online">始终放行</span></td>
+                <td data-label="说明" style="font-size: 12px; color: var(--text-tertiary);">优先于封堵规则</td>
               </tr>
               <tr v-for="p in ports" :key="p.id">
-                <td>{{ p.name }}<span v-if="p.builtin" style="font-size: 11px; color: var(--text-tertiary);">（内置）</span></td>
-                <td><code style="font-size: 12px;">{{ p.ports }}</code></td>
-                <td><span :class="['badge', p.enabled ? 'badge-online' : 'badge-unknown']">{{ p.enabled ? '启用' : '停用' }}</span></td>
-                <td>
-                  <button class="btn btn-sm btn-secondary" @click="netguardApi.togglePort(p.id).then(loadAll)">{{ p.enabled ? '停用' : '启用' }}</button>
-                  <button v-if="!p.builtin" class="btn btn-sm btn-danger" style="margin-left: 6px;" @click="netguardApi.delPort(p.id).then(loadAll)">删除</button>
+                <td class="m-card-title"><span>{{ p.name }}<span v-if="p.builtin" style="font-size: 11px; color: var(--text-tertiary);">（内置）</span></span></td>
+                <td data-label="端口（TCP）"><code style="font-size: 12px;">{{ p.ports }}</code></td>
+                <td data-label="状态"><span :class="['badge', p.enabled ? 'badge-online' : 'badge-unknown']">{{ p.enabled ? '启用' : '停用' }}</span></td>
+                <td class="m-card-actions">
+                  <div style="display: inline-flex; gap: 6px;">
+                    <button class="btn btn-sm btn-secondary" @click="netguardApi.togglePort(p.id).then(loadAll)">{{ p.enabled ? '停用' : '启用' }}</button>
+                    <button v-if="!p.builtin" class="btn btn-sm btn-danger" @click="netguardApi.delPort(p.id).then(loadAll)">删除</button>
+                  </div>
                 </td>
               </tr>
-              <tr>
-                <td><input class="form-input" v-model="newPort.name" placeholder="名称，如 邮件提交" /></td>
-                <td><input class="form-input" v-model="newPort.ports" placeholder="25,465 或 6880:6999" /></td>
-                <td colspan="2"><button class="btn btn-sm btn-primary" @click="addPort">添加</button></td>
+              <tr class="m-card-add">
+                <td data-label="名称"><input class="form-input" v-model="newPort.name" placeholder="名称，如 邮件提交" /></td>
+                <td data-label="端口（TCP）"><input class="form-input" v-model="newPort.ports" placeholder="25,465 或 6880:6999" /></td>
+                <td colspan="2"><button class="btn btn-sm btn-primary" @click="addPort">添加端口规则</button></td>
               </tr>
             </tbody>
           </table>
@@ -342,7 +347,7 @@ async function fetchLogs() {
 
       <!-- 域名拦截 -->
       <div class="card" v-if="tab === 'domains'" style="margin-bottom: 16px;">
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px;">
           <h3 style="margin: 0; font-size: 16px;" id="domains">域名拦截列表</h3>
           <button class="btn btn-sm btn-secondary" @click="showImport = !showImport">批量导入</button>
         </div>
@@ -350,22 +355,24 @@ async function fetchLogs() {
           <textarea class="form-input" v-model="importText" rows="4" placeholder="每行一个域名"></textarea>
           <button class="btn btn-sm btn-primary" style="margin-top: 8px;" @click="doImport">导入</button>
         </div>
-        <div class="table-container">
-          <table>
+        <div class="table-container m-card-wrap">
+          <table class="m-card-table">
             <thead><tr><th>域名</th><th>备注</th><th>状态</th><th>操作</th></tr></thead>
             <tbody>
               <tr v-for="d in domains" :key="d.id">
-                <td><code style="font-size: 13px;">{{ d.domain }}</code></td>
-                <td style="font-size: 13px; color: var(--text-secondary);">{{ d.comment || '-' }}</td>
-                <td><span :class="['badge', d.enabled ? 'badge-online' : 'badge-unknown']">{{ d.enabled ? '启用' : '停用' }}</span></td>
-                <td>
-                  <button class="btn btn-sm btn-secondary" @click="netguardApi.toggleDomain(d.id).then(loadAll)">{{ d.enabled ? '停用' : '启用' }}</button>
-                  <button class="btn btn-sm btn-danger" style="margin-left: 6px;" @click="netguardApi.delDomain(d.id).then(loadAll)">删除</button>
+                <td class="m-card-title"><code style="font-size: 14px;">{{ d.domain }}</code></td>
+                <td data-label="备注" style="font-size: 13px; color: var(--text-secondary);">{{ d.comment || '-' }}</td>
+                <td data-label="状态"><span :class="['badge', d.enabled ? 'badge-online' : 'badge-unknown']">{{ d.enabled ? '启用' : '停用' }}</span></td>
+                <td class="m-card-actions">
+                  <div style="display: inline-flex; gap: 6px;">
+                    <button class="btn btn-sm btn-secondary" @click="netguardApi.toggleDomain(d.id).then(loadAll)">{{ d.enabled ? '停用' : '启用' }}</button>
+                    <button class="btn btn-sm btn-danger" @click="netguardApi.delDomain(d.id).then(loadAll)">删除</button>
+                  </div>
                 </td>
               </tr>
-              <tr>
-                <td><input class="form-input" v-model="newDomain" placeholder="example.com" @keyup.enter="addDomain" /></td>
-                <td colspan="3"><button class="btn btn-sm btn-primary" @click="addDomain">添加</button></td>
+              <tr class="m-card-add">
+                <td data-label="域名"><input class="form-input" v-model="newDomain" placeholder="example.com" @keyup.enter="addDomain" /></td>
+                <td colspan="3"><button class="btn btn-sm btn-primary" @click="addDomain">添加域名</button></td>
               </tr>
             </tbody>
           </table>
@@ -375,25 +382,25 @@ async function fetchLogs() {
       <!-- VM 白名单 -->
       <div class="card" v-if="tab === 'scope'" id="whitelist">
         <h3 style="margin: 0 0 12px; font-size: 16px;">VM 白名单豁免（按 VMID，guest 无法伪造）</h3>
-        <div class="table-container">
-          <table>
+        <div class="table-container m-card-wrap">
+          <table class="m-card-table">
             <thead><tr><th>主机</th><th>VMID</th><th>备注</th><th>操作</th></tr></thead>
             <tbody>
               <tr v-for="w in whitelist" :key="w.id">
-                <td>{{ hostMap[w.host_id] || '#' + w.host_id }}</td>
-                <td style="font-weight: 600;">{{ w.vmid }}</td>
-                <td style="font-size: 13px; color: var(--text-secondary);">{{ w.note || '-' }}</td>
-                <td><button class="btn btn-sm btn-danger" @click="delWhitelistRow(w.id)">删除</button></td>
+                <td class="m-card-title">{{ hostMap[w.host_id] || '#' + w.host_id }}</td>
+                <td data-label="VMID" style="font-weight: 600;">{{ w.vmid }}</td>
+                <td data-label="备注" style="font-size: 13px; color: var(--text-secondary);">{{ w.note || '-' }}</td>
+                <td class="m-card-actions"><div><button class="btn btn-sm btn-danger" @click="delWhitelistRow(w.id)">删除</button></div></td>
               </tr>
-              <tr>
-                <td>
+              <tr class="m-card-add">
+                <td data-label="主机">
                   <AppleSelect
                     v-model="newWl.host_id"
                     :options="[{ value: null, label: '选择主机' }, ...hosts.map(h => ({ value: h.id, label: h.name }))]"
                   />
                 </td>
-                <td><input class="form-input" v-model="newWl.vmid" placeholder="100" /></td>
-                <td colspan="2"><button class="btn btn-sm btn-primary" @click="addWhitelist">添加</button></td>
+                <td data-label="VMID"><input class="form-input" v-model="newWl.vmid" placeholder="100" /></td>
+                <td colspan="2"><button class="btn btn-sm btn-primary" @click="addWhitelist">添加白名单</button></td>
               </tr>
             </tbody>
           </table>

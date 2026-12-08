@@ -283,3 +283,213 @@ fn component_probe_parsers() {
     assert!(!arp_none.installed);
     assert_eq!(arp_none.mode, None);
 }
+
+#[tokio::test]
+async fn team_invites_and_rbac() {
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::{Request, StatusCode};
+    use serde_json::{json, Value};
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let pool = memory_db().await;
+    let state = Arc::new(crate::AppState {
+        db: pool.clone(),
+        master_key: vec![0u8; 32],
+        tls_enabled: false,
+        login_limiter: crate::ratelimit::RateLimiter::new(50, 300),
+        static_dir: "static".into(),
+        known_hosts_path: "data/known_hosts".into(),
+        job_locks: crate::jobs::HostLocks::default(),
+    });
+    let app = crate::api::routes(state);
+
+    let send = |method: &str, uri: &str, body: &str, cookie: Option<&str>| {
+        let app = app.clone();
+        let method = method.to_string();
+        let uri = uri.to_string();
+        let body = body.to_string();
+        let cookie = cookie.map(|s| s.to_string());
+        async move {
+            let mut b = Request::builder()
+                .method(method.as_str())
+                .uri(&uri)
+                .header("content-type", "application/json");
+            if let Some(c) = cookie {
+                b = b.header("cookie", format!("session={}", c));
+            }
+            let mut req = b.body(Body::from(body)).unwrap();
+            req.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 3210))));
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, json)
+        }
+    };
+
+    // 1. 首个管理员由 setup_admin 创建为 super_admin
+    let boss_id = crate::auth::setup_admin(&pool, "boss", "Password123!").await.unwrap();
+    let boss_role: String = sqlx::query_scalar("SELECT role FROM users WHERE id = ?").bind(boss_id).fetch_one(&pool).await.unwrap();
+    assert_eq!(boss_role, "super_admin");
+    let boss_tok = crate::auth::create_session(&pool, boss_id, true, None).await.unwrap();
+
+    // 2. 超级管理员创建 admin 邀请与 operator 邀请
+    let (st, inv_admin) = send("POST", "/team/invites", &json!({"role": "admin", "note": "管理员小王", "expires_hours": 24}).to_string(), Some(&boss_tok)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(inv_admin["ok"], true, "{}", inv_admin);
+    let admin_invite_tok = inv_admin["data"]["token"].as_str().unwrap().to_string();
+
+    // 确认数据库中不存明文 token
+    let stored_hash: String = sqlx::query_scalar("SELECT token_hash FROM user_invites WHERE id = ?")
+        .bind(inv_admin["data"]["id"].as_i64().unwrap()).fetch_one(&pool).await.unwrap();
+    assert_ne!(stored_hash, admin_invite_tok);
+
+    // 3. 公开核验并接受邀请（一次性消费，二次使用失败）
+    let (st, inspect) = send("GET", &format!("/invites/{}", admin_invite_tok), "", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(inspect["ok"], true);
+    assert_eq!(inspect["data"]["role"], "admin");
+
+    let (st, accepted) = send("POST", &format!("/invites/{}/accept", admin_invite_tok), &json!({"username": "wang", "password": "Password123!"}).to_string(), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(accepted["ok"], true, "{}", accepted);
+    assert_eq!(accepted["needs_enrollment"], true);
+
+    let (_, reuse) = send("POST", &format!("/invites/{}/accept", admin_invite_tok), &json!({"username": "wang2", "password": "Password123!"}).to_string(), None).await;
+    assert_eq!(reuse["ok"], false, "一次性邀请不可重复使用");
+
+    // 给 admin 和 operator 创建已过 MFA 的会话
+    let wang_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'wang'").fetch_one(&pool).await.unwrap();
+    let wang_tok = crate::auth::create_session(&pool, wang_id, true, None).await.unwrap();
+
+    // 普通管理员可以邀请运维员，但不能邀请普通管理员或超级管理员
+    let (_, bad_inv) = send("POST", "/team/invites", &json!({"role": "admin"}).to_string(), Some(&wang_tok)).await;
+    assert_eq!(bad_inv["ok"], false);
+    let (_, op_inv) = send("POST", "/team/invites", &json!({"role": "operator", "note": "晚班运维"}).to_string(), Some(&wang_tok)).await;
+    assert_eq!(op_inv["ok"], true, "{}", op_inv);
+    let op_invite_tok = op_inv["data"]["token"].as_str().unwrap().to_string();
+    let (_, op_acc) = send("POST", &format!("/invites/{}/accept", op_invite_tok), &json!({"username": "ops1", "password": "Password123!"}).to_string(), None).await;
+    assert_eq!(op_acc["ok"], true);
+    let ops_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'ops1'").fetch_one(&pool).await.unwrap();
+    let ops_tok = crate::auth::create_session(&pool, ops_id, true, None).await.unwrap();
+
+    // 4. 权限矩阵校验
+    let (st, me_ops) = send("GET", "/auth/me", "", Some(&ops_tok)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(me_ops["user"]["role"], "operator");
+
+    // 运维员不能访问团队管理、不能修改平台设置、不能新增主机、不能触发系统更新
+    assert_eq!(send("GET", "/team/users", "", Some(&ops_tok)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(send("PUT", "/settings", &json!({"key": "platform_public_url", "value": "https://a.test"}).to_string(), Some(&ops_tok)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(send("POST", "/hosts", &json!({"name": "n1", "host": "10.0.0.1"}).to_string(), Some(&ops_tok)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(send("POST", "/version/update", "", Some(&ops_tok)).await.0, StatusCode::FORBIDDEN);
+    // 运维员可以正常查看主机列表
+    assert_eq!(send("GET", "/hosts", "", Some(&ops_tok)).await.0, StatusCode::OK);
+
+    // 普通管理员不能修改全局平台设置或在线更新，但能查看团队成员
+    assert_eq!(send("PUT", "/settings", &json!({"key": "platform_public_url", "value": "https://a.test"}).to_string(), Some(&wang_tok)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(send("POST", "/version/update", "", Some(&wang_tok)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(send("GET", "/team/users", "", Some(&wang_tok)).await.0, StatusCode::OK);
+
+    // 超级管理员可以修改平台设置
+    let (st, set_res) = send("PUT", "/settings", &json!({"key": "platform_public_url", "value": "https://a.test"}).to_string(), Some(&boss_tok)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(set_res["ok"], true, "{}", set_res);
+
+    // 5. 停用成员立即踢下线
+    let (st, dis) = send("PUT", &format!("/team/users/{}/enabled", ops_id), &json!({"enabled": false}).to_string(), Some(&wang_tok)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dis["ok"], true, "{}", dis);
+    assert_eq!(send("GET", "/hosts", "", Some(&ops_tok)).await.0, StatusCode::UNAUTHORIZED);
+
+    // 不能停用自己
+    let (_, self_dis) = send("PUT", &format!("/team/users/{}/enabled", boss_id), &json!({"enabled": false}).to_string(), Some(&boss_tok)).await;
+    assert_eq!(self_dis["ok"], false);
+}
+
+#[tokio::test]
+async fn schedule_disk_fallback_crud() {
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::{Request, StatusCode};
+    use serde_json::{json, Value};
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let pool = memory_db().await;
+    let state = Arc::new(crate::AppState {
+        db: pool.clone(),
+        master_key: vec![0u8; 32],
+        tls_enabled: false,
+        login_limiter: crate::ratelimit::RateLimiter::new(50, 300),
+        static_dir: "static".into(),
+        known_hosts_path: "data/known_hosts".into(),
+        job_locks: crate::jobs::HostLocks::default(),
+    });
+    let app = crate::api::routes(state);
+
+    let uid = crate::auth::setup_admin(&pool, "sched_admin", "Password123!").await.unwrap();
+    let tok = crate::auth::create_session(&pool, uid, true, None).await.unwrap();
+
+    let send = |method: &str, path: &str, body: &str| {
+        let app = app.clone();
+        let tok = tok.clone();
+        let method = method.to_string();
+        let path = path.to_string();
+        let body = body.to_string();
+        async move {
+            let mut req = Request::builder()
+                .method(method.as_str())
+                .uri(&path)
+                .header("content-type", "application/json")
+                .header("cookie", format!("session={}", tok))
+                .body(Body::from(body))
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 3210))));
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, v)
+        }
+    };
+
+    // 1. 默认 disk_fallback = false
+    let (st, c1) = send("POST", "/schedules", &json!({"host_id": null, "cron_expr": "0 3 * * *"}).to_string()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(c1["ok"], true, "{}", c1);
+    assert_eq!(c1["data"]["disk_fallback"], false);
+    let id1 = c1["data"]["id"].as_i64().unwrap();
+    let orig_next_run = c1["data"]["next_run"].clone();
+    assert!(!orig_next_run.is_null());
+
+    // 2. 仅切换 disk_fallback 应保留 enabled 和 next_run
+    let (st, u1) = send("PUT", &format!("/schedules/{}", id1), &json!({"disk_fallback": true}).to_string()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(u1["ok"], true, "{}", u1);
+    assert_eq!(u1["data"]["disk_fallback"], true);
+    assert_eq!(u1["data"]["enabled"], true);
+    assert_eq!(u1["data"]["next_run"], orig_next_run);
+
+    // 3. 停用定时扫描应清空 next_run，但保留 disk_fallback = true
+    let (st, u2) = send("PUT", &format!("/schedules/{}", id1), &json!({"enabled": false}).to_string()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(u2["ok"], true);
+    assert_eq!(u2["data"]["enabled"], false);
+    assert_eq!(u2["data"]["disk_fallback"], true);
+    assert!(u2["data"]["next_run"].is_null());
+
+    // 4. 空更新应报错
+    let (_, empty_u) = send("PUT", &format!("/schedules/{}", id1), "{}").await;
+    assert_eq!(empty_u["ok"], false);
+
+    // 5. 新建时直接指定 disk_fallback = true
+    let (st, c2) = send("POST", "/schedules", &json!({"host_id": null, "cron_expr": "0 */6 * * *", "disk_fallback": true}).to_string()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(c2["ok"], true);
+    assert_eq!(c2["data"]["disk_fallback"], true);
+}

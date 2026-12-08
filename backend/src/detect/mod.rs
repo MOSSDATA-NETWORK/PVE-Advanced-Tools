@@ -37,6 +37,7 @@ pub struct Event {
 struct Counts {
     total: i64,
     ga: i64,
+    disk: i64,
     found: i64,
     busy: i64,
 }
@@ -123,29 +124,50 @@ pub async fn apply_output(pool: &SqlitePool, scan_id: i64, host_id: i64, out: &S
     Ok(())
 }
 
-/// 通知里的证据：代码，卖流量程序换成程序名。内容来自客户的 VM，只留字母数字和少量符号，不能破坏消息或带链接
+/// 通知里的证据：代码，卖流量程序和蜜罐程序换成程序名。内容来自客户的 VM，只留字母数字和少量符号，不能破坏消息或带链接
 fn evidence_summary(evidence: &str) -> String {
     let safe: String = evidence.chars().filter(|c| c.is_ascii_alphanumeric() || " _-:,#=".contains(*c)).collect();
     let mut sections = safe.split("##");
     let codes = sections.next().unwrap_or("");
-    let farm = sections.find_map(|s| s.strip_prefix("farm=")).unwrap_or("");
+    let rest: Vec<&str> = sections.collect();
+    let farm = rest.iter().find_map(|s| s.strip_prefix("farm=")).unwrap_or("");
     let programs: Vec<&str> = farm.split(',').filter_map(|s| s.split_whitespace().next()).collect();
+    let honeypot = rest.iter().find_map(|s| s.strip_prefix("honeypot=")).unwrap_or("");
+    let hp_programs: Vec<&str> = honeypot.split(',').filter_map(|s| s.split_whitespace().next()).collect();
     let text: Vec<String> = codes.split_whitespace()
-        .map(|c| if c.starts_with("farm:") { format!("卖流量程序 {}", programs.join("/")) } else { c.to_string() })
+        .map(|c| {
+            if c.starts_with("farm:") {
+                format!("卖流量程序 {}", programs.join("/"))
+            } else if c.starts_with("honeypot:") {
+                format!("蜜罐程序 {}", hp_programs.join("/"))
+            } else {
+                c.to_string()
+            }
+        })
         .collect();
     text.join(" ").chars().take(100).collect()
 }
 
-/// 运行扫描
+/// 运行扫描（默认不对无 QA 的 VM 执行磁盘检测）
 pub async fn run_scan(state: Arc<AppState>, scan_id: i64, host_id: Option<i64>) -> anyhow::Result<()> {
-    let r = scan_hosts(&state, scan_id, host_id).await;
+    run_scan_with_options(state, scan_id, host_id, false).await
+}
+
+/// 运行扫描（可选在 QA 不可用时自动执行只读磁盘检测）
+pub async fn run_scan_with_options(
+    state: Arc<AppState>,
+    scan_id: i64,
+    host_id: Option<i64>,
+    disk_fallback: bool,
+) -> anyhow::Result<()> {
+    let r = scan_hosts(&state, scan_id, host_id, disk_fallback).await;
     if let Err(e) = &r {
         let _ = db::fail_scan(&state.db, scan_id, &e.to_string()).await;
     }
     r
 }
 
-async fn scan_hosts(state: &AppState, scan_id: i64, host_id: Option<i64>) -> anyhow::Result<()> {
+async fn scan_hosts(state: &AppState, scan_id: i64, host_id: Option<i64>, disk_fallback: bool) -> anyhow::Result<()> {
     db::start_scan(&state.db, scan_id).await?;
     let hosts = match host_id {
         Some(hid) => vec![db::get_host(&state.db, hid).await?],
@@ -157,7 +179,7 @@ async fn scan_hosts(state: &AppState, scan_id: i64, host_id: Option<i64>) -> any
     let mut problems: Vec<String> = Vec::new();
     let mut completed = false;
     for host in hosts.iter().filter(|h| h.agent_deployed) {
-        match scan_host(state, scan_id, host, &mut sum).await {
+        match scan_host(state, scan_id, host, &mut sum, disk_fallback).await {
             Ok(true) => completed = true,
             Ok(false) => {
                 tracing::info!("Scan {} stopped by user", scan_id);
@@ -180,11 +202,11 @@ async fn scan_hosts(state: &AppState, scan_id: i64, host_id: Option<i64>) -> any
     if !completed {
         return db::fail_scan(&state.db, scan_id, &note).await;
     }
-    db::complete_scan(&state.db, scan_id, sum.total, sum.ga, sum.found, (!note.is_empty()).then_some(note.as_str())).await
+    db::complete_scan(&state.db, scan_id, sum.total, sum.ga, sum.disk, sum.found, (!note.is_empty()).then_some(note.as_str())).await
 }
 
 /// 扫描一台主机，统计累加到 sum。返回 false = 用户已停止
-async fn scan_host(state: &AppState, scan_id: i64, host: &db::Host, sum: &mut Counts) -> anyhow::Result<bool> {
+async fn scan_host(state: &AppState, scan_id: i64, host: &db::Host, sum: &mut Counts, disk_fallback: bool) -> anyhow::Result<bool> {
     // 指纹未确认的主机不连接（防中间人）
     if host.host_key_status.as_deref() != Some("confirmed") {
         anyhow::bail!("指纹未确认");
@@ -213,10 +235,74 @@ async fn scan_host(state: &AppState, scan_id: i64, host: &db::Host, sum: &mut Co
     let applied = apply_output(&state.db, scan_id, host.id, &out, &mut events).await;
     crate::notify::send_events(&state.db, &state.master_key, &host.name, &events).await;
     applied?;
+    let _ = db::update_scan_progress(&state.db, scan_id, sum.total, sum.ga, sum.disk, sum.found).await;
     if out.error.is_some() {
         anyhow::bail!("扫描中断，只收到 {} 台 VM 的结果", out.results.len());
     }
-    tracing::info!("Scan {} host {} complete: {} VMs", scan_id, host.name, out.results.len());
+
+    // QA 无法使用时（未安装/被禁用/超时），按配置自动串行执行只读磁盘检测
+    if disk_fallback {
+        let kh = Some(state.known_hosts_path.as_str());
+        let fallback_vmids: Vec<&str> = out
+            .results
+            .iter()
+            .filter(|r| r.status == "needs_disk_scan")
+            .map(|r| r.vmid.as_str())
+            .collect();
+        for vmid in fallback_vmids {
+            if db::scan_stopped(&state.db, scan_id).await? {
+                return Ok(false);
+            }
+            let lock = state.job_locks.get(host.id);
+            let _guard = lock.lock().await;
+            let disk_out = match deploy::run_disk_scan_opts(
+                &host.host,
+                host.port as u16,
+                &host.username,
+                &auth,
+                vmid,
+                kh,
+                true,
+                false,
+            )
+            .await
+            {
+                Ok(o) => o,
+                Err(e) => {
+                    tracing::warn!("Scan {} host {} VM {} disk fallback failed: {}", scan_id, host.name, vmid, e);
+                    continue;
+                }
+            };
+            let parsed = parse_output(&disk_out)
+                .ok()
+                .and_then(|o| o.results.into_iter().find(|r| r.vmid == vmid));
+            let Some(res) = parsed else {
+                tracing::warn!("Scan {} host {} VM {} disk fallback returned no result", scan_id, host.name, vmid);
+                continue;
+            };
+            if res.status == "error" {
+                tracing::warn!("Scan {} host {} VM {} disk fallback error: {}", scan_id, host.name, vmid, res.evidence);
+                continue;
+            }
+            sum.disk += 1;
+            if res.status == "detected" {
+                sum.found += 1;
+            }
+            match apply_result(&state.db, scan_id, host.id, &res).await {
+                Ok((_, disk_events)) => {
+                    if !disk_events.is_empty() {
+                        crate::notify::send_events(&state.db, &state.master_key, &host.name, &disk_events).await;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("Scan {} host {} VM {} disk fallback save failed: {}", scan_id, host.name, vmid, e);
+                }
+            }
+            let _ = db::update_scan_progress(&state.db, scan_id, sum.total, sum.ga, sum.disk, sum.found).await;
+        }
+    }
+
+    tracing::info!("Scan {} host {} complete: {} VMs (disk_fallback={})", scan_id, host.name, out.results.len(), disk_fallback);
     Ok(true)
 }
 
@@ -228,7 +314,7 @@ async fn run_script(state: &AppState, scan_id: i64, host: &db::Host, auth: &depl
     // VM 总数，用于显示进度
     let vms: i64 = deploy::ssh_exec_kh_tolerant(addr, port, user, auth, "qm list | awk 'NR>1' | wc -l", kh).await
         .ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
-    let _ = db::update_scan_progress(&state.db, scan_id, sum.total + vms, sum.ga, sum.found).await;
+    let _ = db::update_scan_progress(&state.db, scan_id, sum.total + vms, sum.ga, sum.disk, sum.found).await;
 
     // 脚本每处理完一台 VM 把「已处理数 已发现数」写入进度文件
     let progress_file = format!("/run/chicken-progress-{}", scan_id);
@@ -256,7 +342,7 @@ async fn run_script(state: &AppState, scan_id: i64, host: &db::Host, auth: &depl
             if let Ok(text) = deploy::ssh_exec_kh_tolerant(addr, port, user, auth, &read_progress, kh).await {
                 let n: Vec<i64> = text.split_whitespace().filter_map(|s| s.parse().ok()).collect();
                 if let [done, found] = n[..] {
-                    let _ = db::update_scan_progress(&state.db, scan_id, sum.total + vms, sum.ga + done, sum.found + found).await;
+                    let _ = db::update_scan_progress(&state.db, scan_id, sum.total + vms, sum.ga + done, sum.disk, sum.found + found).await;
                 }
             }
         }

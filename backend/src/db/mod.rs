@@ -179,6 +179,7 @@ pub struct Schedule {
     pub host_id: Option<i64>,
     pub cron_expr: String,
     pub enabled: bool,
+    pub disk_fallback: bool,
     pub last_run: Option<NaiveDateTime>,
     pub next_run: Option<NaiveDateTime>,
     pub created_at: Option<NaiveDateTime>,
@@ -329,9 +330,9 @@ pub async fn scan_stopped(pool: &SqlitePool, id: i64) -> anyhow::Result<bool> {
 }
 
 /// 用户已停止的扫描保持「已停止」
-pub async fn complete_scan(pool: &SqlitePool, id: i64, total: i64, ga: i64, found: i64, error: Option<&str>) -> anyhow::Result<()> {
-    sqlx::query("UPDATE scans SET status='completed', total_vms=?, ga_count=?, found_count=?, error=?, completed_at=CURRENT_TIMESTAMP WHERE id=? AND status='running'")
-        .bind(total).bind(ga).bind(found).bind(error).bind(id).execute(pool).await?;
+pub async fn complete_scan(pool: &SqlitePool, id: i64, total: i64, ga: i64, disk: i64, found: i64, error: Option<&str>) -> anyhow::Result<()> {
+    sqlx::query("UPDATE scans SET status='completed', total_vms=?, ga_count=?, disk_count=?, found_count=?, error=?, completed_at=CURRENT_TIMESTAMP WHERE id=? AND status='running'")
+        .bind(total).bind(ga).bind(disk).bind(found).bind(error).bind(id).execute(pool).await?;
     Ok(())
 }
 
@@ -341,9 +342,9 @@ pub async fn fail_scan(pool: &SqlitePool, id: i64, error: &str) -> anyhow::Resul
     Ok(())
 }
 
-pub async fn update_scan_progress(pool: &SqlitePool, id: i64, total: i64, ga: i64, found: i64) -> anyhow::Result<()> {
-    sqlx::query("UPDATE scans SET total_vms=?, ga_count=?, found_count=? WHERE id=?")
-        .bind(total).bind(ga).bind(found).bind(id).execute(pool).await?;
+pub async fn update_scan_progress(pool: &SqlitePool, id: i64, total: i64, ga: i64, disk: i64, found: i64) -> anyhow::Result<()> {
+    sqlx::query("UPDATE scans SET total_vms=?, ga_count=?, disk_count=?, found_count=? WHERE id=?")
+        .bind(total).bind(ga).bind(disk).bind(found).bind(id).execute(pool).await?;
     Ok(())
 }
 
@@ -488,21 +489,23 @@ pub async fn create_schedule(
     host_id: Option<i64>,
     cron_expr: &str,
     next_run: NaiveDateTime,
+    disk_fallback: bool,
 ) -> anyhow::Result<Schedule> {
-    let id = sqlx::query("INSERT INTO schedules (host_id, cron_expr, enabled, next_run) VALUES (?, ?, 1, ?)")
-        .bind(host_id).bind(cron_expr).bind(next_run)
+    let id = sqlx::query("INSERT INTO schedules (host_id, cron_expr, enabled, disk_fallback, next_run) VALUES (?, ?, 1, ?, ?)")
+        .bind(host_id).bind(cron_expr).bind(disk_fallback).bind(next_run)
         .execute(pool).await?.last_insert_rowid();
     Ok(sqlx::query_as::<_, Schedule>("SELECT * FROM schedules WHERE id = ?").bind(id).fetch_one(pool).await?)
 }
 
-pub async fn set_schedule_enabled(
+pub async fn update_schedule(
     pool: &SqlitePool,
     id: i64,
     enabled: bool,
+    disk_fallback: bool,
     next_run: Option<NaiveDateTime>,
 ) -> anyhow::Result<Option<Schedule>> {
-    let n = sqlx::query("UPDATE schedules SET enabled = ?, next_run = ? WHERE id = ?")
-        .bind(enabled).bind(next_run).bind(id)
+    let n = sqlx::query("UPDATE schedules SET enabled = ?, disk_fallback = ?, next_run = ? WHERE id = ?")
+        .bind(enabled).bind(disk_fallback).bind(next_run).bind(id)
         .execute(pool).await?.rows_affected();
     if n == 0 {
         return Ok(None);

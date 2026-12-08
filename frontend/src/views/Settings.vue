@@ -6,6 +6,7 @@ import { registerPasskey, isWebAuthnSupported, passkeyUnavailableReason } from '
 import axios from 'axios'
 import { generateQrDataUrl } from '../qr'
 import { formatTime } from '../time'
+import { hasMinRole, clearCurrentUser } from '../auth'
 import AppleSelect from '../components/AppleSelect.vue'
 
 const notifyLevelOptions = [
@@ -326,7 +327,10 @@ async function doDisableTotp() {
 }
 
 function logout() {
-  axios.post('/api/auth/logout').finally(() => router.push('/login'))
+  axios.post('/api/auth/logout').finally(() => {
+    clearCurrentUser()
+    router.push('/login')
+  })
 }
 
 // Passkey
@@ -464,20 +468,24 @@ async function deletePasskey() {
     </div>
 
     <!-- Version Card -->
-        <div class="card" style="margin-bottom: 16px;">
+    <div v-if="hasMinRole('super_admin')" class="card" style="margin-bottom: 16px;">
       <h3 style="margin: 0 0 12px; font-size: 16px;">平台设置</h3>
-      <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
-        <label style="font-size: 14px; color: var(--text-secondary);">节点可达的平台地址（platform_public_url）</label>
-        <input class="form-input" v-model="platformUrl" placeholder="https://panel.example.com" style="width: 320px;" />
-        <button class="btn btn-primary" @click="savePlatformUrl">保存</button>
+      <div class="platform-setting-block">
+        <label class="form-label">节点可达的平台地址（platform_public_url）</label>
+        <div class="toolbar-row">
+          <input class="form-input" v-model="platformUrl" placeholder="https://panel.example.com" style="width: 340px; max-width: 100%;" />
+          <button class="btn btn-primary" @click="savePlatformUrl">保存</button>
+        </div>
+        <p style="font-size: 13px; color: var(--text-secondary); margin-top: 6px;">
+          下发 vmqos 配置前必填；节点将通过该地址拉取快照与上报限速事件。
+        </p>
       </div>
-      <p style="font-size: 13px; color: var(--text-secondary); margin-top: 8px;">
-        下发 vmqos 配置前必填；节点将通过该地址拉取快照与上报限速事件。
-      </p>
-      <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 12px;">
-        <label style="font-size: 14px; color: var(--text-secondary);">GitHub 镜像 token（vmqos 为私有仓库时，节点经平台代理下载）</label>
-        <input class="form-input" type="password" v-model="mirrorToken" placeholder="ghp_...（不修改请留 ***）" style="width: 320px;" />
-        <button class="btn btn-secondary" @click="saveMirrorToken">保存</button>
+      <div class="platform-setting-block" style="margin-top: 14px;">
+        <label class="form-label">GitHub 镜像 token（vmqos 为私有仓库时，节点经平台代理下载）</label>
+        <div class="toolbar-row">
+          <input class="form-input" type="password" v-model="mirrorToken" placeholder="ghp_...（不修改请留 ***）" style="width: 340px; max-width: 100%;" />
+          <button class="btn btn-secondary" @click="saveMirrorToken">保存</button>
+        </div>
       </div>
     </div>
 
@@ -487,7 +495,7 @@ async function deletePasskey() {
       </div>
       <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px;">
         <div>
-          <div style="font-size: 28px; font-weight: 700;">PVE Advanced Tools <span style="color: var(--accent);">v{{ currentVersion }}</span></div>
+          <div class="about-version-title">PVE Advanced Tools <span style="color: var(--accent);">v{{ currentVersion }}</span></div>
           <div v-if="updateInfo?.update_available" style="margin-top: 8px;">
             <span class="badge badge-detected" style="font-size: 13px;">
               <span class="badge-dot"></span>
@@ -501,12 +509,12 @@ async function deletePasskey() {
             {{ checkError }}
           </div>
         </div>
-        <div style="display: flex; gap: 12px;">
+        <div class="page-actions">
           <button class="btn btn-secondary" @click="checkUpdate" :disabled="checkingUpdate">
             {{ checkingUpdate ? '检查中...' : '检查更新' }}
           </button>
           <button class="btn btn-secondary" @click="loadChangelog">更新日志</button>
-          <button v-if="updateInfo?.update_available" class="btn btn-primary" @click="doUpdate" :disabled="updating">
+          <button v-if="updateInfo?.update_available && hasMinRole('super_admin')" class="btn btn-primary" @click="doUpdate" :disabled="updating">
             {{ updating ? '更新中...' : '立即更新' }}
           </button>
         </div>
@@ -553,9 +561,9 @@ async function deletePasskey() {
     </div>
 
     <!-- Notification Section -->
-    <div v-if="tab === 'notify'" style="display: flex; justify-content: space-between; align-items: center; margin: 28px 0 16px;">
+    <div v-if="tab === 'notify'" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin: 20px 0 16px;">
       <h2 style="font-size: 20px; font-weight: 600;">通知设置</h2>
-      <div style="display: flex; gap: 12px;">
+      <div class="page-actions">
         <button class="btn btn-secondary" @click="testNotifications" :disabled="testing">
           {{ testing ? '发送中...' : '测试通知' }}
         </button>
@@ -569,23 +577,26 @@ async function deletePasskey() {
       </div>
       <div v-else-if="notifications.length === 0" class="empty-state">
         <p>还没有配置通知</p>
-        <div style="display: flex; gap: 12px; justify-content: center; margin-top: 16px;">
+        <div style="display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; margin-top: 16px;">
           <button class="btn btn-primary" @click="openAdd('telegram')">添加 Telegram</button>
           <button class="btn btn-primary" @click="openAdd('wecom')">添加企业微信</button>
         </div>
       </div>
-      <div v-else class="table-container">
-        <table>
+      <div v-else class="table-container m-card-wrap">
+        <table class="m-card-table">
           <thead>
             <tr><th>类型</th><th>状态</th><th>通知级别</th><th>配置</th><th style="text-align: right;">操作</th></tr>
           </thead>
           <tbody>
             <tr v-for="n in notifications" :key="n.id">
-              <td style="font-weight: 600;">{{ n.type === 'telegram' ? '📱 Telegram' : '💬 企业微信' }}</td>
-              <td><span :class="['badge', n.enabled ? 'badge-online' : 'badge-offline']">{{ n.enabled ? '已启用' : '已禁用' }}</span></td>
-              <td>{{ levelLabel(n.notify_level) }}</td>
-              <td style="font-size: 13px; color: var(--text-secondary); max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{{ n.config }}</td>
-              <td style="text-align: right;"><button class="btn btn-sm btn-secondary" @click="openEdit(n)">编辑</button></td>
+              <td class="m-card-title" style="font-weight: 600;">
+                <span>{{ n.type === 'telegram' ? '📱 Telegram' : '💬 企业微信' }}</span>
+                <span :class="['badge', n.enabled ? 'badge-online' : 'badge-offline']" class="m-only-badge">{{ n.enabled ? '已启用' : '已禁用' }}</span>
+              </td>
+              <td class="m-card-hide" data-label="状态"><span :class="['badge', n.enabled ? 'badge-online' : 'badge-offline']">{{ n.enabled ? '已启用' : '已禁用' }}</span></td>
+              <td data-label="通知级别">{{ levelLabel(n.notify_level) }}</td>
+              <td class="m-card-block" data-label="配置" style="font-size: 13px; color: var(--text-secondary); max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{{ n.config }}</td>
+              <td class="m-card-actions" style="text-align: right;"><div><button class="btn btn-sm btn-secondary" @click="openEdit(n)">编辑</button></div></td>
             </tr>
           </tbody>
         </table>
@@ -677,7 +688,7 @@ async function deletePasskey() {
               <label class="form-label">密码</label>
               <input class="form-input" type="password" v-model="totpPassword" placeholder="请输入登录密码" @keyup.enter="doResetTotpStep1" />
             </div>
-            <div style="display: flex; gap: 12px; justify-content: flex-end;">
+            <div style="display: flex; gap: 10px; justify-content: flex-end; flex-wrap: wrap;">
               <button class="btn btn-danger" @click="doDisableTotp" :disabled="totpLoading">禁用 TOTP</button>
               <button class="btn btn-primary" @click="doResetTotpStep1" :disabled="totpLoading">
                 {{ totpLoading ? '验证中...' : '绑定新的验证器' }}
@@ -772,4 +783,15 @@ async function deletePasskey() {
 }
 .settings-item-title { font-size: 14px; font-weight: 600; }
 .settings-item-desc { font-size: 12px; color: var(--text-secondary); margin-top: 2px; }
+.about-version-title { font-size: 28px; font-weight: 700; line-height: 1.25; }
+
+@media (max-width: 768px) {
+  .about-version-title {
+    font-size: 21px;
+  }
+  .changelog-header {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+}
 </style>

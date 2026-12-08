@@ -97,12 +97,12 @@ function policyLabel(p: string) {
 
 <template>
   <div>
-    <div class="page-header" style="display: flex; justify-content: space-between; align-items: flex-start;">
+    <div class="page-header" style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px;">
       <div>
         <h1 class="page-title">任务中心</h1>
         <p class="page-subtitle">主机任务下发与执行回采（同主机串行，支持检查点续跑与回滚）</p>
       </div>
-      <div style="display: flex; gap: 12px;">
+      <div class="page-actions">
         <AppleSelect
           style="width: 170px;"
           v-model="filterHost"
@@ -123,15 +123,15 @@ function policyLabel(p: string) {
       <span style="font-size: 14px;">{{ actionMsg.text }}</span>
     </div>
 
-    <div class="card">
+    <div class="card card-list-shell">
       <div v-if="loading" style="text-align: center; padding: 40px;">
         <div class="spinner" style="margin: 0 auto;"></div>
       </div>
       <div v-else-if="jobs.length === 0" class="empty-state">
         <p>暂无任务</p>
       </div>
-      <div v-else class="table-container">
-        <table>
+      <div v-else class="table-container m-card-wrap">
+        <table class="m-card-table">
           <thead>
             <tr>
               <th>ID</th>
@@ -147,18 +147,23 @@ function policyLabel(p: string) {
           </thead>
           <tbody>
             <tr v-for="j in jobs" :key="j.id">
-              <td style="font-weight: 600;">#{{ j.id }}</td>
-              <td>{{ hostMap[j.host_id] || `#${j.host_id}` }}</td>
-              <td><code style="font-size: 12px;">{{ j.kind }}</code></td>
-              <td>{{ j.seq }}</td>
-              <td><span :class="['badge', statusBadge(j.status)]">{{ statusLabel(j.status) }}</span></td>
-              <td style="font-size: 12px;">{{ policyLabel(j.failure_policy) }}</td>
-              <td style="font-size: 13px;">{{ j.created_by || '-' }}</td>
-              <td style="font-size: 13px; color: var(--text-secondary);">{{ formatTime(j.created_at) }}</td>
-              <td style="white-space: nowrap;">
-                <button class="btn btn-sm btn-secondary" @click="openDetail(j.id)">详情</button>
-                <button v-if="['failed','rolled_back','abandoned'].includes(j.status)"
-                  class="btn btn-sm btn-primary" style="margin-left: 6px;" @click="retryJob(j.id)">重跑</button>
+              <td class="m-card-title" style="font-weight: 600;">
+                <span>#{{ j.id }}</span>
+                <span :class="['badge', statusBadge(j.status)]" class="m-only-badge">{{ statusLabel(j.status) }}</span>
+              </td>
+              <td data-label="主机">{{ hostMap[j.host_id] || `#${j.host_id}` }}</td>
+              <td data-label="类型"><code style="font-size: 12px;">{{ j.kind }}</code></td>
+              <td data-label="序号">{{ j.seq }}</td>
+              <td class="m-card-hide" data-label="状态"><span :class="['badge', statusBadge(j.status)]">{{ statusLabel(j.status) }}</span></td>
+              <td data-label="失败策略" style="font-size: 12px;">{{ policyLabel(j.failure_policy) }}</td>
+              <td data-label="创建者" style="font-size: 13px;">{{ j.created_by || '-' }}</td>
+              <td data-label="创建时间" style="font-size: 13px; color: var(--text-secondary);">{{ formatTime(j.created_at) }}</td>
+              <td class="m-card-actions" style="white-space: nowrap;">
+                <div style="display: inline-flex; gap: 8px;">
+                  <button class="btn btn-sm btn-secondary" @click="openDetail(j.id)">详情</button>
+                  <button v-if="['failed','rolled_back','abandoned'].includes(j.status)"
+                    class="btn btn-sm btn-primary" @click="retryJob(j.id)">重跑</button>
+                </div>
               </td>
             </tr>
           </tbody>
@@ -181,7 +186,7 @@ function policyLabel(p: string) {
           </div>
           <div v-for="s in detail.steps" :key="s.id"
             style="padding: 10px 14px; border: 1px solid var(--border); border-radius: 10px; margin-bottom: 8px;">
-            <div style="display: flex; justify-content: space-between; align-items: center;">
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
               <div style="font-weight: 600; font-size: 14px;">{{ s.seq }}. {{ s.name }}</div>
               <span :class="['badge', statusBadge(s.status === 'rolled_back' ? 'rolled_back' : s.status)]">{{ stepStatusLabel(s.status) }}</span>
             </div>

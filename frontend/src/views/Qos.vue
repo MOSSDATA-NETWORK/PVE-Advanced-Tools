@@ -132,10 +132,10 @@ const purposeLabel: Record<string, string> = { snapshot: '快照', report: '上�
 
 <template>
   <div>
-    <div class="page-header" style="display: flex; justify-content: space-between; align-items: flex-start;">
+    <div class="page-header">
       <div>
-        <h1>带宽 QoS</h1>
-        <p class="subtitle">vmqos 动态限速：策略 → 快照 → 节点拉取。PVE 网卡限速为双向同值。</p>
+        <h1 class="page-title">带宽 QoS</h1>
+        <p class="page-subtitle">vmqos 动态限速：策略 → 快照 → 节点拉取。PVE 网卡限速为双向同值。</p>
       </div>
     </div>
 
@@ -143,42 +143,46 @@ const purposeLabel: Record<string, string> = { snapshot: '快照', report: '上�
 
     <!-- 节点状态 -->
     <div v-if="tab === 'nodes'" class="card">
-      <h3 style="margin-bottom: 12px;">节点状态（快照拉取推断，非 vmqos 主动心跳）</h3>
-      <table>
-        <thead><tr><th>节点</th><th>地址</th><th>状态</th><th>档位模板</th><th>最近快照</th><th>最近事件</th><th>操作</th></tr></thead>
-        <tbody>
-          <tr v-for="n in nodes" :key="n.host_id">
-            <td>{{ n.name }}</td>
-            <td>{{ n.host }}</td>
-            <td><span :class="'status-' + n.status">{{ statusLabel[n.status] || n.status }}</span></td>
-            <td>
-              <AppleSelect
-                size="sm"
-                style="min-width: 130px;"
-                :model-value="n.template_id"
-                :options="[{ value: null, label: '默认阶梯' }, ...templates.map(t => ({ value: t.id, label: t.name }))]"
-                @update:model-value="v => assignTemplate(n.host_id, v != null ? Number(v) : null)"
-              />
-            </td>
-            <td>{{ n.last_snapshot_at || '—' }}</td>
-            <td>{{ n.last_report_at || '—' }}</td>
-            <td style="white-space: nowrap;">
-              <button class="btn btn-sm btn-primary" @click="action(qosApi.install, n.host_id, '安装')">安装</button>
-              <button class="btn btn-sm btn-secondary" @click="action(qosApi.configApply, n.host_id, '配置下发')">下发配置</button>
-              <button class="btn btn-sm btn-secondary" @click="action(qosApi.status, n.host_id, '状态回采')">状态</button>
-              <button class="btn btn-sm btn-secondary" @click="tab = 'access'; showTokens(n.host_id)">Token</button>
-              <button class="btn btn-sm btn-secondary" @click="action(qosApi.uninstall, n.host_id, '卸载')">卸载</button>
-            </td>
-          </tr>
-          <tr v-if="!nodes.length"><td colspan="7" style="text-align: center; color: #888;">暂无 QoS 节点——先在下方「Token」签发接入凭据并安装</td></tr>
-        </tbody>
-      </table>
+      <h3 style="margin-bottom: 12px; font-size: 16px;">节点状态（快照拉取推断，非 vmqos 主动心跳）</h3>
+      <div class="table-container m-card-wrap">
+        <table class="m-card-table">
+          <thead><tr><th>节点</th><th>地址</th><th>状态</th><th>档位模板</th><th>最近快照</th><th>最近事件</th><th>操作</th></tr></thead>
+          <tbody>
+            <tr v-for="n in nodes" :key="n.host_id">
+              <td class="m-card-title" style="font-weight: 600;">{{ n.name }}</td>
+              <td data-label="地址">{{ n.host }}</td>
+              <td data-label="状态" style="white-space: nowrap;"><span :class="'status-' + n.status">{{ statusLabel[n.status] || n.status }}</span></td>
+              <td data-label="档位模板">
+                <AppleSelect
+                  size="sm"
+                  style="min-width: 130px; max-width: 180px;"
+                  :model-value="n.template_id"
+                  :options="[{ value: null, label: '默认阶梯' }, ...templates.map(t => ({ value: t.id, label: t.name }))]"
+                  @update:model-value="v => assignTemplate(n.host_id, v != null ? Number(v) : null)"
+                />
+              </td>
+              <td data-label="最近快照" style="white-space: nowrap;">{{ n.last_snapshot_at || '—' }}</td>
+              <td data-label="最近事件" style="white-space: nowrap;">{{ n.last_report_at || '—' }}</td>
+              <td class="m-card-actions" style="white-space: nowrap;">
+                <div style="display: inline-flex; gap: 6px; flex-wrap: wrap;">
+                  <button class="btn btn-sm btn-primary" @click="action(qosApi.install, n.host_id, '安装')">安装</button>
+                  <button class="btn btn-sm btn-secondary" @click="action(qosApi.configApply, n.host_id, '配置下发')">下发配置</button>
+                  <button class="btn btn-sm btn-secondary" @click="action(qosApi.status, n.host_id, '状态回采')">状态</button>
+                  <button class="btn btn-sm btn-secondary" @click="tab = 'access'; showTokens(n.host_id)">Token</button>
+                  <button class="btn btn-sm btn-danger" @click="action(qosApi.uninstall, n.host_id, '卸载')">卸载</button>
+                </div>
+              </td>
+            </tr>
+            <tr v-if="!nodes.length" class="m-card-empty"><td colspan="7" style="text-align: center; color: #888;">暂无 QoS 节点——先在下方「Token」签发接入凭据并安装</td></tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <!-- 带宽策略 -->
     <div v-if="tab === 'policies'" class="card">
-      <h3 style="margin-bottom: 12px;">VM 带宽策略（initial_mbps 为基础速率，0 = 保留记录但跳过限速；国内/国际为双数据来源，国内优先合并）</h3>
-      <div style="display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap;">
+      <h3 style="margin-bottom: 12px; font-size: 16px;">VM 带宽策略（initial_mbps 为基础速率，0 = 保留记录但跳过限速；国内/国际为双数据来源，国内优先合并）</h3>
+      <div class="toolbar-row" style="margin-bottom: 12px;">
         <AppleSelect
           v-model="newPolicy.host_id"
           :options="[{ value: null, label: '选择主机' }, ...hosts.map(h => ({ value: h.id, label: h.name }))]"
@@ -194,55 +198,61 @@ const purposeLabel: Record<string, string> = { snapshot: '快照', report: '上�
         <input v-if="newPolicy.origin === 'domestic'" class="form-input" type="number" v-model.number="newPolicy.net2_mbps" placeholder="net2 专线 Mbps（可选）" style="width: 170px;" />
         <button class="btn btn-primary" @click="savePolicy">保存策略</button>
       </div>
-      <table>
-        <thead><tr><th>主机</th><th>VMID</th><th>来源</th><th>基础速率</th><th>net2 专线</th><th>状态</th><th>操作</th></tr></thead>
-        <tbody>
-          <tr v-for="p in policies" :key="p.id">
-            <td>{{ hostMap[p.host_id] || p.host_id }}</td>
-            <td>{{ p.vmid }}</td>
-            <td>{{ p.origin === 'domestic' ? '国内' : '国际' }}</td>
-            <td>{{ p.initial_mbps }} Mbps</td>
-            <td>{{ p.net2_mbps ? p.net2_mbps + ' Mbps' : '—' }}</td>
-            <td>{{ p.enabled ? '启用' : '停用' }}</td>
-            <td>
-              <button class="btn btn-sm btn-secondary" @click="qosApi.togglePolicy(p.id).then(loadAll)">{{ p.enabled ? '停用' : '启用' }}</button>
-              <button class="btn btn-sm btn-secondary" @click="qosApi.delPolicy(p.id).then(loadAll)">删除</button>
-            </td>
-          </tr>
-          <tr v-if="!policies.length"><td colspan="7" style="text-align: center; color: #888;">暂无策略</td></tr>
-        </tbody>
-      </table>
+      <div class="table-container m-card-wrap">
+        <table class="m-card-table">
+          <thead><tr><th>主机</th><th>VMID</th><th>来源</th><th>基础速率</th><th>net2 专线</th><th>状态</th><th>操作</th></tr></thead>
+          <tbody>
+            <tr v-for="p in policies" :key="p.id">
+              <td class="m-card-title"><span>{{ hostMap[p.host_id] || p.host_id }}<span class="m-only-inline"> · VM {{ p.vmid }}</span></span></td>
+              <td data-label="VMID">{{ p.vmid }}</td>
+              <td data-label="来源">{{ p.origin === 'domestic' ? '国内' : '国际' }}</td>
+              <td data-label="基础速率" style="white-space: nowrap;">{{ p.initial_mbps }} Mbps</td>
+              <td data-label="net2 专线" style="white-space: nowrap;">{{ p.net2_mbps ? p.net2_mbps + ' Mbps' : '—' }}</td>
+              <td data-label="状态">{{ p.enabled ? '启用' : '停用' }}</td>
+              <td class="m-card-actions" style="white-space: nowrap;">
+                <div style="display: inline-flex; gap: 6px;">
+                  <button class="btn btn-sm btn-secondary" @click="qosApi.togglePolicy(p.id).then(loadAll)">{{ p.enabled ? '停用' : '启用' }}</button>
+                  <button class="btn btn-sm btn-danger" @click="qosApi.delPolicy(p.id).then(loadAll)">删除</button>
+                </div>
+              </td>
+            </tr>
+            <tr v-if="!policies.length" class="m-card-empty"><td colspan="7" style="text-align: center; color: #888;">暂无策略</td></tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <!-- 档位模板 -->
     <div v-if="tab === 'templates'" class="card">
-      <h3 style="margin-bottom: 8px;">阶梯档位模板（节点级生效：vmqos 档位配置为节点全局，切换模板后需「下发配置」）</h3>
-      <p style="color: #888; margin-bottom: 12px;">使用率持续超阈值 → 升档压缩速率；limits 为各档位相对基础速率的比例。</p>
+      <h3 style="margin-bottom: 8px; font-size: 16px;">阶梯档位模板（节点级生效：vmqos 档位配置为节点全局，切换模板后需「下发配置」）</h3>
+      <p style="color: #888; font-size: 13px; margin-bottom: 12px;">使用率持续超阈值 → 升档压缩速率；limits 为各档位相对基础速率的比例。</p>
       <button class="btn btn-primary" style="margin-bottom: 12px;" @click="showTemplateForm = !showTemplateForm">新建模板</button>
       <div v-if="showTemplateForm" style="margin-bottom: 12px;">
-        <input class="form-input" v-model="newTemplate.name" placeholder="模板名" style="width: 200px; margin-bottom: 8px;" />
+        <input class="form-input" v-model="newTemplate.name" placeholder="模板名" style="max-width: 100%; width: 240px; margin-bottom: 8px;" />
         <textarea class="form-input" v-model="newTemplate.config" rows="8"
           placeholder='{"high_usage_ratio":0.8,"limits":{"0":1.0,"1":0.85,"2":0.7},"raise_rules":[{"stage":1,"seconds":600}],"stage_cap":6}'></textarea>
         <button class="btn btn-primary" style="margin-top: 8px;" @click="createTemplate">校验并创建</button>
       </div>
-      <table>
-        <thead><tr><th>名称</th><th>档位</th><th>阈值</th><th>来源</th><th>操作</th></tr></thead>
-        <tbody>
-          <tr v-for="t in templates" :key="t.id">
-            <td>{{ t.name }}</td>
-            <td style="font-size: 12px;">{{ Object.entries(t.config?.limits || {}).map(([k, v]) => `${k}:${v}`).join(' ') }}</td>
-            <td>{{ t.config?.high_usage_ratio }}</td>
-            <td>{{ t.builtin ? '内置' : '自定义' }}</td>
-            <td><button v-if="!t.builtin" class="btn btn-sm btn-secondary" @click="qosApi.delTemplate(t.id).then(loadAll)">删除</button></td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="table-container m-card-wrap">
+        <table class="m-card-table">
+          <thead><tr><th>名称</th><th>档位</th><th>阈值</th><th>来源</th><th>操作</th></tr></thead>
+          <tbody>
+            <tr v-for="t in templates" :key="t.id">
+              <td class="m-card-title" style="white-space: nowrap;">{{ t.name }}</td>
+              <td class="m-card-block" data-label="档位" style="font-size: 12px;">{{ Object.entries(t.config?.limits || {}).map(([k, v]) => `${k}:${v}`).join(' ') }}</td>
+              <td data-label="阈值">{{ t.config?.high_usage_ratio }}</td>
+              <td data-label="来源">{{ t.builtin ? '内置' : '自定义' }}</td>
+              <td class="m-card-actions" :class="{ 'm-card-hide': t.builtin }"><div><button v-if="!t.builtin" class="btn btn-sm btn-danger" @click="qosApi.delTemplate(t.id).then(loadAll)">删除</button></div></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <!-- 限速事件流 -->
     <div v-if="tab === 'events'" class="card">
-      <h3 style="margin-bottom: 12px;">限速事件流（vmqos 上报；同内容 2 分钟内去重）</h3>
-      <div style="display: flex; gap: 8px; margin-bottom: 12px;">
+      <h3 style="margin-bottom: 12px; font-size: 16px;">限速事件流（vmqos 上报；同内容 2 分钟内去重）</h3>
+      <div class="toolbar-row" style="margin-bottom: 12px;">
         <AppleSelect
           v-model="eventFilter.host_id"
           :options="[{ value: null, label: '全部主机' }, ...hosts.map(h => ({ value: h.id, label: h.name }))]"
@@ -251,30 +261,32 @@ const purposeLabel: Record<string, string> = { snapshot: '快照', report: '上�
         <input class="form-input" v-model="eventFilter.vmid" placeholder="VMID" style="width: 100px;" />
         <button class="btn btn-primary" @click="loadEvents">查询</button>
       </div>
-      <table>
-        <thead><tr><th>时间</th><th>主机</th><th>VMID</th><th>来源</th><th>档位</th><th>限速值</th></tr></thead>
-        <tbody>
-          <tr v-for="e in events" :key="e.id">
-            <td>{{ e.reported_at }}</td>
-            <td>{{ e.host }}</td>
-            <td>{{ e.vmid }}</td>
-            <td>{{ e.origin === 'domestic' ? '国内' : '国际' }}</td>
-            <td>{{ e.stage === 0 ? '恢复（0 档）' : e.stage }}</td>
-            <td>{{ e.limit_mbps != null ? e.limit_mbps + ' Mbps' : '—' }}</td>
-          </tr>
-          <tr v-if="!events.length"><td colspan="6" style="text-align: center; color: #888;">暂无事件</td></tr>
-        </tbody>
-      </table>
+      <div class="table-container m-card-wrap">
+        <table class="m-card-table">
+          <thead><tr><th>时间</th><th>主机</th><th>VMID</th><th>来源</th><th>档位</th><th>限速值</th></tr></thead>
+          <tbody>
+            <tr v-for="e in events" :key="e.id">
+              <td class="m-card-title" style="white-space: nowrap;">{{ e.reported_at }}</td>
+              <td data-label="主机">{{ e.host }}</td>
+              <td data-label="VMID">{{ e.vmid }}</td>
+              <td data-label="来源">{{ e.origin === 'domestic' ? '国内' : '国际' }}</td>
+              <td data-label="档位" style="white-space: nowrap;">{{ e.stage === 0 ? '恢复（0 档）' : e.stage }}</td>
+              <td data-label="限速值" style="white-space: nowrap;">{{ e.limit_mbps != null ? e.limit_mbps + ' Mbps' : '—' }}</td>
+            </tr>
+            <tr v-if="!events.length" class="m-card-empty"><td colspan="6" style="text-align: center; color: #888;">暂无事件</td></tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <!-- 快照 API 接入 -->
     <div v-if="tab === 'access'" class="card">
-      <h3 style="margin-bottom: 8px;">快照 API 接入（vmqos 节点凭据签发与轮换）</h3>
-      <p style="color: #888; margin-bottom: 12px;">
+      <h3 style="margin-bottom: 8px; font-size: 16px;">快照 API 接入（vmqos 节点凭据签发与轮换）</h3>
+      <p style="color: #888; font-size: 13px; margin-bottom: 12px; word-break: break-word;">
         节点 vmqos 配置中的接入地址：<code>平台地址/api/v1/vmqos/snapshot</code>（快照）、<code>平台地址/api/v1/vmqos/qos</code>（上报）。
         轮换采用重叠期：新 token 签发后旧 token 仍可用，「下发配置」成功后旧 token 自动撤销。
       </p>
-      <div style="margin-bottom: 12px;">
+      <div class="toolbar-row" style="margin-bottom: 12px;">
         <AppleSelect
           style="width: 240px;"
           :model-value="tokenPanel?.host_id ?? null"
@@ -285,20 +297,22 @@ const purposeLabel: Record<string, string> = { snapshot: '快照', report: '上�
       </div>
 
       <div v-if="tokenPanel">
-        <h4>接入 Token — {{ hostMap[tokenPanel.host_id] }}</h4>
-        <table>
-          <thead><tr><th>用途</th><th>状态</th><th>签发时间</th><th>最近使用</th></tr></thead>
-          <tbody>
-            <tr v-for="t in tokenPanel.tokens" :key="t.id">
-              <td>{{ purposeLabel[t.purpose] || t.purpose }}</td>
-              <td>{{ t.status === 'active' ? '生效' : '轮换中（下次配置下发后撤销）' }}</td>
-              <td>{{ t.created_at }}</td>
-              <td>{{ t.last_used_at || '—' }}</td>
-            </tr>
-            <tr v-if="!tokenPanel.tokens.length"><td colspan="4" style="text-align: center; color: #888;">尚未签发</td></tr>
-          </tbody>
-        </table>
-        <div style="margin-top: 8px;">
+        <h4 style="margin-bottom: 8px;">接入 Token — {{ hostMap[tokenPanel.host_id] }}</h4>
+        <div class="table-container m-card-wrap">
+          <table class="m-card-table">
+            <thead><tr><th>用途</th><th>状态</th><th>签发时间</th><th>最近使用</th></tr></thead>
+            <tbody>
+              <tr v-for="t in tokenPanel.tokens" :key="t.id">
+                <td class="m-card-title">{{ purposeLabel[t.purpose] || t.purpose }}</td>
+                <td data-label="状态">{{ t.status === 'active' ? '生效' : '轮换中（下次配置下发后撤销）' }}</td>
+                <td data-label="签发时间" style="white-space: nowrap;">{{ t.created_at }}</td>
+                <td data-label="最近使用" style="white-space: nowrap;">{{ t.last_used_at || '—' }}</td>
+              </tr>
+              <tr v-if="!tokenPanel.tokens.length" class="m-card-empty"><td colspan="4" style="text-align: center; color: #888;">尚未签发</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px;">
           <button class="btn btn-sm btn-secondary" @click="issueToken(tokenPanel.host_id, 'snapshot')">签发/轮换快照 token</button>
           <button class="btn btn-sm btn-secondary" @click="issueToken(tokenPanel.host_id, 'report')">签发/轮换上报 token</button>
           <button class="btn btn-sm btn-secondary" @click="issueToken(tokenPanel.host_id, 'intl')">签发/轮换国际站 token</button>

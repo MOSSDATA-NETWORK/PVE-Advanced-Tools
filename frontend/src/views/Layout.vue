@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { useRoute, useRouter } from 'vue-router'
-import { computed, ref, onMounted, watch } from 'vue'
+import { computed, ref, onMounted, onBeforeUnmount, watch } from 'vue'
 import { versionApi } from '../api'
+import { currentUser, hasMinRole } from '../auth'
 
 const route = useRoute()
 const router = useRouter()
@@ -10,7 +11,7 @@ const updateAvailable = ref(false)
 const latestVersion = ref('')
 const sidebarOpen = ref(false)
 
-interface SubItem { label: string; path: string }
+interface SubItem { label: string; path: string; minRole?: 'operator' | 'admin' | 'super_admin' }
 interface NavGroup { name: string; label: string; icon: string; path?: string; children?: SubItem[] }
 
 // 菜单结构对齐大纲：一级功能域 + 二级子项；二级项指向页面内分区（hash 锚点或 ?tab=）
@@ -80,12 +81,19 @@ const navGroups: NavGroup[] = [
     name: 'settings', label: '系统设置', icon: 'settings',
     children: [
       { label: '账户与安全', path: '/settings?tab=account' },
-      { label: '通知渠道', path: '/settings?tab=notify' },
+      { label: '团队管理', path: '/team', minRole: 'admin' },
+      { label: '通知渠道', path: '/settings?tab=notify', minRole: 'admin' },
       { label: '审计日志', path: '/audit' },
       { label: '关于与更新', path: '/settings?tab=about' },
     ],
   },
 ]
+
+const visibleNavGroups = computed(() =>
+  navGroups.map(g => g.children
+    ? { ...g, children: g.children.filter(sub => !sub.minRole || hasMinRole(sub.minRole)) }
+    : g)
+)
 
 // 当前路由归属的一级组
 const activeGroup = computed(() => {
@@ -96,7 +104,7 @@ const activeGroup = computed(() => {
   for (const g of navGroups) {
     if (g.children && p.startsWith('/' + g.name)) return g.name
   }
-  if (p.startsWith('/audit')) return 'settings'
+  if (p.startsWith('/audit') || p.startsWith('/team')) return 'settings'
   return ''
 })
 
@@ -131,9 +139,22 @@ async function checkVersion() {
 
 onMounted(checkVersion)
 
+watch(() => route.fullPath, () => {
+  sidebarOpen.value = false
+})
+
 watch(() => route.path, () => {
   sidebarOpen.value = false
   checkVersion()
+})
+
+// iOS 抽屉打开时锁定背景滚动，避免穿透滑动
+watch(sidebarOpen, (open) => {
+  document.body.style.overflow = open ? 'hidden' : ''
+})
+
+onBeforeUnmount(() => {
+  document.body.style.overflow = ''
 })
 
 function toggleSidebar() {
@@ -155,14 +176,17 @@ function goToSettings() {
 <template>
   <!-- Mobile Header -->
   <header class="mobile-header">
-    <button class="hamburger" @click="toggleSidebar">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="24" height="24">
+    <button class="hamburger" aria-label="打开菜单" @click="toggleSidebar">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="22" height="22">
         <line x1="3" y1="6" x2="21" y2="6"/>
         <line x1="3" y1="12" x2="21" y2="12"/>
         <line x1="3" y1="18" x2="21" y2="18"/>
       </svg>
     </button>
     <span class="mobile-title">{{ pageTitle }}</span>
+    <button v-if="currentUser" type="button" class="mobile-user-chip" @click="navigate('/settings?tab=account')">
+      <span>{{ currentUser.username }}</span>
+    </button>
   </header>
 
   <!-- Sidebar Overlay -->
@@ -175,10 +199,13 @@ function goToSettings() {
           <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
           <path d="M9 12l2 2 4-4"/>
         </svg>
-        PVE Advanced Tools
+        <span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">PVE Advanced Tools</span>
+        <button type="button" class="sidebar-close-btn" aria-label="关闭菜单" @click="sidebarOpen = false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
       </div>
       <nav class="sidebar-nav">
-        <template v-for="group in navGroups" :key="group.name">
+        <template v-for="group in visibleNavGroups" :key="group.name">
           <!-- 无子项的一级项（总览） -->
           <div
             v-if="!group.children"
@@ -222,7 +249,11 @@ function goToSettings() {
         </template>
       </nav>
       <div class="sidebar-footer">
-        <div v-if="updateAvailable" class="update-banner" @click="goToSettings">
+        <div v-if="currentUser" class="user-pill" @click="navigate('/settings?tab=account')" title="账户与安全">
+          <div style="font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{{ currentUser.username }}</div>
+          <span class="user-role-tag">{{ currentUser.role_label }}</span>
+        </div>
+        <div v-if="updateAvailable && hasMinRole('super_admin')" class="update-banner" @click="goToSettings">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
           <span>新版本 v{{ latestVersion }} 可用</span>
         </div>
@@ -238,6 +269,33 @@ function goToSettings() {
 <style scoped>
 .sidebar-footer {
   padding: 12px;
+}
+
+.user-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.035);
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.user-pill:hover {
+  background: rgba(0, 0, 0, 0.06);
+}
+
+.user-role-tag {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  background: rgba(0, 122, 255, 0.1);
+  padding: 2px 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
 }
 
 .update-banner {
@@ -295,5 +353,56 @@ function goToSettings() {
 .nav-subitem.active {
   color: var(--accent, #007aff);
   font-weight: 500;
+}
+
+.mobile-user-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 110px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.04);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  font-family: var(--font);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.mobile-user-chip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-close-btn {
+  display: none;
+  background: rgba(0, 0, 0, 0.05);
+  border: none;
+  border-radius: 8px;
+  width: 32px;
+  height: 32px;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+@media (max-width: 768px) {
+  .sidebar-close-btn {
+    display: inline-flex;
+  }
+  .nav-subitem {
+    min-height: 40px;
+    display: flex;
+    align-items: center;
+    font-size: 14px;
+    padding: 8px 12px 8px 38px;
+  }
+  .user-pill {
+    min-height: 44px;
+  }
 }
 </style>

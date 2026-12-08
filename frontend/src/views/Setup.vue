@@ -130,11 +130,12 @@ function finish() {
 
 <style scoped>
 .setup-page {
-  min-height: 100vh;
+  min-height: 100dvh;
   display: flex;
   align-items: center;
   justify-content: center;
   background: var(--bg);
+  padding: max(20px, env(safe-area-inset-top, 0px)) max(16px, env(safe-area-inset-right, 0px)) max(20px, env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px));
 }
 .setup-card {
   background: var(--bg-secondary);
@@ -143,6 +144,18 @@ function finish() {
   padding: 40px;
   width: 100%;
   max-width: 420px;
+}
+@media (max-width: 768px) {
+  .setup-card {
+    padding: 28px 20px;
+    border-radius: 18px;
+  }
+  .setup-title {
+    font-size: 21px;
+  }
+  .setup-subtitle {
+    margin-bottom: 22px;
+  }
 }
 .setup-step {
   font-size: 12px;

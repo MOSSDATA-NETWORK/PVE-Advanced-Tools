@@ -265,6 +265,11 @@ h2 {
   border-radius: var(--radius-sm);
   padding: 12px;
   line-height: 0;
+  max-width: 100%;
+}
+.qr-box img {
+  max-width: 100%;
+  height: auto;
 }
 .secret-row {
   display: flex;

@@ -156,7 +156,7 @@ async function pushSelected() {
   <div>
     <div class="page-header">
       <h1 class="page-title">特征库管理</h1>
-      <p class="page-subtitle">内置特征检测切鸡（Incus / NodeHatch / Runman 等）和卖流量程序；此处维护自定义追加特征，下发后随扫描生效</p>
+      <p class="page-subtitle">内置特征检测切鸡（Incus / NodeHatch / Runman 等）、卖流量程序和 VPS 蜜罐程序；此处维护自定义追加特征，下发后随扫描生效</p>
     </div>
 
     <!-- 操作通知条 -->
@@ -262,24 +262,24 @@ async function pushSelected() {
     <!-- 特征列表 -->
     <div class="card">
       <h3 style="margin: 0 0 12px; font-size: 16px;">特征列表</h3>
-      <div class="table-container">
-        <table>
+      <div class="table-container m-card-wrap">
+        <table class="m-card-table">
           <thead><tr><th>名称</th><th>类型</th><th>特征值</th><th>来源</th><th>状态</th><th style="text-align: right;">操作</th></tr></thead>
           <tbody>
             <tr v-for="sg in sigs" :key="sg.id">
-              <td style="font-weight: 600;">{{ sg.name }}</td>
-              <td>{{ typeLabel[sg.sig_type] || sg.sig_type }}</td>
-              <td style="font-family: monospace; font-size: 13px;">{{ sg.value }}</td>
-              <td><span class="badge" :class="sg.builtin ? 'badge-unknown' : 'badge-confirmed'">{{ sg.builtin ? '内置' : '自定义' }}</span></td>
-              <td><span class="badge" :class="sg.enabled ? 'badge-online' : 'badge-unknown'">{{ sg.enabled ? '启用' : '停用' }}</span></td>
-              <td style="text-align: right;">
+              <td class="m-card-title" style="font-weight: 600;">{{ sg.name }}</td>
+              <td data-label="类型">{{ typeLabel[sg.sig_type] || sg.sig_type }}</td>
+              <td data-label="特征值" style="font-family: monospace; font-size: 13px; word-break: break-all;">{{ sg.value }}</td>
+              <td data-label="来源"><span class="badge" :class="sg.builtin ? 'badge-unknown' : 'badge-confirmed'">{{ sg.builtin ? '内置' : '自定义' }}</span></td>
+              <td data-label="状态"><span class="badge" :class="sg.enabled ? 'badge-online' : 'badge-unknown'">{{ sg.enabled ? '启用' : '停用' }}</span></td>
+              <td class="m-card-actions" style="text-align: right;">
                 <div style="display: inline-flex; gap: 6px;">
                   <button class="btn btn-sm btn-secondary" @click="signaturesApi.toggle(sg.id).then(loadAll)">{{ sg.enabled ? '停用' : '启用' }}</button>
                   <button v-if="!sg.builtin" class="btn btn-sm btn-danger" @click="signaturesApi.del(sg.id).then(loadAll)">删除</button>
                 </div>
               </td>
             </tr>
-            <tr v-if="!sigs.length">
+            <tr v-if="!sigs.length" class="m-card-empty">
               <td colspan="6" style="text-align: center; color: var(--text-secondary); padding: 28px;">
                 暂无自定义特征（内置特征在检测脚本中，无需管理）
               </td>
@@ -423,5 +423,26 @@ async function pushSelected() {
   padding: 2px 6px;
   border-radius: 6px;
   flex-shrink: 0;
+}
+
+@media (max-width: 768px) {
+  .sig-form-row > * {
+    width: 100% !important;
+    min-width: 0 !important;
+    flex: 1 1 100% !important;
+  }
+  .push-toolbar {
+    width: 100%;
+  }
+  .push-toolbar .push-counter {
+    flex: 1 1 100%;
+    margin-right: 0;
+  }
+  .push-toolbar .btn-primary {
+    flex: 1 1 100%;
+  }
+  .host-picker-grid {
+    grid-template-columns: repeat(auto-fill, minmax(155px, 1fr));
+  }
 }
 </style>

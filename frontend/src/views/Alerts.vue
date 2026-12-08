@@ -114,48 +114,49 @@ function changePage(p: number) {
     <div class="card" v-if="tab === 'inspect'" id="inspect" style="margin-bottom: 16px;">
       <h3 style="margin: 0 0 12px; font-size: 16px;">定时巡检（检测组件存活 + 资源水位）</h3>
       <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
-        <label style="display: flex; align-items: center; gap: 6px; font-size: 14px;">
+        <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 14px;">
           <input type="checkbox" v-model="inspectEnabled" /> 启用定时巡检
         </label>
-        <label style="font-size: 14px;">每
-          <input class="form-input" style="width: 80px; display: inline-block;" type="number" v-model="inspectInterval" min="15" max="1440" />
+        <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 14px;">每
+          <input class="form-input" style="width: 84px;" type="number" v-model="inspectInterval" min="15" max="1440" />
           分钟
         </label>
         <button class="btn btn-sm btn-primary" @click="saveInspect">保存</button>
-        <span style="flex: 1;"></span>
-        <template v-for="h in hosts" :key="h.id">
-          <button class="btn btn-sm btn-secondary" @click="inspectNow(h.id)">巡检 {{ h.name }}</button>
-        </template>
+      </div>
+      <div v-if="hosts.length" style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);">
+        <button v-for="h in hosts" :key="h.id" class="btn btn-sm btn-secondary" @click="inspectNow(h.id)">巡检 {{ h.name }}</button>
       </div>
     </div>
 
     <!-- 告警规则 -->
     <div class="card" v-if="tab === 'rules'" id="rules" style="margin-bottom: 16px;">
       <h3 style="margin: 0 0 12px; font-size: 16px;">告警规则</h3>
-      <div class="table-container">
-        <table>
+      <div class="table-container m-card-wrap">
+        <table class="m-card-table">
           <thead><tr><th>名称</th><th>触发条件</th><th>阈值</th><th>状态</th><th>操作</th></tr></thead>
           <tbody>
             <tr v-for="r in rules" :key="r.id">
-              <td style="font-weight: 600;">{{ r.name }}</td>
-              <td>{{ triggerLabels[r.trigger_type] || r.trigger_type }}</td>
-              <td>{{ r.threshold ? r.threshold + '%' : '-' }}</td>
-              <td><span :class="['badge', r.enabled ? 'badge-online' : 'badge-unknown']">{{ r.enabled ? '启用' : '停用' }}</span></td>
-              <td>
-                <button class="btn btn-sm btn-secondary" @click="toggleRule(r.id)">{{ r.enabled ? '停用' : '启用' }}</button>
-                <button class="btn btn-sm btn-danger" style="margin-left: 6px;" @click="delRule(r.id)">删除</button>
+              <td class="m-card-title" style="font-weight: 600;">{{ r.name }}</td>
+              <td data-label="触发条件">{{ triggerLabels[r.trigger_type] || r.trigger_type }}</td>
+              <td data-label="阈值">{{ r.threshold ? r.threshold + '%' : '-' }}</td>
+              <td data-label="状态"><span :class="['badge', r.enabled ? 'badge-online' : 'badge-unknown']">{{ r.enabled ? '启用' : '停用' }}</span></td>
+              <td class="m-card-actions">
+                <div style="display: inline-flex; gap: 6px;">
+                  <button class="btn btn-sm btn-secondary" @click="toggleRule(r.id)">{{ r.enabled ? '停用' : '启用' }}</button>
+                  <button class="btn btn-sm btn-danger" @click="delRule(r.id)">删除</button>
+                </div>
               </td>
             </tr>
-            <tr>
-              <td><input class="form-input" v-model="newRule.name" placeholder="规则名称" /></td>
-              <td>
+            <tr class="m-card-add">
+              <td data-label="规则名称"><input class="form-input" v-model="newRule.name" placeholder="规则名称" /></td>
+              <td data-label="触发条件">
                 <AppleSelect
                   v-model="newRule.trigger_type"
                   :options="Object.entries(triggerLabels).map(([value, label]) => ({ value, label }))"
                 />
               </td>
-              <td><input v-if="newRule.trigger_type === 'resource_high'" class="form-input" style="width: 80px;" type="number" v-model="newRule.threshold" min="1" max="100" /><span v-else>-</span></td>
-              <td colspan="2"><button class="btn btn-sm btn-primary" @click="addRule">添加</button></td>
+              <td data-label="阈值"><input v-if="newRule.trigger_type === 'resource_high'" class="form-input" style="width: 80px;" type="number" v-model="newRule.threshold" min="1" max="100" /><span v-else>-</span></td>
+              <td colspan="2"><button class="btn btn-sm btn-primary" @click="addRule">添加规则</button></td>
             </tr>
           </tbody>
         </table>
@@ -163,27 +164,30 @@ function changePage(p: number) {
     </div>
 
     <!-- 告警历史 -->
-    <div class="card" v-if="tab === 'history'" id="history">
+    <div class="card card-list-shell" v-if="tab === 'history'" id="history">
       <h3 style="margin: 0 0 12px; font-size: 16px;">告警历史</h3>
       <div v-if="loading" style="text-align: center; padding: 40px;"><div class="spinner" style="margin: 0 auto;"></div></div>
       <div v-else-if="!history.length" class="empty-state"><p>暂无告警</p></div>
       <div v-else>
-        <div class="table-container">
-          <table>
+        <div class="table-container m-card-wrap">
+          <table class="m-card-table">
             <thead><tr><th>时间</th><th>级别</th><th>标题</th><th>主机</th><th>详情</th><th>已通知</th></tr></thead>
             <tbody>
               <tr v-for="a in history" :key="a.id">
-                <td style="font-size: 13px; color: var(--text-secondary); white-space: nowrap;">{{ formatTime(a.created_at) }}</td>
-                <td><span :class="['badge', a.level === 'critical' ? 'badge-detected' : 'badge-confirmed']">{{ a.level === 'critical' ? '严重' : '警告' }}</span></td>
-                <td style="font-weight: 600;">{{ a.title }}</td>
-                <td>{{ a.host_id ? (hostMap[a.host_id] || '#' + a.host_id) : '-' }}</td>
-                <td style="font-size: 13px; color: var(--text-secondary); max-width: 320px;">{{ a.message || '-' }}</td>
-                <td>{{ a.notified ? '✅' : '—' }}</td>
+                <td class="m-card-title" style="font-size: 13px; color: var(--text-secondary); white-space: nowrap;">
+                  <span>{{ formatTime(a.created_at) }}</span>
+                  <span :class="['badge', a.level === 'critical' ? 'badge-detected' : 'badge-confirmed']" class="m-only-badge">{{ a.level === 'critical' ? '严重' : '警告' }}</span>
+                </td>
+                <td class="m-card-hide" data-label="级别"><span :class="['badge', a.level === 'critical' ? 'badge-detected' : 'badge-confirmed']">{{ a.level === 'critical' ? '严重' : '警告' }}</span></td>
+                <td data-label="标题" style="font-weight: 600;">{{ a.title }}</td>
+                <td data-label="主机">{{ a.host_id ? (hostMap[a.host_id] || '#' + a.host_id) : '-' }}</td>
+                <td class="m-card-block" data-label="详情" style="font-size: 13px; color: var(--text-secondary); max-width: 320px;">{{ a.message || '-' }}</td>
+                <td data-label="已通知">{{ a.notified ? '✅' : '—' }}</td>
               </tr>
             </tbody>
           </table>
         </div>
-        <div style="display: flex; align-items: center; justify-content: space-between; padding: 16px 0 4px;">
+        <div style="display: flex; align-items: center; justify-content: space-between; padding: 16px 0 4px; flex-wrap: wrap; gap: 10px;">
           <span style="font-size: 13px; color: var(--text-secondary);">共 {{ total }} 条，第 {{ currentPage }}/{{ totalPages }} 页</span>
           <div style="display: flex; gap: 8px;">
             <button class="btn btn-sm btn-secondary" :disabled="currentPage <= 1" @click="changePage(currentPage - 1)">上一页</button>

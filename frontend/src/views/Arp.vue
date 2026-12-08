@@ -209,9 +209,11 @@ async function loadStats() {
         <h1 class="page-title">ARP 降噪</h1>
         <p class="page-subtitle">过滤上游网关的 ARP 广播风暴（fail-open 设计），支持自动识别节点已有部署</p>
       </div>
-      <button class="btn btn-secondary" @click="detectAll" :disabled="detectingAll">
-        {{ detectingAll ? '检测中...' : '检测节点状态' }}
-      </button>
+      <div class="page-actions">
+        <button class="btn btn-secondary" @click="detectAll" :disabled="detectingAll">
+          {{ detectingAll ? '检测中...' : '检测节点状态' }}
+        </button>
+      </div>
     </div>
 
     <div v-if="notice" style="margin-bottom: 16px; display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-radius: 12px;"
@@ -223,15 +225,15 @@ async function loadStats() {
     <div class="card" v-if="tab === 'mode'" id="mode">
       <p style="font-size: 13px; color: var(--text-secondary); margin: 0 0 12px;">被动学习：新网卡先监听 4 小时，再开始过滤。静态映射：写进映射表的 VM 要写全它的每个 IP，漏掉的基本不通。</p>
       <div v-if="loading" style="text-align: center; padding: 40px;"><div class="spinner" style="margin: 0 auto;"></div></div>
-      <div v-else class="table-container">
-        <table>
+      <div v-else class="table-container m-card-wrap">
+        <table class="m-card-table">
           <thead><tr><th>主机</th><th>运行模式</th><th>运行详情</th><th>操作</th></tr></thead>
           <tbody>
             <tr v-for="h in hosts" :key="h.id">
-              <td style="font-weight: 600;">{{ h.name }}</td>
-              <td><span :class="['badge', modeBadgeClass(h.id)]">{{ modeLabel(modes[h.id]) }}</span></td>
-              <td style="font-size: 13px; color: var(--text-secondary);">{{ modeDetails[h.id] || '—' }}</td>
-              <td>
+              <td class="m-card-title" style="font-weight: 600;">{{ h.name }}</td>
+              <td data-label="运行模式"><span :class="['badge', modeBadgeClass(h.id)]">{{ modeLabel(modes[h.id]) }}</span></td>
+              <td data-label="运行详情" style="font-size: 13px; color: var(--text-secondary);">{{ modeDetails[h.id] || '—' }}</td>
+              <td class="m-card-actions">
                 <div style="display: flex; gap: 8px; flex-wrap: wrap;">
                   <button class="btn btn-sm btn-secondary" @click="detectOne(h)" :disabled="detectingHost === h.id || detectingAll">
                     {{ detectingHost === h.id ? '检测中...' : '检测' }}
@@ -252,7 +254,7 @@ async function loadStats() {
     <!-- 效果统计 -->
     <div class="card" v-if="tab === 'stats'" id="stats" style="margin-top: 16px;">
       <h3 style="margin: 0 0 12px; font-size: 16px;">效果统计（广播包丢弃计数，节点最近一次应用以来）</h3>
-      <div style="display: flex; gap: 8px; margin-bottom: 12px;">
+      <div class="toolbar-row" style="margin-bottom: 12px;">
         <AppleSelect
           v-model="statsHost"
           :options="[{ value: null, label: '选择主机' }, ...hosts.map(h => ({ value: h.id, label: h.name }))]"
@@ -261,18 +263,20 @@ async function loadStats() {
         />
         <button class="btn btn-primary" @click="collectStats" :disabled="statsLoading">{{ statsLoading ? '采集中…' : '立即采集' }}</button>
       </div>
-      <table v-if="statsRows.length">
-        <thead><tr><th>采集时间</th><th>VM 链丢弃（按链）</th><th>BPDU 丢弃</th></tr></thead>
-        <tbody>
-          <tr v-for="r in statsRows" :key="r.id">
-            <td>{{ r.collected_at }}</td>
-            <td style="font-family: monospace; font-size: 12px;">
-              {{ Object.entries(r.vm_drops).map(([k, v]) => `${k}:${v}`).join(' ') || '—' }}
-            </td>
-            <td>{{ r.bpdu_drops }}</td>
-          </tr>
-        </tbody>
-      </table>
+      <div v-if="statsRows.length" class="table-container m-card-wrap">
+        <table class="m-card-table">
+          <thead><tr><th>采集时间</th><th>VM 链丢弃（按链）</th><th>BPDU 丢弃</th></tr></thead>
+          <tbody>
+            <tr v-for="r in statsRows" :key="r.id">
+              <td class="m-card-title" style="white-space: nowrap;">{{ r.collected_at }}</td>
+              <td class="m-card-block" data-label="VM 链丢弃" style="font-family: monospace; font-size: 12px;">
+                {{ Object.entries(r.vm_drops).map(([k, v]) => `${k}:${v}`).join(' ') || '—' }}
+              </td>
+              <td data-label="BPDU 丢弃">{{ r.bpdu_drops }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
       <p v-else style="color: #888; font-size: 13px;">暂无样本——选择主机后点「立即采集」</p>
     </div>
 
@@ -280,16 +284,16 @@ async function loadStats() {
     <div class="card" v-if="tab === 'whitelist'" id="whitelist" style="margin-top: 16px;">
       <h3 style="margin: 0 0 12px; font-size: 16px;">白名单与静态映射管理</h3>
       <p style="font-size: 13px; color: var(--text-tertiary); margin: 0 0 12px;">灰度白名单：非空时只有列出的 VM 装过滤规则；静态映射表：static 模式的权威数据源。</p>
-      <div class="table-container">
-        <table>
+      <div class="table-container m-card-wrap">
+        <table class="m-card-table">
           <thead><tr><th>主机</th><th>运行模式</th><th>操作</th></tr></thead>
           <tbody>
             <tr v-for="h in hosts.filter(h => modes[h.id])" :key="h.id">
-              <td style="font-weight: 600;">{{ h.name }}</td>
-              <td><span class="badge badge-online">{{ modeLabel(modes[h.id]) }}</span></td>
-              <td><button class="btn btn-sm btn-primary" @click="openDetail(h.id)">管理白名单/映射</button></td>
+              <td class="m-card-title" style="font-weight: 600;">{{ h.name }}</td>
+              <td data-label="运行模式"><span class="badge badge-online">{{ modeLabel(modes[h.id]) }}</span></td>
+              <td class="m-card-actions"><div><button class="btn btn-sm btn-primary" @click="openDetail(h.id)">管理白名单/映射</button></div></td>
             </tr>
-            <tr v-if="!hosts.some(h => modes[h.id])"><td colspan="3" style="text-align: center; color: #888;">暂无已启用 ARP 降噪的主机（先在「运行模式」页启用）</td></tr>
+            <tr v-if="!hosts.some(h => modes[h.id])" class="m-card-empty"><td colspan="3" style="text-align: center; color: #888;">暂无已启用 ARP 降噪的主机（先在「运行模式」页启用）</td></tr>
           </tbody>
         </table>
       </div>
@@ -307,27 +311,29 @@ async function loadStats() {
             </span>
             <span v-if="!whitelist.length" style="font-size: 13px; color: var(--text-tertiary);">空（全量过滤）</span>
           </div>
-          <div style="display: flex; gap: 8px; margin-bottom: 20px;">
-            <input class="form-input" style="width: 140px;" v-model="newWlVmid" placeholder="VMID" />
+          <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 20px;">
+            <input class="form-input" style="flex: 1 1 140px;" v-model="newWlVmid" placeholder="VMID" />
             <button class="btn btn-sm btn-primary" @click="addWl">添加</button>
           </div>
 
           <h4 style="margin: 0 0 8px; font-size: 14px;">静态映射表（VMID → IPv4，static 模式权威数据源）</h4>
-          <table v-if="maps.length" style="margin-bottom: 8px;">
-            <thead><tr><th>VMID</th><th>网卡</th><th>IP</th><th></th></tr></thead>
-            <tbody>
-              <tr v-for="m in maps" :key="m.id">
-                <td>{{ m.vmid }}</td>
-                <td>net{{ m.nic }}</td>
-                <td><code style="font-size: 12px;">{{ m.ip }}</code></td>
-                <td><button class="btn btn-sm btn-danger" @click="delMap(m.id)">删</button></td>
-              </tr>
-            </tbody>
-          </table>
-          <div style="display: flex; gap: 8px; margin-bottom: 8px;">
-            <input class="form-input" style="width: 100px;" v-model="newMap.vmid" placeholder="VMID" />
-            <input class="form-input" style="width: 70px;" v-model="newMap.nic" placeholder="net序号" type="number" />
-            <input class="form-input" v-model="newMap.ip" placeholder="10.0.0.1" />
+          <div v-if="maps.length" class="table-container" style="margin-bottom: 8px;">
+            <table>
+              <thead><tr><th>VMID</th><th>网卡</th><th>IP</th><th></th></tr></thead>
+              <tbody>
+                <tr v-for="m in maps" :key="m.id">
+                  <td>{{ m.vmid }}</td>
+                  <td>net{{ m.nic }}</td>
+                  <td><code style="font-size: 12px;">{{ m.ip }}</code></td>
+                  <td><button class="btn btn-sm btn-danger" @click="delMap(m.id)">删</button></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px;">
+            <input class="form-input" style="flex: 1 1 90px;" v-model="newMap.vmid" placeholder="VMID" />
+            <input class="form-input" style="flex: 1 1 70px;" v-model="newMap.nic" placeholder="net序号" type="number" />
+            <input class="form-input" style="flex: 2 1 140px;" v-model="newMap.ip" placeholder="10.0.0.1" />
             <button class="btn btn-sm btn-primary" @click="addMap">添加</button>
           </div>
           <textarea class="form-input" v-model="importText" rows="3" placeholder="批量导入，每行: vmid,ip 或 vmid,nic,ip"></textarea>

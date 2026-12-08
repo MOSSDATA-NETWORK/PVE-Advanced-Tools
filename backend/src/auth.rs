@@ -1,7 +1,7 @@
-/// 认证模块：Setup 流程 + 登录 + TOTP/Passkey 2FA
+/// 认证与三级角色权限模块：Setup 流程 + 登录 + TOTP/Passkey 2FA + RBAC
 use axum::{
     extract::{Request, State},
-    http::{header, StatusCode},
+    http::{header, Method, StatusCode},
     middleware::Next,
     response::Response,
 };
@@ -9,6 +9,87 @@ use axum_extra::extract::CookieJar;
 use sqlx::SqlitePool;
 use std::sync::Arc;
 use crate::AppState;
+
+/// 团队三级角色：运维员 < 普通管理员 < 超级管理员
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Role {
+    Operator = 1,
+    Admin = 2,
+    SuperAdmin = 3,
+}
+
+impl Role {
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "super_admin" => Some(Self::SuperAdmin),
+            "admin" => Some(Self::Admin),
+            "operator" => Some(Self::Operator),
+            _ => None,
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        Self::from_str(s).unwrap_or(Self::Operator)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SuperAdmin => "super_admin",
+            Self::Admin => "admin",
+            Self::Operator => "operator",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SuperAdmin => "超级管理员",
+            Self::Admin => "普通管理员",
+            Self::Operator => "运维员",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CurrentUser {
+    pub id: i64,
+    pub username: String,
+    pub role: Role,
+}
+
+/// 路由最低权限策略（后端中间件强制校验）
+pub fn required_role(method: &Method, path: &str) -> Role {
+    // 超级管理员专属：全局平台设置、在线更新、系统 dist-upgrade、签发 QoS 节点接入令牌
+    if (*method == Method::PUT && path == "/settings")
+        || (*method == Method::POST && path == "/version/update")
+        || (*method == Method::POST && path.starts_with("/optimize/upgrade/"))
+        || (*method == Method::POST && path.starts_with("/qos/hosts/") && path.ends_with("/token"))
+    {
+        return Role::SuperAdmin;
+    }
+
+    // 普通管理员及以上：主机增删改与指纹/Agent、通知渠道、告警规则、巡检配置、团队管理
+    let is_host_admin = (*method == Method::POST && path == "/hosts")
+        || ((*method == Method::PUT || *method == Method::DELETE)
+            && path.starts_with("/hosts/")
+            && path != "/hosts/reorder")
+        || (*method == Method::POST
+            && path.starts_with("/hosts/")
+            && (path.ends_with("/hostkey/scan")
+                || path.ends_with("/hostkey/confirm")
+                || path.ends_with("/deploy")));
+
+    let is_notify_or_alert_admin = (*method != Method::GET && path.starts_with("/notifications"))
+        || (*method != Method::GET && path.starts_with("/alerts/rules"))
+        || (*method == Method::PUT && path == "/inspect/settings");
+
+    let is_team_admin = path.starts_with("/team/");
+
+    if is_host_admin || is_notify_or_alert_admin || is_team_admin {
+        return Role::Admin;
+    }
+
+    Role::Operator
+}
 
 /// 检查是否已初始化
 pub async fn is_initialized(pool: &SqlitePool) -> bool {
@@ -39,7 +120,7 @@ pub async fn setup_admin(
     let hash = crate::crypto::hash_password(password);
 
     let id = sqlx::query(
-        "INSERT INTO users (username, password_hash, role) VALUES (?, ?, 'admin')"
+        "INSERT INTO users (username, password_hash, role, enabled) VALUES (?, ?, 'super_admin', 1)"
     )
     .bind(username)
     .bind(&hash)
@@ -79,16 +160,20 @@ pub async fn enrollment_ctx(pool: &SqlitePool, token: Option<&str>) -> Result<En
     let Some(token) = token.filter(|t| !t.is_empty()) else {
         return Err("未登录");
     };
-    let row: Option<(i64, i64)> = sqlx::query_as(
-        "SELECT user_id, mfa_verified FROM sessions WHERE token = ? AND expires_at > datetime('now')"
+    let row: Option<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT s.user_id, s.mfa_verified, u.enabled FROM sessions s JOIN users u ON u.id = s.user_id \
+         WHERE s.token = ? AND s.expires_at > datetime('now')"
     )
     .bind(token)
     .fetch_optional(pool)
     .await
     .map_err(|_| "未登录")?;
-    let Some((user_id, mfa)) = row else {
+    let Some((user_id, mfa, enabled)) = row else {
         return Err("未登录");
     };
+    if enabled == 0 {
+        return Err("账号已被停用");
+    }
     let passkey_json: Option<String> = sqlx::query_scalar(
         "SELECT passkey_credential FROM users WHERE id = ?"
     )
@@ -181,14 +266,15 @@ fn is_local_request(request: &Request) -> bool {
     true
 }
 
-/// 认证中间件
+/// 认证与角色权限中间件
 pub async fn auth_middleware(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_string();
+    let method = request.method().clone();
 
     // 公开路由（精确匹配，不使用 starts_with 避免误放行）
     let is_public = matches!(path.as_str(),
@@ -203,26 +289,50 @@ pub async fn auth_middleware(
         | "/passkey/register/start"
         | "/passkey/register/finish"
         | "/version"  // 只放行 GET /version，不放行 /version/check, /version/update
-    ) || path.starts_with("/passkey/login/"); // passkey login 有子路径
+    ) || path.starts_with("/passkey/login/") || path.starts_with("/invites/");
 
     if is_public {
         return next.run(request).await;
     }
 
-    // 检查 session（验证 token + 过期时间 + MFA 已完成）
-    // 移除 IP 绑定（IP 可变，绑定导致反代场景下误拒）
+    // 检查 session（验证 token + 过期时间 + MFA 已完成 + 账号未停用）
     if let Some(cookie) = jar.get("session") {
         let token = cookie.value();
 
-        let valid: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM sessions WHERE token = ? AND expires_at > datetime('now') AND mfa_verified = 1"
+        let row: Option<(i64, String, String, i64)> = sqlx::query_as(
+            "SELECT u.id, u.username, COALESCE(u.role, 'operator'), u.enabled \
+             FROM sessions s JOIN users u ON u.id = s.user_id \
+             WHERE s.token = ? AND s.expires_at > datetime('now') AND s.mfa_verified = 1"
         )
         .bind(token)
-        .fetch_one(&state.db)
+        .fetch_optional(&state.db)
         .await
-        .unwrap_or(0);
+        .unwrap_or(None);
 
-        if valid > 0 {
+        if let Some((id, username, role_str, enabled)) = row {
+            if enabled == 0 {
+                let body = serde_json::json!({"ok": false, "error": "账号已被停用", "code": "UNAUTHORIZED"});
+                return Response::builder()
+                    .status(StatusCode::UNAUTHORIZED)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap();
+            }
+            let role = Role::from_db(&role_str);
+            let need = required_role(&method, &path);
+            if role < need {
+                let body = serde_json::json!({
+                    "ok": false,
+                    "error": format!("权限不足，此操作需要{}权限", need.label()),
+                    "code": "FORBIDDEN"
+                });
+                return Response::builder()
+                    .status(StatusCode::FORBIDDEN)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap();
+            }
+            request.extensions_mut().insert(CurrentUser { id, username, role });
             return next.run(request).await;
         }
     }
@@ -275,21 +385,24 @@ pub enum LoginOutcome {
 
 /// 登录（统一错误消息，不泄露用户是否存在）
 pub async fn login(pool: &SqlitePool, username: &str, password: &str, ip: Option<&str>) -> anyhow::Result<LoginOutcome> {
-    let user = sqlx::query_as::<_, (i64, String)>(
-        "SELECT id, password_hash FROM users WHERE username = ?"
+    let user = sqlx::query_as::<_, (i64, String, i64)>(
+        "SELECT id, password_hash, enabled FROM users WHERE username = ?"
     )
     .bind(username)
     .fetch_optional(pool)
     .await?;
 
     // 统一错误消息：不区分"用户不存在"和"密码错误"
-    let (user_id, hash) = match user {
+    let (user_id, hash, enabled) = match user {
         Some(u) => u,
         None => return Err(anyhow::anyhow!("用户名或密码错误")),
     };
 
     if !crate::crypto::verify_password(password, &hash) {
         return Err(anyhow::anyhow!("用户名或密码错误"));
+    }
+    if enabled == 0 {
+        return Err(anyhow::anyhow!("该账号已被停用，请联系管理员"));
     }
 
     let factors = user_factors(pool, user_id).await?;
@@ -307,12 +420,16 @@ pub async fn login(pool: &SqlitePool, username: &str, password: &str, ip: Option
 
 /// 验证 TOTP（带限流）
 pub async fn verify_totp(pool: &SqlitePool, session_token: &str, code: &str, limiter: &crate::ratelimit::RateLimiter) -> anyhow::Result<bool> {
-    let (user_id,): (i64,) = sqlx::query_as(
-        "SELECT user_id FROM sessions WHERE token = ? AND expires_at > datetime('now')"
+    let (user_id, enabled): (i64, i64) = sqlx::query_as(
+        "SELECT s.user_id, u.enabled FROM sessions s JOIN users u ON u.id = s.user_id \
+         WHERE s.token = ? AND s.expires_at > datetime('now')"
     )
     .bind(session_token)
     .fetch_one(pool)
     .await?;
+    if enabled == 0 {
+        return Err(anyhow::anyhow!("该账号已被停用，请联系管理员"));
+    }
 
     // 按 session token 限流
     let rate_key = format!("totp:{}", session_token);

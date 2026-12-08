@@ -8,6 +8,8 @@ use crate::{AppState, db};
 #[derive(Deserialize)]
 pub struct CreateScanRequest {
     pub host_id: Option<i64>,
+    #[serde(default)]
+    pub disk_fallback: bool,
 }
 
 #[derive(Deserialize)]
@@ -54,14 +56,21 @@ pub async fn create(State(state): State<Arc<AppState>>, jar: CookieJar, Json(bod
         Err(e) => return Json(json!({"ok": false, "error": e.to_string()})),
     };
 
+    let detail = match (body.host_id, body.disk_fallback) {
+        (Some(h), true) => Some(format!("host_id={} disk_fallback=true", h)),
+        (Some(h), false) => Some(format!("host_id={}", h)),
+        (None, true) => Some("disk_fallback=true".to_string()),
+        (None, false) => None,
+    };
     crate::audit::log(&state.db, &actor, "scan.create", Some("scan"), Some(scan.id),
-        body.host_id.map(|h| format!("host_id={}", h)).as_deref(), None).await;
+        detail.as_deref(), None).await;
 
     let state_clone = state.clone();
     let scan_id = scan.id;
     let host_id = body.host_id;
+    let disk_fallback = body.disk_fallback;
     tokio::spawn(async move {
-        if let Err(e) = crate::detect::run_scan(state_clone, scan_id, host_id).await {
+        if let Err(e) = crate::detect::run_scan_with_options(state_clone, scan_id, host_id, disk_fallback).await {
             tracing::error!("Scan {} failed: {}", scan_id, e);
         }
     });

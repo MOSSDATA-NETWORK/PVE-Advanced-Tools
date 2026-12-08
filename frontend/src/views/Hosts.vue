@@ -2,6 +2,7 @@
 import { ref, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute } from 'vue-router'
 import { hostsApi, scansApi, hostkeyApi, vmsApi } from '../api'
+import { hasMinRole } from '../auth'
 import AppleSelect from '../components/AppleSelect.vue'
 
 const authTypeOptions = [
@@ -367,17 +368,17 @@ async function commitOrder(next: any[]) {
 
 <template>
   <div>
-    <div class="page-header" style="display: flex; justify-content: space-between; align-items: flex-start;">
+    <div class="page-header" style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px;">
       <div>
         <h1 class="page-title">主机管理</h1>
-        <p class="page-subtitle">管理 PVE 宿主机，添加后需确认 SSH 指纹才会部署组件；拖动左侧手柄可调整排序</p>
+        <p class="page-subtitle">管理 PVE 宿主机，添加后需确认 SSH 指纹才会部署组件；拖动或点击排序箭头可调整顺序</p>
       </div>
-      <div style="display: flex; gap: 12px; align-items: center;">
+      <div class="page-actions">
         <span v-if="reordering || sortSaved" class="sort-status" :class="{ 'sort-status-saved': sortSaved && !reordering }">
           {{ reordering ? '保存排序中...' : '✓ 排序已保存' }}
         </span>
         <button class="btn btn-secondary" @click="scanAll" :disabled="scanning">{{ scanning ? '扫描中...' : '扫描全部' }}</button>
-        <button class="btn btn-primary" @click="openAdd">+ 添加主机</button>
+        <button v-if="hasMinRole('admin')" class="btn btn-primary" @click="openAdd">+ 添加主机</button>
       </div>
     </div>
 
@@ -389,15 +390,15 @@ async function commitOrder(next: any[]) {
       <button class="btn btn-sm btn-secondary" @click="notice = null">关闭</button>
     </div>
 
-    <div class="card">
+    <div class="card card-list-shell">
       <div v-if="loading" style="text-align: center; padding: 40px;"><div class="spinner" style="margin: 0 auto;"></div></div>
       <div v-else-if="hosts.length === 0" class="empty-state">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" width="48" height="48"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
         <p>还没有添加主机</p>
         <button class="btn btn-primary" @click="openAdd">添加第一台 PVE</button>
       </div>
-      <div v-else class="table-container">
-        <table>
+      <div v-else class="table-container m-card-wrap">
+        <table class="m-card-table">
           <thead>
             <tr><th style="width: 38px; padding-right: 4px;" aria-label="排序"></th><th>名称</th><th>地址</th><th>接入方式</th><th>状态</th><th>指纹 / PVE</th><th>Agent</th><th style="text-align: right;">操作</th></tr>
           </thead>
@@ -417,7 +418,7 @@ async function commitOrder(next: any[]) {
               @drop="onRowDrop($event, h.id)"
               @dragend="onRowDragEnd"
             >
-              <td class="drag-handle-cell">
+              <td class="drag-handle-cell m-card-hide">
                 <span
                   class="drag-handle"
                   :class="{ 'drag-handle-disabled': hosts.length <= 1 || reordering }"
@@ -440,27 +441,31 @@ async function commitOrder(next: any[]) {
                   </svg>
                 </span>
               </td>
-              <td style="font-weight: 600;">
-                <router-link :to="'/hosts/' + h.id" style="color: inherit; text-decoration: none;">{{ h.name }}</router-link>
+              <td class="m-card-title" style="font-weight: 600;">
+                <router-link :to="'/hosts/' + h.id" style="color: inherit; text-decoration: none; min-width: 0; overflow: hidden; text-overflow: ellipsis;">{{ h.name }}</router-link>
+                <div v-if="hosts.length > 1" class="mobile-sort-btns">
+                  <button type="button" class="sort-arrow-btn" aria-label="上移" :disabled="idx === 0 || reordering" @click="moveHostByKey(idx, -1)">↑</button>
+                  <button type="button" class="sort-arrow-btn" aria-label="下移" :disabled="idx === hosts.length - 1 || reordering" @click="moveHostByKey(idx, 1)">↓</button>
+                </div>
               </td>
-              <td><code style="font-size: 13px;">{{ h.host }}:{{ h.port }}</code></td>
-              <td>{{ authTypeLabel(h.auth_type) }}</td>
-              <td><span :class="['badge', `badge-${h.status}`]">{{ h.status }}</span></td>
-              <td>
-                <div style="display: flex; flex-direction: column; gap: 4px;">
+              <td data-label="地址"><code style="font-size: 13px;">{{ h.host }}:{{ h.port }}</code></td>
+              <td data-label="接入方式">{{ authTypeLabel(h.auth_type) }}</td>
+              <td data-label="状态"><span :class="['badge', `badge-${h.status}`]">{{ h.status }}</span></td>
+              <td data-label="指纹 / PVE">
+                <div class="host-fp-cell">
                   <span v-if="h.host_key_status === 'confirmed'" class="badge badge-online" :title="h.host_key_fingerprint">指纹已确认</span>
                   <span v-else-if="h.host_key_fingerprint" class="badge badge-confirmed" :title="h.host_key_fingerprint">待确认指纹</span>
                   <span v-else class="badge badge-unknown">未抓取指纹</span>
-                  <span v-if="h.pve_version" style="font-size: 11px; color: var(--text-tertiary);">{{ h.pve_version.split(' ')[0] }}</span>
+                  <span v-if="h.pve_version" style="font-size: 11px; color: var(--text-tertiary); word-break: break-all;">{{ h.pve_version.split(' ')[0] }}</span>
                 </div>
               </td>
-              <td>
+              <td data-label="Agent">
                 <span v-if="h.agent_deployed" class="badge badge-online">已部署</span>
                 <span v-else class="badge badge-unknown">未部署</span>
               </td>
-              <td style="text-align: right;">
+              <td class="m-card-actions" style="text-align: right;">
                 <div style="display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap;">
-                  <button v-if="h.host_key_status !== 'confirmed'" class="btn btn-sm btn-primary" @click="scanHostkey(h.id)" :disabled="confirming === h.id">
+                  <button v-if="hasMinRole('admin') && h.host_key_status !== 'confirmed'" class="btn btn-sm btn-primary" @click="scanHostkey(h.id)" :disabled="confirming === h.id">
                     {{ confirming === h.id ? '处理中...' : (h.host_key_fingerprint ? '确认指纹' : '抓取指纹') }}
                   </button>
                   <button class="btn btn-sm btn-secondary" @click="syncVms(h.id)">同步VM</button>
@@ -468,11 +473,11 @@ async function commitOrder(next: any[]) {
                   <button class="btn btn-sm btn-secondary" @click="testHost(h.id)" :disabled="testing === h.id">
                     {{ testing === h.id ? '测试中...' : '测试连接' }}
                   </button>
-                  <button v-if="!h.agent_deployed" class="btn btn-sm btn-secondary" @click="deployAgent(h.id)" :disabled="deploying === h.id">
+                  <button v-if="hasMinRole('admin') && !h.agent_deployed" class="btn btn-sm btn-secondary" @click="deployAgent(h.id)" :disabled="deploying === h.id">
                     {{ deploying === h.id ? '部署中...' : '部署Agent' }}
                   </button>
-                  <button class="btn btn-sm btn-secondary" @click="openEdit(h)">编辑</button>
-                  <button class="btn btn-sm btn-danger" @click="deleteHost(h.id)">删除</button>
+                  <button v-if="hasMinRole('admin')" class="btn btn-sm btn-secondary" @click="openEdit(h)">编辑</button>
+                  <button v-if="hasMinRole('admin')" class="btn btn-sm btn-danger" @click="deleteHost(h.id)">删除</button>
                 </div>
               </td>
             </tr>
@@ -706,5 +711,49 @@ tr.host-row-drop-before td {
 }
 tr.host-row-drop-after td {
   box-shadow: inset 0 -2px 0 0 var(--accent);
+}
+.host-fp-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+.mobile-sort-btns {
+  display: none;
+  flex-direction: row;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.sort-arrow-btn {
+  width: 30px;
+  height: 28px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.sort-arrow-btn:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
+}
+@media (max-width: 768px) {
+  .mobile-sort-btns {
+    display: inline-flex;
+  }
+  .host-fp-cell {
+    align-items: flex-end;
+    text-align: right;
+  }
+  .key-uploaded {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
 }
 </style>

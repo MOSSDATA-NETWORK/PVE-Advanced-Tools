@@ -9,11 +9,14 @@ use crate::{AppState, db};
 pub struct CreateScheduleRequest {
     pub host_id: Option<i64>,
     pub cron_expr: String,
+    #[serde(default)]
+    pub disk_fallback: bool,
 }
 
 #[derive(Deserialize)]
 pub struct UpdateScheduleRequest {
-    pub enabled: bool,
+    pub enabled: Option<bool>,
+    pub disk_fallback: Option<bool>,
 }
 
 pub async fn list(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -46,7 +49,7 @@ pub async fn create(
         }
     }
 
-    let row = match db::create_schedule(&state.db, body.host_id, cron_expr, next).await {
+    let row = match db::create_schedule(&state.db, body.host_id, cron_expr, next, body.disk_fallback).await {
         Ok(s) => s,
         Err(e) => return Json(json!({"ok": false, "error": e.to_string()})),
     };
@@ -56,7 +59,7 @@ pub async fn create(
         Some(id) => id.to_string(),
         None => "null".to_string(),
     };
-    let detail = format!("cron_expr={} host_id={}", cron_expr, host);
+    let detail = format!("cron_expr={} host_id={} disk_fallback={}", cron_expr, host, body.disk_fallback);
     crate::audit::log(
         &state.db, &actor, "schedule.create", Some("schedule"), Some(row.id), Some(&detail), None,
     ).await;
@@ -70,29 +73,36 @@ pub async fn update(
     Path(id): Path<i64>,
     Json(body): Json<UpdateScheduleRequest>,
 ) -> Json<Value> {
+    if body.enabled.is_none() && body.disk_fallback.is_none() {
+        return Json(json!({"ok": false, "error": "未提供需要更新的配置"}));
+    }
+
     let existing = match db::get_schedule(&state.db, id).await {
         Ok(Some(row)) => row,
         Ok(None) => return Json(json!({"ok": false, "error": "定时扫描不存在"})),
         Err(e) => return Json(json!({"ok": false, "error": e.to_string()})),
     };
 
-    let next_run = if body.enabled {
-        match crate::scheduler::next_run(&existing.cron_expr) {
+    let new_enabled = body.enabled.unwrap_or(existing.enabled);
+    let new_disk_fallback = body.disk_fallback.unwrap_or(existing.disk_fallback);
+
+    let next_run = match body.enabled {
+        Some(true) => match crate::scheduler::next_run(&existing.cron_expr) {
             Some(t) => Some(t),
             None => return Json(json!({"ok": false, "error": "执行时间无效"})),
-        }
-    } else {
-        None
+        },
+        Some(false) => None,
+        None => existing.next_run,
     };
 
-    let row = match db::set_schedule_enabled(&state.db, id, body.enabled, next_run).await {
+    let row = match db::update_schedule(&state.db, id, new_enabled, new_disk_fallback, next_run).await {
         Ok(Some(row)) => row,
         Ok(None) => return Json(json!({"ok": false, "error": "定时扫描不存在"})),
         Err(e) => return Json(json!({"ok": false, "error": e.to_string()})),
     };
 
     let actor = crate::audit::actor_from_cookie(&state.db, &jar).await;
-    let detail = format!("enabled={}", body.enabled);
+    let detail = format!("enabled={} disk_fallback={}", new_enabled, new_disk_fallback);
     crate::audit::log(
         &state.db, &actor, "schedule.update", Some("schedule"), Some(id), Some(&detail), None,
     ).await;

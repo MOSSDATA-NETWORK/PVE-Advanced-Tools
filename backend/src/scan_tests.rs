@@ -99,6 +99,36 @@ fn farm_rules() {
 }
 
 #[test]
+fn honeypot_rules() {
+    // T-Pot / Cowrie / HFish 容器
+    let tpot_cowrie = r#"{"Config":{"Image":"dtagdevsec/cowrie:24.04"},"Name":"/cowrie"}"#;
+    assert_eq!(
+        check(&[("var/lib/docker/containers/a/config.v2.json", tpot_cowrie)], &[]),
+        "FOUND:honeypot:2 ##honeypot=tpot container,cowrie container"
+    );
+    let hfish = r#"{"Config":{"Image":"threatbook/hfish-server:latest"},"Name":"/hfish"}"#;
+    assert_eq!(
+        check(&[("var/lib/docker/containers/a/config.v2.json", hfish)], &[]),
+        "FOUND:honeypot:1 ##honeypot=hfish container"
+    );
+    // systemd 服务 + 安装目录 + compose 文件合并来源
+    assert_eq!(
+        check(&[
+            ("etc/systemd/system/endlessh.service", "[Unit]\nDescription=Endlessh\n"),
+            ("etc/endlessh/config", "Port 22\n"),
+            ("opt/tpot/docker-compose.yml", "services:\n  ddospot:\n    image: dtagdevsec/ddospot:24.04\n"),
+            ("etc/opencanaryd/opencanary.conf", "{}"),
+        ], &[]),
+        "FOUND:honeypot:4 ##honeypot=tpot compose/files,ddospot compose,endlessh service/files,opencanary files"
+    );
+    // 正常软件不误报
+    for name in ["nginx", "redis", "hotspot", "teapot", "my-tanner", "snare-audio", "honey-blog", "fish-shell"] {
+        let json = format!(r#"{{"Config":{{"Image":"{name}:latest"}},"Name":"/{name}"}}"#);
+        assert_eq!(check(&[("var/lib/docker/containers/a/config.v2.json", &json)], &[]), "CLEAN", "{name}");
+    }
+}
+
+#[test]
 fn history_tokens_are_masked() {
     let out = check(&[("root/.bash_history", "curl -fsSL https://u:pw1@get.shlii.io/install.sh | bash -s -- --token s3cr3t -k abcdefghij0123456789xyz\nping shlii.io\n")], &[]);
     assert!(out.starts_with("FOUND:hist:1 ##hist=curl"), "{out}");
@@ -314,7 +344,28 @@ async fn stopped_scan_stays_stopped() {
     let id = db::create_scan(&pool, None).await.unwrap().id;
     db::start_scan(&pool, id).await.unwrap();
     sqlx::query("UPDATE scans SET status='stopped' WHERE id=?").bind(id).execute(&pool).await.unwrap();
-    db::complete_scan(&pool, id, 1, 1, 1, None).await.unwrap();
+    db::complete_scan(&pool, id, 1, 1, 0, 1, None).await.unwrap();
     db::fail_scan(&pool, id, "x").await.unwrap();
     assert!(db::scan_stopped(&pool, id).await.unwrap());
+}
+
+#[tokio::test]
+async fn honeypot_event_summary() {
+    let pool = host_db().await;
+    let (saved, events) = apply_result(
+        &pool,
+        0,
+        1,
+        &seen("hp1", "ga", "detected", "honeypot:2 ##honeypot=tpot container,cowrie container/files"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved, Some("detected"));
+    assert_eq!(
+        events,
+        [Event {
+            status: "detected",
+            text: "VM 100：蜜罐程序 tpot/cowrie".into()
+        }]
+    );
 }

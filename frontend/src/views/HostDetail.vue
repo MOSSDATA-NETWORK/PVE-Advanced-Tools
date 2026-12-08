@@ -101,9 +101,9 @@ const jobStatusLabel: Record<string, string> = {
 
     <div v-if="notice" :class="notice.ok ? 'notice-ok' : 'notice-err'" style="margin-bottom: 12px;">{{ notice.text }}</div>
 
-    <div style="display: flex; gap: 8px; margin-bottom: 16px;">
+    <div class="tab-bar">
       <button v-for="t in ['overview', 'components', 'vms', 'jobs', 'rollback']" :key="t"
-        class="btn" :class="tab === t ? 'btn-primary' : 'btn-secondary'" @click="setTab(t)">
+        class="btn btn-sm" :class="tab === t ? 'btn-primary' : 'btn-secondary'" @click="setTab(t)">
         {{ { overview: '概览', components: '组件管理', vms: 'VM 列表', jobs: '任务历史', rollback: '回滚操作' }[t] }}
       </button>
     </div>
@@ -112,38 +112,49 @@ const jobStatusLabel: Record<string, string> = {
 
     <!-- 概览 -->
     <div v-else-if="tab === 'overview' && host" class="card">
-      <table>
-        <tbody>
-          <tr><td style="width: 140px; color: var(--text-secondary);">状态</td><td>{{ host.status }}</td></tr>
-          <tr><td style="color: var(--text-secondary);">地址</td><td>{{ host.host }}:{{ host.port }}（{{ host.username }}@{{ host.auth_type }}）</td></tr>
-          <tr><td style="color: var(--text-secondary);">主机密钥指纹</td><td style="font-family: monospace; font-size: 12px;">{{ host.host_key_fingerprint || '未获取' }}</td></tr>
-          <tr><td style="color: var(--text-secondary);">PVE 版本</td><td>{{ host.pve_version || '未知（点「探测」获取）' }}</td></tr>
-          <tr><td style="color: var(--text-secondary);">检测脚本</td><td>{{ host.agent_deployed ? '已部署' : '未部署' }}</td></tr>
-          <tr><td style="color: var(--text-secondary);">最近检查</td><td>{{ host.last_check || '—' }}</td></tr>
-        </tbody>
-      </table>
+      <div class="table-container">
+        <table>
+          <tbody>
+            <tr><td style="width: 120px; color: var(--text-secondary); white-space: nowrap;">状态</td><td>{{ host.status }}</td></tr>
+            <tr><td style="color: var(--text-secondary); white-space: nowrap;">地址</td><td style="word-break: break-all;">{{ host.host }}:{{ host.port }}（{{ host.username }}@{{ host.auth_type }}）</td></tr>
+            <tr><td style="color: var(--text-secondary); white-space: nowrap;">主机密钥指纹</td><td style="font-family: monospace; font-size: 12px; word-break: break-all;">{{ host.host_key_fingerprint || '未获取' }}</td></tr>
+            <tr><td style="color: var(--text-secondary); white-space: nowrap;">PVE 版本</td><td>{{ host.pve_version || '未知（点「探测」获取）' }}</td></tr>
+            <tr><td style="color: var(--text-secondary); white-space: nowrap;">检测脚本</td><td>{{ host.agent_deployed ? '已部署' : '未部署' }}</td></tr>
+            <tr><td style="color: var(--text-secondary); white-space: nowrap;">最近检查</td><td>{{ host.last_check || '—' }}</td></tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <!-- 组件管理 -->
     <div v-else-if="tab === 'components'" class="card">
-      <table>
-        <thead><tr><th>组件</th><th>状态</th><th>说明</th><th>操作</th></tr></thead>
-        <tbody>
-          <tr v-for="c in compActions" :key="c.name">
-            <td style="font-weight: 600;">{{ c.label }}</td>
-            <td>
-              <span class="badge" :class="compInstalled(c.name) ? 'badge-online' : 'badge-unknown'">
-                {{ compInstalled(c.name) ? '已安装' : '未安装' }}
-              </span>
-            </td>
-            <td style="font-size: 13px; color: var(--text-secondary);">{{ c.note }}</td>
-            <td style="white-space: nowrap;">
-              <button v-if="c.install" class="btn btn-sm btn-primary" @click="run(c.install!, '安装/更新')">安装/更新</button>
-              <button v-if="c.uninstall && compInstalled(c.name)" class="btn btn-sm btn-danger" @click="run(c.uninstall!, '卸载')">卸载</button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="table-container m-card-wrap">
+        <table class="m-card-table">
+          <thead><tr><th>组件</th><th>状态</th><th>说明</th><th>操作</th></tr></thead>
+          <tbody>
+            <tr v-for="c in compActions" :key="c.name">
+              <td class="m-card-title" style="font-weight: 600; white-space: nowrap;">
+                <span>{{ c.label }}</span>
+                <span class="badge m-only-badge" :class="compInstalled(c.name) ? 'badge-online' : 'badge-unknown'">
+                  {{ compInstalled(c.name) ? '已安装' : '未安装' }}
+                </span>
+              </td>
+              <td class="m-card-hide" data-label="状态">
+                <span class="badge" :class="compInstalled(c.name) ? 'badge-online' : 'badge-unknown'">
+                  {{ compInstalled(c.name) ? '已安装' : '未安装' }}
+                </span>
+              </td>
+              <td class="m-card-block" data-label="说明" style="font-size: 13px; color: var(--text-secondary); min-width: 180px;">{{ c.note }}</td>
+              <td class="m-card-actions" :class="{ 'm-card-hide': !c.install && (!c.uninstall || !compInstalled(c.name)) }" style="white-space: nowrap;">
+                <div style="display: inline-flex; gap: 6px;">
+                  <button v-if="c.install" class="btn btn-sm btn-primary" @click="run(c.install!, '安装/更新')">安装/更新</button>
+                  <button v-if="c.uninstall && compInstalled(c.name)" class="btn btn-sm btn-danger" @click="run(c.uninstall!, '卸载')">卸载</button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <!-- VM 列表 -->
@@ -151,45 +162,51 @@ const jobStatusLabel: Record<string, string> = {
       <div style="margin-bottom: 12px;">
         <button class="btn btn-primary" @click="run(() => vmsApi.sync(hostId), 'VM 同步')">同步 VM 列表</button>
       </div>
-      <table>
-        <thead><tr><th>VMID</th><th>名称</th><th>UUID</th><th>状态</th></tr></thead>
-        <tbody>
-          <tr v-for="v in vms" :key="v.id">
-            <td>{{ v.vmid }}</td>
-            <td>{{ v.name || '—' }}</td>
-            <td style="font-family: monospace; font-size: 12px;">{{ v.uuid || '—' }}</td>
-            <td>{{ v.status }}</td>
-          </tr>
-          <tr v-if="!vms.length"><td colspan="4" style="text-align: center; color: #888;">暂无 VM 记录，点「同步 VM 列表」</td></tr>
-        </tbody>
-      </table>
+      <div class="table-container m-card-wrap">
+        <table class="m-card-table">
+          <thead><tr><th>VMID</th><th>名称</th><th>UUID</th><th>状态</th></tr></thead>
+          <tbody>
+            <tr v-for="v in vms" :key="v.id">
+              <td class="m-card-title"><span>VM {{ v.vmid }}<span class="m-only-inline" v-if="v.name"> · {{ v.name }}</span></span></td>
+              <td data-label="名称">{{ v.name || '—' }}</td>
+              <td class="m-card-block" data-label="UUID" style="font-family: monospace; font-size: 12px; word-break: break-all;">{{ v.uuid || '—' }}</td>
+              <td data-label="状态">{{ v.status }}</td>
+            </tr>
+            <tr v-if="!vms.length" class="m-card-empty"><td colspan="4" style="text-align: center; color: #888;">暂无 VM 记录，点「同步 VM 列表」</td></tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <!-- 任务历史 -->
     <div v-else-if="tab === 'jobs'" class="card">
-      <table>
-        <thead><tr><th>ID</th><th>类型</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead>
-        <tbody>
-          <tr v-for="j in jobs" :key="j.id">
-            <td>#{{ j.id }}</td>
-            <td>{{ j.kind }}</td>
-            <td>{{ jobStatusLabel[j.status] || j.status }}</td>
-            <td>{{ j.created_at }}</td>
-            <td>
-              <router-link class="todo-link" :to="'/jobs'" style="font-size: 13px; color: var(--accent);">详情</router-link>
-              <button v-if="['failed','rolled_back','abandoned'].includes(j.status)" class="btn btn-sm btn-secondary"
-                @click="run(() => jobsApi.retry(j.id), '重跑')">重跑</button>
-            </td>
-          </tr>
-          <tr v-if="!jobs.length"><td colspan="5" style="text-align: center; color: #888;">暂无任务</td></tr>
-        </tbody>
-      </table>
+      <div class="table-container m-card-wrap">
+        <table class="m-card-table">
+          <thead><tr><th>ID</th><th>类型</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead>
+          <tbody>
+            <tr v-for="j in jobs" :key="j.id">
+              <td class="m-card-title">#{{ j.id }}</td>
+              <td data-label="类型">{{ j.kind }}</td>
+              <td data-label="状态">{{ jobStatusLabel[j.status] || j.status }}</td>
+              <td data-label="创建时间" style="white-space: nowrap;">{{ j.created_at }}</td>
+              <td class="m-card-actions" style="white-space: nowrap;">
+                <div style="display: inline-flex; align-items: center; gap: 8px;">
+                  <router-link class="btn btn-sm btn-secondary" :to="'/jobs'" style="text-decoration: none;">详情</router-link>
+                  <button v-if="['failed','rolled_back','abandoned'].includes(j.status)" class="btn btn-sm btn-primary"
+                    @click="run(() => jobsApi.retry(j.id), '重跑')">重跑</button>
+                </div>
+              </td>
+            </tr>
+            <tr v-if="!jobs.length" class="m-card-empty"><td colspan="5" style="text-align: center; color: #888;">暂无任务</td></tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <!-- 回滚操作 -->
     <div v-else-if="tab === 'rollback'" class="card">
       <h3 style="margin-bottom: 12px;">母机优化回滚（恢复到上次备份）</h3>
-      <div style="display: flex; gap: 8px;">
+      <div style="display: flex; gap: 8px; flex-wrap: wrap;">
         <button v-if="compInstalled('nosub')" class="btn btn-sm btn-danger"
           @click="run(() => optimizeApi.rollback(hostId, 'nosub'), '回滚初始化')">回滚一键初始化</button>
         <button v-if="compInstalled('optimize')" class="btn btn-sm btn-danger"

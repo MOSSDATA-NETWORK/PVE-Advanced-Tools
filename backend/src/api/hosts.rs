@@ -8,6 +8,7 @@ use crate::{AppState, db};
 #[derive(Deserialize)]
 pub struct ScanVmRequest {
     pub vmid: String,
+    pub allow_running: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -291,7 +292,17 @@ pub async fn scan_vm(State(state): State<Arc<AppState>>, jar: CookieJar, Path(id
     // 同一台主机一次只扫一块盘
     let lock = state.job_locks.get(id);
     let _guard = lock.lock().await;
-    let output = match crate::deploy::run_disk_scan(&host.host, host.port as u16, &host.username, &auth, &body.vmid, Some(&state.known_hosts_path)).await {
+    let allow_running = body.allow_running.unwrap_or(true);
+    let output = match crate::deploy::run_disk_scan_opts(
+        &host.host,
+        host.port as u16,
+        &host.username,
+        &auth,
+        &body.vmid,
+        Some(&state.known_hosts_path),
+        allow_running,
+        true,
+    ).await {
         Ok(o) => o,
         Err(e) => return Json(json!({"ok": false, "error": format!("扫描失败: {}", e)})),
     };

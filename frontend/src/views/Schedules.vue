@@ -25,6 +25,7 @@ const form = ref({
   dow: 'MON',
   time: '03:00',
   interval: 6,
+  diskFallback: false,
 })
 
 const weekdays = [
@@ -94,7 +95,7 @@ async function load() {
 }
 
 function openDialog() {
-  form.value = { hostId: '', freq: 'daily', dow: 'MON', time: '03:00', interval: 6 }
+  form.value = { hostId: '', freq: 'daily', dow: 'MON', time: '03:00', interval: 6, diskFallback: false }
   saveError.value = ''
   show.value = true
   nextTick(() => scopeInput.value?.focus())
@@ -121,7 +122,11 @@ async function save() {
   saveError.value = ''
   try {
     const hostId = form.value.hostId === '' ? null : Number(form.value.hostId)
-    const res = await schedulesApi.create({ host_id: hostId, cron_expr: expr })
+    const res = await schedulesApi.create({
+      host_id: hostId,
+      cron_expr: expr,
+      disk_fallback: form.value.diskFallback,
+    })
     if (!res.ok) {
       saveError.value = res.error || '保存失败'
       return
@@ -139,6 +144,20 @@ async function toggle(row: any) {
   message.value = ''
   try {
     const res = await schedulesApi.update(row.id, { enabled: !row.enabled })
+    if (!res.ok) {
+      message.value = res.error || '操作失败'
+      return
+    }
+    await load()
+  } catch (e: any) {
+    message.value = e.response?.data?.error || '操作失败'
+  }
+}
+
+async function toggleDiskFallback(row: any) {
+  message.value = ''
+  try {
+    const res = await schedulesApi.update(row.id, { disk_fallback: !row.disk_fallback })
     if (!res.ok) {
       message.value = res.error || '操作失败'
       return
@@ -172,26 +191,29 @@ async function remove(row: any) {
         <h1 class="page-title">定时扫描</h1>
         <p class="page-subtitle">按北京时间自动扫描。主机繁忙时会先等待，仍然繁忙则跳过剩下的 VM。</p>
       </div>
-      <button class="btn btn-primary" @click="openDialog">添加定时扫描</button>
+      <div class="page-actions">
+        <button class="btn btn-primary" @click="openDialog">添加定时扫描</button>
+      </div>
     </div>
 
     <div v-if="message" style="margin-bottom: 16px; padding: 12px 16px; border-radius: 12px; background: rgba(255,59,48,0.08); border: 1px solid rgba(255,59,48,0.2);">
       <span style="font-size: 14px;">{{ message }}</span>
     </div>
 
-    <div class="card">
+    <div class="card card-list-shell">
       <div v-if="loading" style="text-align: center; padding: 40px;">
         <div class="spinner" style="margin: 0 auto;"></div>
       </div>
       <div v-else-if="rows.length === 0" class="empty-state">
         <p>还没有定时扫描</p>
       </div>
-      <div v-else class="table-container">
-        <table style="word-break: keep-all;">
+      <div v-else class="table-container m-card-wrap">
+        <table class="m-card-table" style="word-break: keep-all;">
           <thead>
             <tr>
               <th>范围</th>
               <th>执行时间</th>
+              <th>QA 不可用磁盘检测</th>
               <th>下次执行</th>
               <th>上次执行</th>
               <th>状态</th>
@@ -200,14 +222,26 @@ async function remove(row: any) {
           </thead>
           <tbody>
             <tr v-for="row in rows" :key="row.id">
-              <td>{{ row.host_id == null ? '全部主机' : (hostMap[row.host_id] || `主机 #${row.host_id}`) }}</td>
-              <td>{{ cronText(row.cron_expr) }}</td>
-              <td style="font-size: 13px; color: var(--text-secondary);">{{ formatTime(row.next_run) }}</td>
-              <td style="font-size: 13px; color: var(--text-secondary);">{{ formatTime(row.last_run) }}</td>
-              <td>
+              <td class="m-card-title">
+                <span>{{ row.host_id == null ? '全部主机' : (hostMap[row.host_id] || `主机 #${row.host_id}`) }}</span>
+              </td>
+              <td data-label="执行时间">{{ cronText(row.cron_expr) }}</td>
+              <td data-label="QA 不可用磁盘检测">
+                <div style="display: inline-flex; align-items: center; gap: 8px;">
+                  <span :class="['badge', row.disk_fallback ? 'badge-confirmed' : 'badge-unknown']">
+                    {{ row.disk_fallback ? '开启' : '关闭' }}
+                  </span>
+                  <button class="btn btn-sm btn-secondary" @click="toggleDiskFallback(row)">
+                    {{ row.disk_fallback ? '关闭' : '开启' }}
+                  </button>
+                </div>
+              </td>
+              <td data-label="下次执行" style="font-size: 13px; color: var(--text-secondary);">{{ formatTime(row.next_run) }}</td>
+              <td data-label="上次执行" style="font-size: 13px; color: var(--text-secondary);">{{ formatTime(row.last_run) }}</td>
+              <td data-label="状态">
                 <span :class="['badge', row.enabled ? 'badge-clean' : 'badge-unknown']">{{ row.enabled ? '启用' : '停用' }}</span>
               </td>
-              <td>
+              <td class="m-card-actions">
                 <div style="display: flex; gap: 8px;">
                   <button class="btn btn-sm btn-secondary" @click="toggle(row)">{{ row.enabled ? '停用' : '启用' }}</button>
                   <button class="btn btn-sm btn-danger" @click="remove(row)">删除</button>
@@ -251,6 +285,17 @@ async function remove(row: any) {
               v-model="form.interval"
               :options="intervals.map(n => ({ value: n, label: `${n} 小时` }))"
             />
+          </div>
+          <div class="form-group" style="padding: 12px 14px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg);">
+            <label style="display: flex; align-items: flex-start; gap: 10px; cursor: pointer; user-select: none;">
+              <input type="checkbox" v-model="form.diskFallback" style="margin-top: 3px;" />
+              <div>
+                <div style="font-size: 14px; font-weight: 500; color: var(--text);">QA 无法使用时进行磁盘检测</div>
+                <div style="font-size: 12.5px; color: var(--text-secondary); margin-top: 4px; line-height: 1.55;">
+                  当运行中的 VM 未安装或禁用 QEMU Guest Agent 时，自动用只读隔离临时小虚拟机检查磁盘（LVM-thin 自动建只读快照并清理，无需关机或复制整盘）。关闭则仅标记为「待检测」。
+                </div>
+              </div>
+            </label>
           </div>
           <p v-if="saveError" style="color: var(--red); font-size: 13px; margin: 0;">{{ saveError }}</p>
         </div>

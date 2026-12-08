@@ -71,6 +71,13 @@ const ACTION_LABELS: Record<string, string> = {
   'qos.token.issue': '签发节点接入令牌',
   'settings.put': '修改平台设置',
   'system.update': '平台在线更新',
+  'team.invite_create': '生成团队邀请链接',
+  'team.invite_accept': '受邀加入团队',
+  'team.invite_revoke': '撤销团队邀请',
+  'team.user_role': '调整成员角色',
+  'team.user_toggle': '启停团队成员',
+  'team.user_reset_mfa': '重置成员二次验证',
+  'team.user_delete': '删除团队成员',
   'vm.rebind': 'VM 标识自动重绑',
   'job.create': '创建主机任务',
   'job.retry': '重试主机任务',
@@ -97,6 +104,8 @@ const JOB_KIND_LABELS: Record<string, string> = {
 
 const TARGET_TYPE_LABELS: Record<string, string> = {
   host: '主机',
+  user: '成员',
+  invite: '邀请',
   notification: '通知渠道',
   alert_rule: '告警规则',
   schedule: '定时扫描',
@@ -155,10 +164,15 @@ function formatDetail(l: any): string {
   if (l.action === 'schedule.update') {
     if (raw === 'enabled=true') return '已启用定时扫描'
     if (raw === 'enabled=false') return '已停用定时扫描'
+    const m = raw.match(/^enabled=(true|false)\s+disk_fallback=(true|false)$/)
+    if (m) return `状态：${m[1] === 'true' ? '启用' : '停用'}，QA 不可用磁盘检测：${m[2] === 'true' ? '开启' : '关闭'}`
   }
   if (l.action === 'schedule.create') {
-    const m = raw.match(/^cron_expr=(.+?)\s+host_id=(\S+)$/)
-    if (m) return `计划：${m[1]}，范围：${m[2] === 'null' ? '全部主机' : '主机 #' + m[2]}`
+    const m = raw.match(/^cron_expr=(.+?)\s+host_id=(\S+)(?:\s+disk_fallback=(true|false))?$/)
+    if (m) {
+      const df = m[3] ? `，QA 不可用磁盘检测：${m[3] === 'true' ? '开启' : '关闭'}` : ''
+      return `计划：${m[1]}，范围：${m[2] === 'null' ? '全部主机' : '主机 #' + m[2]}${df}`
+    }
   }
   return raw
 }
@@ -201,8 +215,8 @@ function changePage(page: number) {
         <h1 class="page-title">审计日志</h1>
         <p class="page-subtitle">记录管理员操作与系统后台任务，含操作人、对象与明细</p>
       </div>
-      <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
-        <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-secondary); cursor: pointer; user-select: none;">
+      <div class="page-actions">
+        <label class="audit-sys-toggle">
           <input type="checkbox" v-model="excludeSystem" @change="onFilterChange" />
           隐藏系统定时任务
         </label>
@@ -211,7 +225,7 @@ function changePage(page: number) {
       </div>
     </div>
 
-    <div class="card">
+    <div class="card card-list-shell">
       <div v-if="loading" style="text-align: center; padding: 40px;">
         <div class="spinner" style="margin: 0 auto;"></div>
       </div>
@@ -219,8 +233,8 @@ function changePage(page: number) {
         <p>暂无审计记录</p>
       </div>
       <div v-else>
-        <div class="table-container">
-          <table>
+        <div class="table-container m-card-wrap">
+          <table class="m-card-table">
             <thead>
               <tr>
                 <th>时间</th>
@@ -233,23 +247,29 @@ function changePage(page: number) {
             </thead>
             <tbody>
               <tr v-for="l in logs" :key="l.id">
-                <td style="font-size: 13px; color: var(--text-secondary); white-space: nowrap;">{{ formatTime(l.created_at) }}</td>
-                <td style="white-space: nowrap;">
+                <td class="m-card-title" style="font-size: 13px; color: var(--text-secondary); white-space: nowrap;">
+                  <span>{{ formatTime(l.created_at) }}</span>
+                  <span v-if="l.actor === 'system'" class="badge badge-unknown m-only-badge">系统定时</span>
+                  <span v-else class="m-only-inline" style="font-size: 13px; font-weight: 600; color: var(--text);">{{ l.actor }}</span>
+                </td>
+                <td class="m-card-hide" style="white-space: nowrap;">
                   <span v-if="l.actor === 'system'" class="badge badge-unknown" title="后台调度器自动触发">系统定时</span>
                   <span v-else style="font-weight: 600;">{{ l.actor }}</span>
                 </td>
-                <td>
-                  <div style="font-weight: 500; font-size: 13px;">{{ actionLabel(l.action) }}</div>
-                  <div v-if="actionLabel(l.action) !== l.action" style="font-size: 11px; color: var(--text-tertiary); font-family: monospace;">{{ l.action }}</div>
+                <td data-label="操作">
+                  <div>
+                    <div style="font-weight: 500; font-size: 13px;">{{ actionLabel(l.action) }}</div>
+                    <div v-if="actionLabel(l.action) !== l.action" style="font-size: 11px; color: var(--text-tertiary); font-family: monospace;">{{ l.action }}</div>
+                  </div>
                 </td>
-                <td style="font-size: 13px; white-space: nowrap;">{{ formatTarget(l) }}</td>
-                <td style="font-size: 13px; color: var(--text-secondary); max-width: 360px; word-break: break-all;">{{ formatDetail(l) }}</td>
-                <td style="font-size: 12px; color: var(--text-tertiary);">{{ l.ip || '-' }}</td>
+                <td data-label="对象" style="font-size: 13px; white-space: nowrap;">{{ formatTarget(l) }}</td>
+                <td class="m-card-block" data-label="详情" style="font-size: 13px; color: var(--text-secondary); max-width: 360px; word-break: break-all;">{{ formatDetail(l) }}</td>
+                <td data-label="IP" style="font-size: 12px; color: var(--text-tertiary);">{{ l.ip || '-' }}</td>
               </tr>
             </tbody>
           </table>
         </div>
-        <div style="display: flex; align-items: center; justify-content: space-between; padding: 16px 0 4px;">
+        <div style="display: flex; align-items: center; justify-content: space-between; padding: 16px 0 4px; flex-wrap: wrap; gap: 10px;">
           <span style="font-size: 13px; color: var(--text-secondary);">共 {{ total }} 条，第 {{ currentPage }}/{{ totalPages }} 页</span>
           <div style="display: flex; gap: 8px;">
             <button class="btn btn-sm btn-secondary" :disabled="currentPage <= 1" @click="changePage(currentPage - 1)">上一页</button>
@@ -260,3 +280,21 @@ function changePage(page: number) {
     </div>
   </div>
 </template>
+
+<style scoped>
+.audit-sys-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+@media (max-width: 768px) {
+  .audit-sys-toggle {
+    flex: 1 1 100%;
+    padding: 2px 0;
+  }
+}
+</style>

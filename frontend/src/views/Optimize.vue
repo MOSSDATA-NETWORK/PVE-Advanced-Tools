@@ -184,7 +184,7 @@ function parseStatus(hostId: number) {
         <h1 class="page-title">母机优化</h1>
         <p class="page-subtitle">一键初始化（换源/去弹窗）与内核参数自适应优化，所有改动支持备份回滚</p>
       </div>
-      <div style="display: flex; gap: 8px;">
+      <div class="page-actions">
         <button class="btn btn-secondary" @click="batchRun('init', '一键初始化')" :disabled="busy !== null">批量初始化</button>
         <button class="btn btn-secondary" @click="openBatchTune" :disabled="busy !== null">批量优化</button>
       </div>
@@ -195,18 +195,18 @@ function parseStatus(hostId: number) {
       <span style="font-size: 14px;">{{ notice.text }}</span>
     </div>
 
-    <div class="card" id="init">
+    <div class="card card-list-shell" id="init">
       <div v-if="loading" style="text-align: center; padding: 40px;"><div class="spinner" style="margin: 0 auto;"></div></div>
-      <div v-else class="table-container">
-        <table>
+      <div v-else class="table-container m-card-wrap">
+        <table class="m-card-table">
           <thead><tr><th>主机</th><th>PVE 版本</th><th>初始化</th><th>参数优化</th><th>操作</th></tr></thead>
           <tbody>
             <tr v-for="h in hosts" :key="h.id">
-              <td style="font-weight: 600;">{{ h.name }}</td>
-              <td style="font-size: 12px; color: var(--text-secondary);">{{ h.pve_version?.split(' ')[0] || '-' }}</td>
-              <td><span :class="['badge', compInstalled(h.id, 'nosub') ? 'badge-online' : 'badge-unknown']">{{ compInstalled(h.id, 'nosub') ? '已初始化' : '未初始化' }}</span></td>
-              <td><span :class="['badge', compInstalled(h.id, 'optimize') ? 'badge-online' : 'badge-unknown']">{{ compInstalled(h.id, 'optimize') ? '已优化' : '未优化' }}</span></td>
-              <td>
+              <td class="m-card-title" style="font-weight: 600;">{{ h.name }}</td>
+              <td data-label="PVE 版本" style="font-size: 12px; color: var(--text-secondary);">{{ h.pve_version?.split(' ')[0] || '-' }}</td>
+              <td data-label="初始化"><span :class="['badge', compInstalled(h.id, 'nosub') ? 'badge-online' : 'badge-unknown']">{{ compInstalled(h.id, 'nosub') ? '已初始化' : '未初始化' }}</span></td>
+              <td data-label="参数优化"><span :class="['badge', compInstalled(h.id, 'optimize') ? 'badge-online' : 'badge-unknown']">{{ compInstalled(h.id, 'optimize') ? '已优化' : '未优化' }}</span></td>
+              <td class="m-card-actions">
                 <div style="display: flex; gap: 8px; flex-wrap: wrap;">
                   <button v-if="tab === 'init'" class="btn btn-sm btn-primary" @click="run(h.id, 'init', '一键初始化')" :disabled="busy !== null">初始化</button>
                   <button v-if="tab === 'tune'" class="btn btn-sm btn-primary" @click="openTune(h)" :disabled="busy !== null">参数优化</button>
@@ -215,7 +215,7 @@ function parseStatus(hostId: number) {
                   <button v-if="tab === 'rollback' && compInstalled(h.id, 'nosub')" class="btn btn-sm btn-danger" @click="rollback(h.id, 'nosub')" :disabled="busy !== null">回滚初始化</button>
                   <button v-if="tab === 'rollback' && compInstalled(h.id, 'optimize')" class="btn btn-sm btn-danger" @click="rollback(h.id, 'optimize')" :disabled="busy !== null">回滚优化</button>
                 </div>
-                <div v-if="parseStatus(h.id)" style="font-size: 12px; color: var(--text-tertiary); margin-top: 6px;">
+                <div v-if="parseStatus(h.id)" style="font-size: 12px; color: var(--text-tertiary); margin-top: 6px; width: 100%;">
                   备份：nosub [{{ parseStatus(h.id).nosub_backups || '无' }}] optimize [{{ parseStatus(h.id).optimize_backups || '无' }}]
                 </div>
               </td>

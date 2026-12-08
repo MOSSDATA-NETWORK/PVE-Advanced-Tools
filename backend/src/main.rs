@@ -51,7 +51,7 @@ async fn run_migrations(pool: &sqlx::SqlitePool) -> anyhow::Result<()> {
         .execute(pool)
         .await?;
 
-    let migrations: [(&str, &str); 10] = [
+    let migrations: [(&str, &str); 12] = [
         ("001_init", include_str!("../migrations/001_init.sql")),
         ("002_p0", include_str!("../migrations/002_p0.sql")),
         ("003_p1", include_str!("../migrations/003_p1.sql")),
@@ -62,6 +62,8 @@ async fn run_migrations(pool: &sqlx::SqlitePool) -> anyhow::Result<()> {
         ("008_result_history", include_str!("../migrations/008_result_history.sql")),
         ("009_netguard_domains", include_str!("../migrations/009_netguard_domains.sql")),
         ("010_host_sort_order", include_str!("../migrations/010_host_sort_order.sql")),
+        ("011_team_rbac", include_str!("../migrations/011_team_rbac.sql")),
+        ("012_schedule_disk_fallback", include_str!("../migrations/012_schedule_disk_fallback.sql")),
     ];
 
     for (name, sql) in migrations {

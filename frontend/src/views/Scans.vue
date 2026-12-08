@@ -10,6 +10,10 @@ const loading = ref(true)
 const total = ref(0)
 const pageSize = ref(20)
 const currentPage = ref(1)
+const scanHostId = ref<string | number>('')
+const scanDiskFallback = ref(false)
+const startingScan = ref(false)
+const scanNotice = ref<{ ok: boolean; text: string } | null>(null)
 let refreshTimer: ReturnType<typeof setInterval> | null = null
 
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
@@ -89,6 +93,30 @@ function statusBadge(s: string) {
   return m[s] || 'badge-unknown'
 }
 
+async function startScan() {
+  startingScan.value = true
+  scanNotice.value = null
+  try {
+    const hid = scanHostId.value === '' ? undefined : Number(scanHostId.value)
+    const res = await scansApi.create(hid, scanDiskFallback.value)
+    if (res.ok) {
+      scanNotice.value = {
+        ok: true,
+        text: scanDiskFallback.value ? '扫描已启动（已开启 QA 不可用时自动磁盘检测）' : '扫描已启动',
+      }
+      currentPage.value = 1
+      await loadScans()
+      startAutoRefresh()
+    } else {
+      scanNotice.value = { ok: false, text: res.error || '扫描启动失败' }
+    }
+  } catch (e: any) {
+    scanNotice.value = { ok: false, text: e.response?.data?.error || '扫描启动失败' }
+  } finally {
+    startingScan.value = false
+  }
+}
+
 async function stopScan(scanId: number) {
   try {
     await scansApi.stop(scanId)
@@ -132,15 +160,36 @@ function getPageNumbers() {
 
 <template>
   <div>
-    <div class="page-header">
+    <div class="page-header" style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap;">
       <div>
         <h1 class="page-title">扫描记录</h1>
-        <p class="page-subtitle">查看历史扫描任务</p>
+        <p class="page-subtitle">发起手动滥用扫描并查看历史扫描任务与进度</p>
       </div>
-      <button class="btn btn-secondary" @click="loadScans()">刷新</button>
+      <div class="page-actions">
+        <AppleSelect
+          style="width: 160px;"
+          v-model="scanHostId"
+          :options="[{ value: '', label: '全部主机' }, ...hosts.map(h => ({ value: h.id, label: h.name }))]"
+        />
+        <label class="scan-fallback-toggle">
+          <input type="checkbox" v-model="scanDiskFallback" />
+          QA 不可用时磁盘检测
+        </label>
+        <button class="btn btn-primary" :disabled="startingScan" @click="startScan">
+          {{ startingScan ? '启动中...' : '开始扫描' }}
+        </button>
+        <button class="btn btn-secondary" @click="loadScans()">刷新</button>
+      </div>
     </div>
 
-    <div class="card">
+    <div v-if="scanNotice" style="margin-bottom: 16px; display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-radius: 12px;"
+      :style="{ background: scanNotice.ok ? 'rgba(52,199,89,0.08)' : 'rgba(255,59,48,0.08)', border: '1px solid ' + (scanNotice.ok ? 'rgba(52,199,89,0.2)' : 'rgba(255,59,48,0.2)') }">
+      <span style="font-size: 16px;">{{ scanNotice.ok ? '✅' : '❌' }}</span>
+      <span style="font-size: 14px; flex: 1;">{{ scanNotice.text }}</span>
+      <button class="btn btn-sm btn-secondary" @click="scanNotice = null">关闭</button>
+    </div>
+
+    <div class="card card-list-shell">
       <div v-if="loading" style="text-align: center; padding: 40px;">
         <div class="spinner" style="margin: 0 auto;"></div>
       </div>
@@ -148,8 +197,8 @@ function getPageNumbers() {
         <p>暂无扫描记录</p>
       </div>
       <div v-else>
-        <div class="table-container">
-          <table style="word-break: keep-all;">
+        <div class="table-container m-card-wrap">
+          <table class="m-card-table" style="word-break: keep-all;">
             <thead>
               <tr>
                 <th>ID</th>
@@ -165,36 +214,40 @@ function getPageNumbers() {
             </thead>
             <tbody>
               <tr v-for="s in scans" :key="s.id">
-                <td style="font-weight: 600;">#{{ s.id }}</td>
-                <td>{{ s.host_id ? (hostMap[s.host_id] || `主机 #${s.host_id}`) : '全部' }}</td>
-                <td>
-                  <div style="display: flex; align-items: center; gap: 8px;">
-                    <span :class="['badge', statusBadge(s.status)]">{{ statusLabel(s.status) }}</span>
-                    <template v-if="s.status === 'running'">
-                      <div v-if="s.total_vms > 0" style="flex: 1; min-width: 60px;">
-                        <div style="background: var(--border); border-radius: 4px; height: 6px; overflow: hidden;">
-                          <div :style="{ width: progressPercent(s) + '%', height: '100%', background: 'var(--accent)', borderRadius: '4px', transition: 'width 0.3s' }"></div>
-                        </div>
-                        <div style="font-size: 11px; color: var(--text-tertiary); margin-top: 2px;">
-                          {{ (s.ga_count || 0) + (s.disk_count || 0) }}/{{ s.total_vms }}
-                        </div>
-                      </div>
-                      <div v-else class="spinner" style="width: 14px; height: 14px; border-width: 2px;"></div>
-                      <button class="btn btn-sm btn-danger" @click="stopScan(s.id)" title="停止扫描">停止</button>
-                    </template>
-                  </div>
-                  <div v-if="s.error" class="scan-error" :class="{ failed: s.status === 'failed' }">{{ s.error }}</div>
+                <td class="m-card-title" style="font-weight: 600;">
+                  <span>#{{ s.id }}<span class="m-only-inline"> · {{ s.host_id ? (hostMap[s.host_id] || `主机 #${s.host_id}`) : '全部主机' }}</span></span>
                 </td>
-                <td>{{ s.total_vms || '-' }}</td>
-                <td>{{ s.ga_count || '-' }}</td>
-                <td>{{ s.disk_count || '-' }}</td>
-                <td>
+                <td class="m-card-hide" data-label="主机">{{ s.host_id ? (hostMap[s.host_id] || `主机 #${s.host_id}`) : '全部' }}</td>
+                <td data-label="状态">
+                  <div style="display: flex; flex-direction: column; align-items: flex-end; gap: 4px; min-width: 0;">
+                    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end;">
+                      <span :class="['badge', statusBadge(s.status)]">{{ statusLabel(s.status) }}</span>
+                      <template v-if="s.status === 'running'">
+                        <div v-if="s.total_vms > 0" style="flex: 1; min-width: 60px;">
+                          <div style="background: var(--border); border-radius: 4px; height: 6px; overflow: hidden;">
+                            <div :style="{ width: progressPercent(s) + '%', height: '100%', background: 'var(--accent)', borderRadius: '4px', transition: 'width 0.3s' }"></div>
+                          </div>
+                          <div style="font-size: 11px; color: var(--text-tertiary); margin-top: 2px;">
+                            {{ (s.ga_count || 0) + (s.disk_count || 0) }}/{{ s.total_vms }}
+                          </div>
+                        </div>
+                        <div v-else class="spinner" style="width: 14px; height: 14px; border-width: 2px;"></div>
+                        <button class="btn btn-sm btn-danger" @click="stopScan(s.id)" title="停止扫描">停止</button>
+                      </template>
+                    </div>
+                    <div v-if="s.error" class="scan-error" :class="{ failed: s.status === 'failed' }">{{ s.error }}</div>
+                  </div>
+                </td>
+                <td data-label="VM 总数">{{ s.total_vms || '-' }}</td>
+                <td data-label="GA 检测">{{ s.ga_count || '-' }}</td>
+                <td data-label="磁盘检测">{{ s.disk_count || '-' }}</td>
+                <td data-label="命中数">
                   <span :style="{ color: s.found_count > 0 ? 'var(--red)' : 'var(--green)', fontWeight: 600 }">
                     {{ s.found_count }}
                   </span>
                 </td>
-                <td>{{ duration(s) }}</td>
-                <td style="font-size: 13px; color: var(--text-secondary);">{{ formatTime(s.created_at) }}</td>
+                <td data-label="耗时">{{ duration(s) }}</td>
+                <td data-label="时间" style="font-size: 13px; color: var(--text-secondary);">{{ formatTime(s.created_at) }}</td>
               </tr>
             </tbody>
           </table>
@@ -330,13 +383,29 @@ function getPageNumbers() {
   font-size: 13px;
 }
 
+.scan-fallback-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
 @media (max-width: 768px) {
+  .scan-fallback-toggle {
+    flex: 1 1 100%;
+    padding: 4px 0;
+  }
   .pagination {
     flex-direction: column;
     align-items: stretch;
   }
   .pagination-controls {
     justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
   }
 }
 </style>

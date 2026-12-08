@@ -17,14 +17,17 @@ export const hostsApi = {
 export const scansApi = {
   list: (limit = 20, offset = 0) => api.get('/scans', { params: { limit, offset } }).then(r => r.data),
   get: (id: number) => api.get(`/scans/${id}`).then(r => r.data),
-  create: (hostId?: number) => api.post('/scans', { host_id: hostId }).then(r => r.data),
+  create: (hostId?: number, diskFallback = false) =>
+    api.post('/scans', { host_id: hostId, disk_fallback: diskFallback }).then(r => r.data),
   stop: (id: number) => api.post(`/scans/${id}/stop`).then(r => r.data),
 }
 
 export const schedulesApi = {
   list: () => api.get('/schedules').then(r => r.data),
-  create: (data: { host_id: number | null; cron_expr: string }) => api.post('/schedules', data).then(r => r.data),
-  update: (id: number, data: { enabled: boolean }) => api.put(`/schedules/${id}`, data).then(r => r.data),
+  create: (data: { host_id: number | null; cron_expr: string; disk_fallback?: boolean }) =>
+    api.post('/schedules', data).then(r => r.data),
+  update: (id: number, data: { enabled?: boolean; disk_fallback?: boolean }) =>
+    api.put(`/schedules/${id}`, data).then(r => r.data),
   delete: (id: number) => api.delete(`/schedules/${id}`).then(r => r.data),
 }
 
@@ -75,8 +78,26 @@ export const hostkeyApi = {
 }
 
 export const authApi = {
+  me: () => api.get('/auth/me').then(r => r.data),
   changePassword: (data: { old_password: string; new_password: string }) => api.post('/auth/password', data).then(r => r.data),
   disableTotp: (password: string) => api.post('/auth/disable-totp', { password }).then(r => r.data),
+}
+
+export const teamApi = {
+  listUsers: () => api.get('/team/users').then(r => r.data),
+  updateRole: (id: number, role: string) => api.put(`/team/users/${id}/role`, { role }).then(r => r.data),
+  setEnabled: (id: number, enabled: boolean) => api.put(`/team/users/${id}/enabled`, { enabled }).then(r => r.data),
+  resetMfa: (id: number) => api.post(`/team/users/${id}/reset-mfa`).then(r => r.data),
+  deleteUser: (id: number) => api.delete(`/team/users/${id}`).then(r => r.data),
+  listInvites: () => api.get('/team/invites').then(r => r.data),
+  createInvite: (data: { role: string; note?: string; expires_hours?: number }) => api.post('/team/invites', data).then(r => r.data),
+  revokeInvite: (id: number) => api.delete(`/team/invites/${id}`).then(r => r.data),
+}
+
+export const inviteApi = {
+  inspect: (token: string) => api.get(`/invites/${encodeURIComponent(token)}`).then(r => r.data),
+  accept: (token: string, data: { username: string; password: string }) =>
+    api.post(`/invites/${encodeURIComponent(token)}/accept`, data).then(r => r.data),
 }
 
 export const passkeyApi = {

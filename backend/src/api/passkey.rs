@@ -219,6 +219,17 @@ pub async fn login_finish(
 
     match crate::passkey::verify_authentication(&state.db, &auth_resp, &challenge).await {
         Ok(Some(user_id)) => {
+            // 检查账号是否已停用
+            let enabled: i64 = sqlx::query_scalar("SELECT enabled FROM users WHERE id = ?")
+                .bind(user_id)
+                .fetch_optional(&state.db)
+                .await
+                .unwrap_or(None)
+                .unwrap_or(0);
+            if enabled == 0 {
+                return (jar, Json(json!({"ok": false, "error": "该账号已被停用，请联系管理员"})));
+            }
+
             // 清除 challenge
             sqlx::query("DELETE FROM settings WHERE key = 'passkey_auth_challenge'")
                 .execute(&state.db)

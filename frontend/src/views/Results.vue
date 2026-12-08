@@ -127,7 +127,7 @@ const EVIDENCE_FIXED: Record<string, { label: string; desc: string }> = {
 interface EvidenceItem { raw: string; label: string; desc: string; items?: string[] }
 
 const FARM_PLACE: Record<string, string> = {
-  container: '容器', process: '进程', compose: '编排文件', files: '程序文件',
+  container: '容器', process: '进程', compose: '编排文件', files: '程序文件', service: '系统服务',
 }
 
 function farmItem(raw: string): string {
@@ -153,16 +153,17 @@ function evidenceItems(e: string | null | undefined): EvidenceItem[] {
     detailMap[key] = [...(detailMap[key] || []), ...vals]
   }
   return head.split(/\s+/).filter(Boolean).map((t): EvidenceItem => {
-    const m = t.match(/^(svc|hist|net|jeeyio|panel_hist|farm):(\d+)$/)
+    const m = t.match(/^(svc|hist|net|jeeyio|panel_hist|farm|honeypot):(\d+)$/)
     if (m) {
       const n = Number(m[2])
       let items = detailMap[m[1]]
-      if (m[1] === 'farm' && items) items = items.map(farmItem)
+      if ((m[1] === 'farm' || m[1] === 'honeypot') && items) items = items.map(farmItem)
       if (m[1] === 'svc') return { raw: t, label: `可疑系统服务 × ${n}`, desc: `在 /etc/systemd/system/ 下发现 ${n} 个名称含 incus / shlii / nodehatch 的服务文件——安装了切鸡或机场相关服务`, items }
       if (m[1] === 'hist') return { raw: t, label: `可疑命令历史 × ${n}`, desc: `命令历史（root 与各用户）中有 ${n} 条安装或运行 shlii.io / incushlii / nodehatch / jeeyio 相关程序的命令——装过或用过的证据。只是测连通、打开网页或查看的命令不计入；命令里的令牌和密码已遮盖`, items }
       if (m[1] === 'jeeyio') return { raw: t, label: `jeeyio 域名引用 × ${n}`, desc: `进程或配置文件中有 ${n} 处 jeeyio.com / jeeyio.net。只按域名匹配，不看 IP；日志、访问记录和命令历史不计入`, items }
       if (m[1] === 'panel_hist') return { raw: t, label: `分销面板命令历史 × ${n}`, desc: `命令历史中有 ${n} 条安装或操作 NarwhalCloud agent 的命令——装过的证据。只是测连通或打开网页的命令不计入；命令里的令牌和密码已遮盖`, items }
       if (m[1] === 'farm') return { raw: t, label: `卖流量程序 × ${n}`, desc: `发现 ${n} 种出售本机带宽的程序，把 VM 的流量卖给代理网络。只记录程序名和发现位置`, items }
+      if (m[1] === 'honeypot') return { raw: t, label: `VPS 蜜罐程序 × ${n}`, desc: `发现 ${n} 种 VPS 蜜罐程序（如 T-Pot / Cowrie / HFish / Dionaea / Endlessh / OpenCanary 等），通过容器、进程、服务或安装目录命中`, items }
       return { raw: t, label: `可疑网络连接 × ${n}`, desc: `当前有 ${n} 条由可疑进程发起的网络连接——切鸡 / 机场程序正在联网运行`, items }
     }
     const fixed = EVIDENCE_FIXED[t]
@@ -237,7 +238,7 @@ function canDiskScan(r: any) {
 async function triggerDiskScan(row: any) {
   const hostName = hostMap.value[row.host_id] || `#${row.host_id}`
   askConfirm('磁盘扫描',
-    `确定对 VM ${row.vmid}（${hostName}）执行磁盘扫描？\n只支持已关机的 VM。只读检查磁盘里的文件，不会改动磁盘，约几秒到几分钟。`,
+    `确定对 VM ${row.vmid}（${hostName}）执行磁盘扫描？\n支持已关机及 QA 不可用的运行中 VM：只读接入隔离临时小虚拟机检查（LVM-thin 自动建只读快照并自动清理），不关机、不改动磁盘，约几秒到几分钟。`,
     '开始扫描',
     async () => {
       scanningId.value = row.id
@@ -282,12 +283,12 @@ function getPageNumbers() {
 
 <template>
   <div>
-    <div class="page-header" style="display: flex; justify-content: space-between; align-items: flex-start;">
+    <div class="page-header" style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px;">
       <div>
         <h1 class="page-title">检测结果</h1>
         <p class="page-subtitle">查看所有 VM 的检测状态</p>
       </div>
-      <div style="display: flex; gap: 12px;">
+      <div class="page-actions">
         <AppleSelect
           style="width: 170px;"
           v-model="filterHost"
@@ -307,7 +308,7 @@ function getPageNumbers() {
     <div v-if="needsDiskTotal > 0" class="card" style="margin-bottom: 16px; background: rgba(255,149,0,0.04); border: 1px solid rgba(255,149,0,0.15);">
       <div style="font-weight: 600;">{{ needsDiskTotal }} 台 VM 没能查清</div>
       <div style="font-size: 13px; color: var(--text-secondary); margin-top: 2px;">
-        VM 正在运行，但没有启用 Guest Agent、禁止执行命令、系统不支持（如 Windows），或检查超时。启用 Guest Agent 后重新扫描；关机后可在下方逐台磁盘扫描。
+        VM 正在运行，但没有启用 Guest Agent、禁止执行命令、系统不支持（如 Windows），或检查超时。可启用 Guest Agent 后重新扫描、在下方逐台执行只读磁盘扫描，或在「定时扫描」中开启「QA 无法使用时进行磁盘检测」。
       </div>
     </div>
 
@@ -319,7 +320,7 @@ function getPageNumbers() {
       <button class="btn btn-sm btn-secondary" @click="diskResult = null">关闭</button>
     </div>
 
-    <div class="card">
+    <div class="card card-list-shell">
       <div v-if="loading" style="text-align: center; padding: 40px;">
         <div class="spinner" style="margin: 0 auto;"></div>
       </div>
@@ -327,8 +328,8 @@ function getPageNumbers() {
         <p>暂无检测结果</p>
       </div>
       <div v-else>
-        <div class="table-container">
-          <table style="word-break: keep-all;">
+        <div class="table-container m-card-wrap">
+          <table class="m-card-table" style="word-break: keep-all;">
             <thead>
               <tr>
                 <th>VM ID</th>
@@ -343,25 +344,29 @@ function getPageNumbers() {
             </thead>
             <tbody>
               <tr v-for="r in results" :key="r.id">
-                <td style="font-weight: 600; white-space: nowrap;">VM {{ r.vmid }}</td>
-                <td>{{ hostMap[r.host_id] || `#${r.host_id}` }}</td>
-                <td><span :class="['badge', statusBadge(r.status)]">{{ statusLabel(r.status) }}</span></td>
-                <td style="font-size: 13px;">{{ methodLabel(r.method) }}</td>
-                <td style="font-size: 13px; max-width: 300px;">
+                <td class="m-card-title" style="font-weight: 600; white-space: nowrap;">
+                  <span>VM {{ r.vmid }}</span>
+                </td>
+                <td data-label="主机">{{ hostMap[r.host_id] || `#${r.host_id}` }}</td>
+                <td data-label="状态"><span :class="['badge', statusBadge(r.status)]">{{ statusLabel(r.status) }}</span></td>
+                <td data-label="检测方式" style="font-size: 13px;">{{ methodLabel(r.method) }}</td>
+                <td class="m-card-block" data-label="证据" style="font-size: 13px; max-width: 300px;">
                   <div style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center;">
                     <span v-for="t in evidenceItems(r.evidence)" :key="t.raw" class="evidence-tag">{{ t.label }}</span>
                     <button class="btn btn-sm btn-secondary" @click="openDetail(r)">详情</button>
                   </div>
                 </td>
-                <td style="font-size: 13px; color: var(--text-secondary);">{{ formatTime(r.first_seen) }}</td>
-                <td style="font-size: 13px; color: var(--text-secondary);">{{ formatTime(r.last_seen) }}</td>
-                <td>
-                  <button v-if="canDiskScan(r)"
-                    class="btn btn-sm btn-secondary"
-                    @click="triggerDiskScan(r)"
-                    :disabled="scanningId === r.id">
-                    {{ scanningId === r.id ? '扫描中...' : '磁盘扫描' }}
-                  </button>
+                <td data-label="首次发现" style="font-size: 13px; color: var(--text-secondary);">{{ formatTime(r.first_seen) }}</td>
+                <td data-label="最后检测" style="font-size: 13px; color: var(--text-secondary);">{{ formatTime(r.last_seen) }}</td>
+                <td class="m-card-actions" :class="{ 'm-card-hide': !canDiskScan(r) }">
+                  <div>
+                    <button v-if="canDiskScan(r)"
+                      class="btn btn-sm btn-secondary"
+                      @click="triggerDiskScan(r)"
+                      :disabled="scanningId === r.id">
+                      {{ scanningId === r.id ? '扫描中...' : '磁盘扫描' }}
+                    </button>
+                  </div>
                 </td>
               </tr>
             </tbody>

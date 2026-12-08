@@ -1,4 +1,4 @@
-use axum::{extract::{State, ConnectInfo}, http::HeaderMap, Json};
+use axum::{extract::{ConnectInfo, Extension, State}, http::HeaderMap, Json};
 use axum_extra::extract::CookieJar;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -64,6 +64,25 @@ pub struct PasswordRequest {
 pub async fn check_auth(State(state): State<Arc<AppState>>) -> Json<Value> {
     let initialized = crate::auth::is_initialized(&state.db).await;
     Json(json!({"ok": true, "initialized": initialized}))
+}
+
+/// 当前登录用户信息（用户名、角色与 MFA 状态）
+pub async fn me(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<crate::auth::CurrentUser>,
+) -> Json<Value> {
+    let factors = crate::auth::user_factors(&state.db, user.id).await.ok();
+    Json(json!({
+        "ok": true,
+        "user": {
+            "id": user.id,
+            "username": user.username,
+            "role": user.role.as_str(),
+            "role_label": user.role.label(),
+            "totp_enabled": factors.as_ref().map(|f| f.totp).unwrap_or(false),
+            "passkey_enabled": factors.as_ref().map(|f| f.passkey).unwrap_or(false),
+        }
+    }))
 }
 
 /// 首次运行 Setup（仅允许本机回环地址，防外部抢建管理员）

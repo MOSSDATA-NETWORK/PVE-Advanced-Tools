@@ -293,11 +293,36 @@ pub async fn ensure_script(host: &str, port: u16, user: &str, auth: &SshAuth, kn
     Ok(())
 }
 
+/// 检查一台 VM 的磁盘（allow_running=true 时允许对无 QA 的运行中 VM 做只读快照/共享挂载检测）
+pub async fn run_disk_scan_opts(
+    host: &str,
+    port: u16,
+    user: &str,
+    auth: &SshAuth,
+    vmid: &str,
+    known_hosts: Option<&str>,
+    allow_running: bool,
+    ensure: bool,
+) -> anyhow::Result<String> {
+    validate_vmid(vmid)?;
+    if ensure {
+        ensure_script(host, port, user, auth, known_hosts).await?;
+    }
+    let extra = if allow_running { " --allow-running" } else { "" };
+    ssh_exec_kh_tolerant(
+        host,
+        port,
+        user,
+        auth,
+        &format!("timeout -k 15 300 chicken-check --vmid {} --disk{}", vmid, extra),
+        known_hosts,
+    )
+    .await
+}
+
 /// 检查一台已关机 VM 的磁盘
 pub async fn run_disk_scan(host: &str, port: u16, user: &str, auth: &SshAuth, vmid: &str, known_hosts: Option<&str>) -> anyhow::Result<String> {
-    validate_vmid(vmid)?;
-    ensure_script(host, port, user, auth, known_hosts).await?;
-    ssh_exec_kh_tolerant(host, port, user, auth, &format!("timeout -k 15 300 chicken-check --vmid {} --disk", vmid), known_hosts).await
+    run_disk_scan_opts(host, port, user, auth, vmid, known_hosts, false, true).await
 }
 
 /// 检查远程脚本版本（可选指纹固定）

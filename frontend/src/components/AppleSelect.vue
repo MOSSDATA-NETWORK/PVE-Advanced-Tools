@@ -47,22 +47,23 @@ function updatePosition() {
   const trigger = triggerRef.value
   if (!trigger) return
   const rect = trigger.getBoundingClientRect()
-  const viewportW = window.innerWidth
-  const viewportH = window.innerHeight
-  const menuW = Math.max(rect.width, props.menuMinWidth ?? 0)
-  const measuredH = menuRef.value ? menuRef.value.offsetHeight : Math.min(props.options.length * 42 + 16, 260)
+  const viewportW = window.visualViewport?.width || window.innerWidth
+  const viewportH = window.visualViewport?.height || window.innerHeight
+  const menuW = Math.min(Math.max(rect.width, props.menuMinWidth ?? 0), viewportW - 16)
+  const measuredH = menuRef.value ? menuRef.value.offsetHeight : Math.min(props.options.length * 44 + 16, 280)
 
   const gap = 6
-  const spaceBelow = viewportH - rect.bottom - gap - 8
-  const spaceAbove = rect.top - gap - 8
+  const spaceBelow = viewportH - rect.bottom - gap - 10
+  const spaceAbove = rect.top - gap - 10
   const openUpward = spaceBelow < measuredH && spaceAbove > spaceBelow
 
   let left = rect.left
   if (left + menuW > viewportW - 8) {
     left = Math.max(8, viewportW - menuW - 8)
   }
+  if (left < 8) left = 8
 
-  const maxH = Math.max(120, Math.min(280, openUpward ? spaceAbove : spaceBelow))
+  const maxH = Math.max(120, Math.min(300, openUpward ? spaceAbove : spaceBelow))
   const style: Record<string, string> = {
     position: 'fixed',
     left: `${left}px`,
@@ -82,16 +83,18 @@ function updatePosition() {
 }
 
 function addGlobalListeners() {
-  document.addEventListener('mousedown', handleOutsideClick, true)
+  document.addEventListener('pointerdown', handleOutsideClick, true)
   document.addEventListener('keydown', handleKeydown)
   window.addEventListener('resize', updatePosition)
+  window.visualViewport?.addEventListener('resize', updatePosition)
   window.addEventListener('scroll', handleWindowScroll, true)
 }
 
 function removeGlobalListeners() {
-  document.removeEventListener('mousedown', handleOutsideClick, true)
+  document.removeEventListener('pointerdown', handleOutsideClick, true)
   document.removeEventListener('keydown', handleKeydown)
   window.removeEventListener('resize', updatePosition)
+  window.visualViewport?.removeEventListener('resize', updatePosition)
   window.removeEventListener('scroll', handleWindowScroll, true)
 }
 
@@ -124,7 +127,7 @@ function selectOption(opt: AppleSelectOption) {
   triggerRef.value?.focus()
 }
 
-function handleOutsideClick(e: MouseEvent) {
+function handleOutsideClick(e: Event) {
   const target = e.target as Node
   if (triggerRef.value?.contains(target) || menuRef.value?.contains(target)) return
   closeMenu()
@@ -312,6 +315,17 @@ onBeforeUnmount(removeGlobalListeners)
   transform: rotate(180deg);
   color: var(--accent);
 }
+
+@media (max-width: 768px) {
+  .apple-select-trigger {
+    min-height: 44px;
+    font-size: 16px;
+  }
+  .apple-select-sm .apple-select-trigger {
+    min-height: 36px;
+    font-size: 14px;
+  }
+}
 </style>
 
 <style>
@@ -393,5 +407,31 @@ onBeforeUnmount(removeGlobalListeners)
 .apple-select-check {
   color: var(--accent);
   flex-shrink: 0;
+}
+
+@media (max-width: 768px) {
+  .apple-select-trigger {
+    min-height: 44px;
+    font-size: 16px;
+  }
+  .apple-select-sm .apple-select-trigger {
+    min-height: 36px;
+    font-size: 14px;
+  }
+  .apple-select-menu {
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+  }
+  .apple-select-option {
+    min-height: 44px;
+    padding: 10px 12px;
+  }
+  .apple-select-option-label {
+    font-size: 15px;
+  }
+  .apple-select-option-desc {
+    font-size: 12px;
+    white-space: normal;
+  }
 }
 </style>

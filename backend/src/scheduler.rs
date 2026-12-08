@@ -112,14 +112,19 @@ async fn check_and_run_schedules(state: Arc<AppState>) -> anyhow::Result<()> {
             continue;
         }
 
-        tracing::info!("Running scheduled scan for host {:?}", schedule.host_id);
+        tracing::info!(
+            "Running scheduled scan for host {:?} (disk_fallback={})",
+            schedule.host_id,
+            schedule.disk_fallback
+        );
         let scan = crate::db::create_scan(&state.db, schedule.host_id).await?;
         let state_clone = state.clone();
         let scan_id = scan.id;
         let host_id = schedule.host_id;
+        let disk_fallback = schedule.disk_fallback;
 
         tokio::spawn(async move {
-            if let Err(e) = crate::detect::run_scan(state_clone, scan_id, host_id).await {
+            if let Err(e) = crate::detect::run_scan_with_options(state_clone, scan_id, host_id, disk_fallback).await {
                 tracing::error!("Scheduled scan {} failed: {}", scan_id, e);
             }
         });

@@ -64,7 +64,7 @@ const todoCount = () =>
           <div class="stat-value" :style="{ color: d.failed_jobs_24h > 0 ? 'var(--red)' : 'var(--green)' }">{{ d.failed_jobs_24h }}</div>
           <div class="stat-label">24h 失败任务</div>
         </div>
-        <div class="stat-card">
+        <div class="stat-card stat-card-wide">
           <div class="stat-value">
             <span style="color: var(--green)">{{ d.qos.fresh }}</span><span style="color: var(--text-tertiary);"> / </span>
             <span style="color: var(--orange, #d97706)">{{ d.qos.degraded }}</span><span style="color: var(--text-tertiary);"> / </span>
@@ -130,7 +130,28 @@ const todoCount = () =>
   border-bottom: 1px solid var(--border);
 }
 .todo-row:last-child { border-bottom: none; }
-.todo-row span:nth-child(2) { flex: 1; font-size: 14px; }
-.todo-link { font-size: 13px; color: var(--accent); text-decoration: none; white-space: nowrap; }
+.todo-row span:nth-child(2) { flex: 1; min-width: 0; font-size: 14px; word-break: break-word; }
+.todo-link { font-size: 13px; color: var(--accent); text-decoration: none; white-space: nowrap; flex-shrink: 0; }
 .todo-link:hover { text-decoration: underline; }
+
+@media (max-width: 768px) {
+  .stat-card-wide {
+    grid-column: 1 / -1;
+  }
+  .todo-row {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 12px 0;
+  }
+  .todo-row span:nth-child(2) {
+    flex: 1 1 100%;
+    order: 3;
+    font-size: 13.5px;
+    line-height: 1.5;
+  }
+  .todo-link {
+    margin-left: auto;
+    font-weight: 500;
+  }
+}
 </style>

@@ -1,5 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import axios from 'axios'
+import { fetchCurrentUser, clearCurrentUser, hasMinRole } from './auth'
 
 const router = createRouter({
   history: createWebHistory(),
@@ -16,6 +17,7 @@ const router = createRouter({
     // 不带侧边栏的页面
     { path: '/setup', name: 'setup', component: () => import('./views/Setup.vue') },
     { path: '/login', name: 'login', component: () => import('./views/Login.vue') },
+    { path: '/invite/:token', name: 'invite', component: () => import('./views/Invite.vue') },
 
     // 带侧边栏的页面
     {
@@ -36,6 +38,7 @@ const router = createRouter({
         { path: 'qos', name: 'qos', component: () => import('./views/Qos.vue') },
         { path: 'alerts', name: 'alerts', component: () => import('./views/Alerts.vue') },
         { path: 'audit', name: 'audit', component: () => import('./views/AuditLog.vue') },
+        { path: 'team', name: 'team', component: () => import('./views/Team.vue') },
         { path: 'settings', name: 'settings', component: () => import('./views/Settings.vue') },
       ]
     },
@@ -43,8 +46,8 @@ const router = createRouter({
 })
 
 router.beforeEach(async (to, _from, next) => {
-  // Setup 和 Login 页面直接放行
-  if (to.name === 'setup' || to.name === 'login') {
+  // Setup、Login、邀请注册页直接放行
+  if (to.name === 'setup' || to.name === 'login' || to.name === 'invite') {
     next()
     return
   }
@@ -61,12 +64,17 @@ router.beforeEach(async (to, _from, next) => {
     return
   }
 
-  // 已初始化，检查是否已登录
+  // 已初始化，拉取当前用户与角色
   try {
-    await axios.get('/api/results/stats')
+    await fetchCurrentUser()
+    if (to.name === 'team' && !hasMinRole('admin')) {
+      next({ name: 'dashboard' })
+      return
+    }
     next()
   } catch (e: any) {
     if (e.response?.status === 401) {
+      clearCurrentUser()
       next({ name: 'login' })
     } else {
       next()

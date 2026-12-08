@@ -1,31 +1,33 @@
 #!/bin/bash
-# chicken-check.sh — PVE 虚拟机滥用检测（v17）
+# chicken-check.sh — PVE 虚拟机滥用检测（v18）
 # 用法:
-#   chicken-check --all                 批量扫描：经 guest agent 进入运行中的 VM 检查
-#   chicken-check --vmid <id> [--disk]  单台检查；--disk 只读检查已关机 VM 的磁盘
-#   chicken-check --root <目录>         对一个目录做同样的文件检查（测试用）
+#   chicken-check --all                                批量扫描：经 guest agent 进入运行中的 VM 检查
+#   chicken-check --vmid <id> [--disk] [--allow-running] 单台检查；--disk 只读检查磁盘（默认仅已关机，加 --allow-running 支持 QA 不可用的运行中 VM）
+#   chicken-check --root <目录>                        对一个目录做同样的文件检查（测试用）
 #   chicken-check --check-agent | --version
 # 输出：JSON
 #
 # 检测内容：
 #   切鸡（把 VPS 切开转卖）：Incus / LXD / NodeHatch / shlii / jeeyio、Podman 批量容器、NarwhalCloud（fuckip.me）的 Runman 与 narwhal-agent
 #   卖流量程序：Honeygain、Pawns、URnetwork 等，命中任意一种即报告；只记录程序名和发现位置
+#   VPS 蜜罐程序：T-Pot、Cowrie、HFish、Dionaea、Endlessh、OpenCanary、DDoSPot 等常见蜜罐套件
 #   自定义特征：/etc/chicken-signatures.conf（平台下发）
 # 对宿主机的约束：
 #   同时最多进入 4 台 VM（小机器更少）；1 分钟负载达到线程数时等待，开始 20 分钟后仍繁忙则跳过
-#   只检查已关机 VM 的磁盘；磁盘只读接入一台临时小虚拟机，宿主机内核不解析客户的分区和文件系统，也不挂载它们
+#   磁盘只读接入一台临时小虚拟机，宿主机内核不解析客户的分区和文件系统，也不挂载它们；运行中 VM 优先走 LVM-thin 只读快照
 #   VM 内的检查最长 10 秒，到时间自己结束
 # 没查完时不会报告 clean
 # 注意：nodeget-agent 是开源监控 NodeGet（github.com/NodeSeekDev/NodeGet）的正常组件，不检测
 
 set -uo pipefail
 
-CC_VERSION="17" # 须与后端 SCRIPT_VERSION 一致
+CC_VERSION="18" # 须与后端 SCRIPT_VERSION 一致
 SELF="$0"
 MODE="all"
 TARGET_VMID=""
 VM_STATUS=""
 FORCE_DISK=false
+ALLOW_RUNNING=false
 # VM 内检查最长 10 秒，加上 qm 自身启动约 2 秒、每秒轮询一次结果
 GA_TIMEOUT=15
 HOST_ROOT="${CHICKEN_ROOT:-}" # 宿主机文件的根目录，只在测试时设置
@@ -38,6 +40,7 @@ while [[ $# -gt 0 ]]; do
         --all) MODE="all"; shift ;;
         --vmid) MODE="single"; TARGET_VMID="${2:-}"; shift 2 ;;
         --disk) FORCE_DISK=true; shift ;;
+        --allow-running) ALLOW_RUNNING=true; shift ;;
         --root) MODE="root"; TARGET_ROOT="${2:-}"; shift 2 ;;
         # 批量扫描的单台子进程：--oneline <vmid> <状态>
         --oneline) MODE="oneline"; TARGET_VMID="${2:-}"; VM_STATUS="${3:-}"; shift 3 ;;
@@ -247,6 +250,36 @@ x=$( {
   left getgrass "$R"/usr/lib/{Grass,grass-desktop} "$R"/{root,home/*}/.local/share/io.getgrass.desktop
 } | farm)
 [ -n "$x" ] && hit "farm:$(echo "$x" | count)" "$(echo "$x" | items 100 20)"
+
+# ---- VPS 蜜罐程序：T-Pot / Cowrie / HFish / Dionaea / Endlessh / OpenCanary / DDoSPot 等 ----
+# 从单词开头匹配并限定明确蜜罐名或官方镜像名，避免误报普通安全工具与正常业务
+honeypot() { LC_ALL=C awk '
+  function add(k, s) { if (!(k in src)) { ord[++m] = k; src[k] = s } else if (index("/" src[k] "/", "/" s "/") == 0) src[k] = src[k] "/" s }
+  BEGIN { n = split("tpot=dtagdevsec/|tpotce|t-pot|tpot([._-]|$) cowrie=cowrie kippo=kippo dionaea=dionaea endlessh=endlessh opencanary=opencanary honeyd=honeyd([^a-z]|$) conpot=conpot honeytrap=honeytrap|h0neytr4p heralding=heralding mailoney=mailoney glastopf=glastopf tanner=mushorg/tanner|dtagdevsec/tanner snare=mushorg/snare|dtagdevsec/snare adbhoney=adbhoney ddospot=ddospot hfish=threatbook/hfish|hfish([^a-z]|$) hellpot=hellpot beelzebub=beelzebub medpot=medpot log4pot=log4pot wordpot=wordpot redishoneypot=redishoneypot citrixhoneypot=citrixhoneypot sentrypeer=sentrypeer ssh-honeypot=ssh[-_]?honeypot|sshesame", p, " ") }
+  { s = $1; v = tolower($0); sub(/^[^ ]+ +/, "", v)
+    for (i = 1; i <= n; i++) { e = index(p[i], "="); if (v ~ ("(^|[^a-z])(" substr(p[i], e + 1) ")")) add(substr(p[i], 1, e - 1), s) } }
+  END { for (i = 1; i <= m; i++) print ord[i] " " src[ord[i]] }'; }
+x=$( {
+  { grep -ohE '"(Image|Name)":"[^"]*' "$R"{/var/lib/docker,"${dr:-/none}",/var/snap/docker/common/var-lib-docker,/root/.local/share/docker,/home/*/.local/share/docker}/containers/*/config.v2.json
+    grep -ohE '\\"(image-name|name)\\":\\"[^"\\]*' "$R"/{var/lib,root/.local/share,home/*/.local/share}/containers/storage/*-containers/containers.json; } 2>/dev/null </dev/null | sed -E 's/^.*"[:\\]+"\/*//; s/^/container /'
+  [ -n "$live" ] && cat /proc/[0-9]*/comm 2>/dev/null | sed 's/^/process /'
+  grep -hE '^[[:space:]]*image:' "$R"/opt/stacks/*/{docker-,}compose.y*ml "$R"/opt/tpot/etc/compose/*.y*ml "$R"/opt/tpot/{docker-,}compose.y*ml 2>/dev/null </dev/null | sed -E "s/^[[:space:]]*image:[[:space:]]*//; s/[\"']//g; s/[[:space:]].*$//; s/^/compose /"
+  list_units '^(tpot|cowrie|kippo|dionaea|endlessh|opencanary|honeyd|conpot|honeytrap|heralding|mailoney|hfish|beelzebub|hellpot|sshesame|ddospot)[^ ]*\.service$' | sed 's/^/service /'
+  left tpot "$R"/opt/tpot "$R"/data/tpot "$R"/etc/tpot
+  left cowrie "$R"/opt/cowrie "$R"/home/cowrie/cowrie "$R"/etc/cowrie
+  left kippo "$R"/opt/kippo
+  left dionaea "$R"/opt/dionaea "$R"/etc/dionaea
+  left endlessh "$R"/etc/endlessh "$R"/usr/local/bin/endlessh
+  left opencanary "$R"/etc/opencanaryd "$R"/root/.opencanary.conf
+  left honeyd "$R"/etc/honeyd "$R"/etc/honeypot/honeyd.conf
+  left conpot "$R"/opt/conpot
+  left honeytrap "$R"/opt/honeytrap "$R"/etc/honeytrap
+  left heralding "$R"/opt/heralding
+  left mailoney "$R"/opt/mailoney
+  left glastopf "$R"/opt/glastopf
+  left hfish "$R"/opt/hfish "$R"/usr/share/hfish
+} | honeypot)
+[ -n "$x" ] && hit "honeypot:$(echo "$x" | count)" "$(echo "$x" | items 100 20)"
 CHECKEOF
 )
 
@@ -322,8 +355,16 @@ check_vm_ga() {
 # 宿主机上不装软件、不挂载、不占用 nbd 设备。
 WORK=""
 HELPER_PID=""
+TEMP_LVM_SNAPS=()
 disk_cleanup() {
     [ -n "$HELPER_PID" ] && kill "$HELPER_PID" 2>/dev/null && wait "$HELPER_PID" 2>/dev/null
+    if [ "${#TEMP_LVM_SNAPS[@]}" -gt 0 ]; then
+        local snap
+        for snap in "${TEMP_LVM_SNAPS[@]}"; do
+            lvremove -f "$snap" >/dev/null 2>&1 || true
+        done
+        TEMP_LVM_SNAPS=()
+    fi
     [ -n "$WORK" ] && rm -rf -- "${WORK:?}"
     HELPER_PID=""; WORK=""
 }
@@ -390,14 +431,21 @@ build_helper() {
 } 2>/dev/null
 
 check_vm_disk() {
-    local vmid="$1" vol path fmt drives=()
+    local vmid="$1" vol path fmt drives=() vm_cur is_running=false snap_idx=0
     m="disk"; st="error"; ev="helper_failed"
     trap disk_cleanup EXIT
     trap 'exit 143' TERM INT HUP
     WORK=$(mktemp -d /var/tmp/chicken-check.XXXXXX) && : > "$WORK/begin" || return
-    # 从这里开始，客户随时可能开机
-    started() { [ "$RUN_DIR/qemu-server/$vmid.pid" -nt "$WORK/begin" ] && ev="vm_started"; }
-    [ "$(qm status "$vmid" 2>/dev/null)" = "status: stopped" ] || { ev="vm_not_stopped"; return; }
+    # 从这里开始，客户随时可能开机（仅在要求关机模式下监测）
+    started() { [ "$is_running" = false ] && [ "$RUN_DIR/qemu-server/$vmid.pid" -nt "$WORK/begin" ] && ev="vm_started"; }
+    vm_cur=$(qm status "$vmid" 2>/dev/null)
+    if [ "$vm_cur" = "status: stopped" ]; then
+        is_running=false
+    elif [ "$ALLOW_RUNNING" = true ] && [ "$vm_cur" = "status: running" ]; then
+        is_running=true
+    else
+        ev="vm_not_stopped"; return
+    fi
     grep -q '^lock:' <<<"$CONF" && { ev="vm_locked"; return; }
     { host_busy || awk '$1 == "MemAvailable:" { exit !($2 < 2097152) }' /proc/meminfo; } && { ev="host_busy"; return; }
     while IFS= read -r vol; do
@@ -405,8 +453,28 @@ check_vm_disk() {
         case "$path" in rbd:*) ;; *) [ -e "$path" ] || { ev="disk_unavailable"; return; } ;; esac
         # 格式按卷名写死，不让 QEMU 猜：raw 盘的内容由客户控制，可以伪造成引用宿主机文件的镜像
         case "$vol" in *.qcow2) fmt=qcow2 ;; *.vmdk) fmt=vmdk ;; *) fmt=raw ;; esac
-        # force-share：客户此时开机不会因为磁盘被占用而失败
-        drives+=(-drive "file=${path//,/,,},format=$fmt,if=virtio,read-only=on,force-share=on")
+        # 运行中 VM 在 LVM-thin 存储上优先建瞬时只读快照（零拷贝、崩溃一致），扫完在 disk_cleanup 中删除
+        local attach_path="$path"
+        if [ "$is_running" = true ] && [ "$fmt" = "raw" ] && command -v lvs >/dev/null 2>&1; then
+            local lv_info lv_attr lv_vg lv_name snap_name snap_dev
+            lv_info=$(lvs --noheadings --nosuffix -o lv_attr,vg_name,lv_name "$path" 2>/dev/null | head -1 || true)
+            read -r lv_attr lv_vg lv_name <<<"$lv_info"
+            if [[ "${lv_attr:-}" == V* ]] && [ -n "${lv_vg:-}" ] && [ -n "${lv_name:-}" ]; then
+                snap_idx=$((snap_idx + 1))
+                snap_name="ccsnap_${vmid}_$$_${snap_idx}"
+                if lvcreate -s -pr -n "$snap_name" "$lv_vg/$lv_name" >/dev/null 2>&1; then
+                    snap_dev="/dev/$lv_vg/$snap_name"
+                    if [ -e "$snap_dev" ]; then
+                        TEMP_LVM_SNAPS+=("$lv_vg/$snap_name")
+                        attach_path="$snap_dev"
+                    else
+                        lvremove -f "$lv_vg/$snap_name" >/dev/null 2>&1 || true
+                    fi
+                fi
+            fi
+        fi
+        # force-share：客户此时开机或正在运行时不会因为磁盘被占用而失败
+        drives+=(-drive "file=${attach_path//,/,,},format=$fmt,if=virtio,read-only=on,force-share=on")
     done < <(grep -E '^(scsi|virtio|sata|ide)[0-9]+:' <<<"$CONF" | grep -v 'media=cdrom' | sed 's/^[^:]*: *//; s/,.*//')
     [ ${#drives[@]} -gt 0 ] || { ev="no_disk"; return; }
 
@@ -415,7 +483,7 @@ check_vm_disk() {
     ( ulimit -f 1024; exec timeout -k 5 200 kvm -nodefaults -no-user-config -display none -no-reboot -accel kvm -accel tcg -cpu max -m 512 \
         -kernel "/boot/vmlinuz-$KVER" -initrd "$WORK/initrd" -append "console=tty0 quiet panic=-1" -serial "file:$WORK/out" "${drives[@]}" ) </dev/null >/dev/null 2>&1 &
     HELPER_PID=$!
-    # 客户开机时立即放手。读到的内容可能不完整，结果作废
+    # 关机模式下若客户开机则立即放手；读到的内容可能不完整，结果作废
     while kill -0 "$HELPER_PID" 2>/dev/null; do
         started && return
         sleep 1
@@ -423,7 +491,9 @@ check_vm_disk() {
     wait "$HELPER_PID"; [ $? -eq 124 ] && echo PARTIAL >> "$WORK/out" # 到时限还没查完
     grep -qs READY "$WORK/out" && set_result "$(cat "$WORK/out")" error no_linux_root
     disk_cleanup
-    [ "$(qm status "$vmid" 2>/dev/null)" = "status: stopped" ] || { st="error"; ev="vm_started"; }
+    if [ "$is_running" = false ] && [ "$(qm status "$vmid" 2>/dev/null)" != "status: stopped" ]; then
+        st="error"; ev="vm_started"
+    fi
 }
 
 # 输出一行 JSON。VM 内的输出由客户控制：去掉引号、反斜杠和控制字符并限长，一台 VM 就不能破坏整台宿主机的结果

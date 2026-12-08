@@ -209,11 +209,12 @@ async function doPasskeyLogin() {
 
 <style scoped>
 .login-page {
-  min-height: 100vh;
+  min-height: 100dvh;
   display: flex;
   align-items: center;
   justify-content: center;
   background: var(--bg);
+  padding: max(20px, env(safe-area-inset-top, 0px)) max(16px, env(safe-area-inset-right, 0px)) max(20px, env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px));
 }
 .login-card {
   background: var(--bg-secondary);
@@ -222,6 +223,18 @@ async function doPasskeyLogin() {
   padding: 40px;
   width: 100%;
   max-width: 380px;
+}
+@media (max-width: 768px) {
+  .login-card {
+    padding: 28px 20px;
+    border-radius: 18px;
+  }
+  .login-title {
+    font-size: 21px;
+  }
+  .login-subtitle {
+    margin-bottom: 22px;
+  }
 }
 .login-logo { text-align: center; color: var(--accent); margin-bottom: 16px; }
 .login-title { text-align: center; font-size: 24px; font-weight: 700; margin-bottom: 4px; }

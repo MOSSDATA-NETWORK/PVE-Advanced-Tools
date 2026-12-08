@@ -15,6 +15,7 @@ pub mod scans;
 pub mod schedules;
 pub mod settings;
 pub mod signatures;
+pub mod team;
 pub mod version;
 pub mod vmqos;
 pub mod vms;
@@ -38,6 +39,8 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .route("/passkey/register/start", post(passkey::register_start))
         .route("/passkey/register/finish", post(passkey::register_finish))
         .route("/passkey/has", post(passkey::has_passkey))
+        .route("/invites/{token}", get(team::inspect_invite))
+        .route("/invites/{token}/accept", post(team::accept_invite))
         .route("/version", get(version::current))
         // vmqos 节点面端点（契约 schema v2，token 鉴权，不走管理员会话）
         .route("/v1/vmqos/snapshot", get(vmqos::snapshot))
@@ -142,9 +145,17 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .route("/notifications", get(notifications::list).post(notifications::create))
         .route("/notifications/{id}", put(notifications::update))
         .route("/notifications/test", post(notifications::test))
+        .route("/auth/me", get(auth::me))
         .route("/auth/password", post(auth::change_password))
         .route("/auth/disable-totp", post(auth::disable_totp))
         .route("/passkey/delete", post(passkey::delete))
+        .route("/team/users", get(team::list_users))
+        .route("/team/users/{id}/role", put(team::update_user_role))
+        .route("/team/users/{id}/enabled", put(team::set_user_enabled))
+        .route("/team/users/{id}/reset-mfa", post(team::reset_user_mfa))
+        .route("/team/users/{id}", axum::routing::delete(team::delete_user))
+        .route("/team/invites", get(team::list_invites).post(team::create_invite))
+        .route("/team/invites/{id}", axum::routing::delete(team::revoke_invite))
         .route("/version/check", get(version::check))
         .route("/version/changelog", get(version::changelog))
         .route("/version/update", post(version::update))
