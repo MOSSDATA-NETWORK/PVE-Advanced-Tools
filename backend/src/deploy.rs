@@ -391,3 +391,378 @@ pub async fn redeploy_all(pool: &sqlx::SqlitePool, master_key: &[u8], known_host
     tracing::info!("Script redeploy: {} deployed, {} skipped, {} failed", deployed, skipped, failed);
     Ok(())
 }
+
+/// 校验 AI 运行 ID（仅允许安全字符，防止路径穿越和命令注入）
+pub fn validate_run_id(run_id: &str) -> anyhow::Result<()> {
+    if run_id.len() < 6 || run_id.len() > 64
+        || !run_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(anyhow::anyhow!("非法的 run_id"));
+    }
+    Ok(())
+}
+
+/// 单引号安全转义（POSIX sh）
+pub fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// 通过 SSH stdin 下发脚本或命令，带远端 timeout + setsid 进程组记录（run_id）+ 本地取消信号 + 输出字节上限
+pub async fn ssh_exec_with_stdin(
+    host: &str,
+    port: u16,
+    user: &str,
+    auth: &SshAuth,
+    known_hosts: Option<&str>,
+    remote_cmd: &str,
+    stdin_bytes: Option<&[u8]>,
+    timeout_secs: u64,
+    run_id: &str,
+    max_output_bytes: usize,
+    cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> anyhow::Result<String> {
+    use tokio::io::AsyncWriteExt;
+
+    validate_ssh_target(host)?;
+    validate_ssh_target(user)?;
+    validate_run_id(run_id)?;
+
+    let timeout_secs = timeout_secs.clamp(5, 300);
+    let wrapped_cmd = format!(
+        "mkdir -p /dev/shm/pvetools-ai && PIDF=/dev/shm/pvetools-ai/{run_id}.pid && trap 'rm -f \"$PIDF\"' EXIT && PVETOOLS_RUN_ID={run_id} setsid -w sh -c 'echo $$ > \"$1\"; shift; exec timeout -k 5 \"$@\"' _ \"$PIDF\" {timeout_secs} sh -c {inner}",
+        run_id = run_id,
+        timeout_secs = timeout_secs,
+        inner = shell_single_quote(remote_cmd),
+    );
+
+    let mut args = host_key_args(known_hosts);
+    args.extend([
+        "-o".to_string(), "ConnectTimeout=10".to_string(),
+        "-o".to_string(), "ServerAliveInterval=15".to_string(),
+        "-o".to_string(), "ServerAliveCountMax=4".to_string(),
+        "-p".to_string(), port.to_string(),
+    ]);
+
+    let _pass_guard: Option<TempFileGuard>;
+    let _key_guard: Option<TempFileGuard>;
+    let mut command = match auth {
+        SshAuth::Password(pass) => {
+            let guard = TempFileGuard::write(pass, "ssh-pass").await?;
+            args.extend([
+                "-o".to_string(), "PubkeyAuthentication=no".to_string(),
+                "-o".to_string(), "PreferredAuthentications=password,keyboard-interactive".to_string(),
+            ]);
+            args.push(format!("{}@{}", user, host));
+            args.push(wrapped_cmd);
+            let mut c = Command::new("sshpass");
+            c.args(["-f", &guard.0, "ssh"]).args(&args);
+            _pass_guard = Some(guard);
+            _key_guard = None;
+            c
+        }
+        SshAuth::KeyContent(key) => {
+            let guard = TempFileGuard::write(key, "ssh-key").await?;
+            args.extend([
+                "-o".to_string(), "BatchMode=yes".to_string(),
+                "-i".to_string(), guard.0.clone(),
+            ]);
+            args.push(format!("{}@{}", user, host));
+            args.push(wrapped_cmd);
+            let mut c = Command::new("ssh");
+            c.args(&args);
+            _pass_guard = None;
+            _key_guard = Some(guard);
+            c
+        }
+        SshAuth::None => {
+            args.extend(["-o".to_string(), "BatchMode=yes".to_string()]);
+            args.push(format!("{}@{}", user, host));
+            args.push(wrapped_cmd);
+            let mut c = Command::new("ssh");
+            c.args(&args);
+            _pass_guard = None;
+            _key_guard = None;
+            c
+        }
+    };
+
+    command
+        .stdin(if stdin_bytes.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = command.spawn().map_err(|e| anyhow::anyhow!("启动 SSH 进程失败: {}", e))?;
+
+    if let Some(bytes) = stdin_bytes {
+        if let Some(mut stdin) = child.stdin.take() {
+            let data = bytes.to_vec();
+            tokio::spawn(async move {
+                let _ = stdin.write_all(&data).await;
+                let _ = stdin.shutdown().await;
+            });
+        }
+    }
+
+    let (status, stdout_bytes, stdout_truncated, stderr_bytes, _stderr_truncated) =
+        wait_child_bounded(&mut child, max_output_bytes, 64 * 1024, timeout_secs + 15, cancel_rx).await?;
+
+    if !stdout_truncated && !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        let stdout_preview: String = String::from_utf8_lossy(&stdout_bytes).chars().take(400).collect();
+        let detail = if stderr.trim().is_empty() {
+            stdout_preview
+        } else {
+            stderr.trim().chars().take(500).collect()
+        };
+        return Err(anyhow::anyhow!("远端命令退出码 {:?}: {}", status.code(), detail));
+    }
+
+    let mut text = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    if stdout_truncated {
+        text.push_str("\n...[输出已达字节上限并主动终止读取]");
+    }
+    Ok(text)
+}
+
+/// 流式读取子进程 stdout/stderr 并严格限制内存上限：任一流超限时立即终止子进程，避免 OOM
+async fn wait_child_bounded(
+    child: &mut tokio::process::Child,
+    max_stdout: usize,
+    max_stderr: usize,
+    local_timeout_secs: u64,
+    mut cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> anyhow::Result<(std::process::ExitStatus, Vec<u8>, bool, Vec<u8>, bool)> {
+    use tokio::io::AsyncReadExt;
+
+    let mut stdout_pipe = child.stdout.take().ok_or_else(|| anyhow::anyhow!("无法捕获 stdout"))?;
+    let mut stderr_pipe = child.stderr.take().ok_or_else(|| anyhow::anyhow!("无法捕获 stderr"))?;
+
+    let (overflow_tx, mut overflow_rx) = tokio::sync::oneshot::channel::<()>();
+    let overflow_tx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(overflow_tx)));
+
+    let otx1 = overflow_tx.clone();
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let mut truncated = false;
+        loop {
+            match stdout_pipe.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len() + n > max_stdout {
+                        let remain = max_stdout.saturating_sub(buf.len());
+                        if remain > 0 {
+                            buf.extend_from_slice(&chunk[..remain]);
+                        }
+                        truncated = true;
+                        if let Some(tx) = otx1.lock().await.take() {
+                            let _ = tx.send(());
+                        }
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(_) => break,
+            }
+        }
+        (buf, truncated)
+    });
+
+    let otx2 = overflow_tx.clone();
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut truncated = false;
+        let mut total_seen = 0usize;
+        loop {
+            match stderr_pipe.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    total_seen += n;
+                    if buf.len() < max_stderr {
+                        let remain = max_stderr - buf.len();
+                        buf.extend_from_slice(&chunk[..n.min(remain)]);
+                    } else {
+                        truncated = true;
+                    }
+                    // 防止恶意脚本狂刷 stderr 占满 CPU/管道
+                    if total_seen > max_stderr.saturating_mul(8).max(512 * 1024) {
+                        truncated = true;
+                        if let Some(tx) = otx2.lock().await.take() {
+                            let _ = tx.send(());
+                        }
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        (buf, truncated)
+    });
+
+    let local_timeout = tokio::time::Duration::from_secs(local_timeout_secs);
+    let wait_res = tokio::select! {
+        res = tokio::time::timeout(local_timeout, child.wait()) => {
+            match res {
+                Ok(Ok(st)) => Ok(st),
+                Ok(Err(e)) => Err(anyhow::anyhow!("等待 SSH 子进程失败: {}", e)),
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    Err(anyhow::anyhow!("SSH 执行超时（>{}s）", local_timeout_secs))
+                }
+            }
+        }
+        _ = &mut overflow_rx => {
+            let _ = child.kill().await;
+            let st = child.wait().await.map_err(|e| anyhow::anyhow!("终止超限子进程失败: {}", e))?;
+            Ok(st)
+        }
+        _ = async {
+            if let Some(rx) = cancel_rx.as_mut() {
+                while !*rx.borrow() {
+                    if rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(anyhow::anyhow!("操作已由用户取消"))
+        }
+    };
+
+    let status = match wait_res {
+        Ok(st) => st,
+        Err(e) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(e);
+        }
+    };
+
+    let (stdout_bytes, stdout_truncated) = stdout_task.await.unwrap_or_default();
+    let (stderr_bytes, stderr_truncated) = stderr_task.await.unwrap_or_default();
+    Ok((status, stdout_bytes, stdout_truncated, stderr_bytes, stderr_truncated))
+}
+
+/// 读取远端二进制输出（仅用于受控单 VM VGA 截屏等场景，流式字节上限 + run_id + 取消支持）
+#[allow(clippy::too_many_arguments)]
+pub async fn ssh_exec_raw_bytes(
+    host: &str,
+    port: u16,
+    user: &str,
+    auth: &SshAuth,
+    known_hosts: Option<&str>,
+    remote_cmd: &str,
+    timeout_secs: u64,
+    run_id: &str,
+    max_bytes: usize,
+    cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> anyhow::Result<Vec<u8>> {
+    validate_ssh_target(host)?;
+    validate_ssh_target(user)?;
+    validate_run_id(run_id)?;
+    let timeout_secs = timeout_secs.clamp(5, 60);
+
+    let wrapped_cmd = format!(
+        "mkdir -p /dev/shm/pvetools-ai && PIDF=/dev/shm/pvetools-ai/{run_id}.pid && trap 'rm -f \"$PIDF\"' EXIT && PVETOOLS_RUN_ID={run_id} setsid -w sh -c 'echo $$ > \"$1\"; shift; exec timeout -k 5 \"$@\"' _ \"$PIDF\" {timeout_secs} sh -c {inner}",
+        run_id = run_id,
+        timeout_secs = timeout_secs,
+        inner = shell_single_quote(remote_cmd),
+    );
+
+    let mut args = host_key_args(known_hosts);
+    args.extend([
+        "-o".to_string(), "ConnectTimeout=10".to_string(),
+        "-p".to_string(), port.to_string(),
+    ]);
+
+    let _pass_guard: Option<TempFileGuard>;
+    let _key_guard: Option<TempFileGuard>;
+    let mut command = match auth {
+        SshAuth::Password(pass) => {
+            let guard = TempFileGuard::write(pass, "ssh-pass").await?;
+            args.extend([
+                "-o".to_string(), "PubkeyAuthentication=no".to_string(),
+                "-o".to_string(), "PreferredAuthentications=password,keyboard-interactive".to_string(),
+            ]);
+            args.push(format!("{}@{}", user, host));
+            args.push(wrapped_cmd);
+            let mut c = Command::new("sshpass");
+            c.args(["-f", &guard.0, "ssh"]).args(&args);
+            _pass_guard = Some(guard);
+            _key_guard = None;
+            c
+        }
+        SshAuth::KeyContent(key) => {
+            let guard = TempFileGuard::write(key, "ssh-key").await?;
+            args.extend([
+                "-o".to_string(), "BatchMode=yes".to_string(),
+                "-i".to_string(), guard.0.clone(),
+            ]);
+            args.push(format!("{}@{}", user, host));
+            args.push(wrapped_cmd);
+            let mut c = Command::new("ssh");
+            c.args(&args);
+            _pass_guard = None;
+            _key_guard = Some(guard);
+            c
+        }
+        SshAuth::None => {
+            args.extend(["-o".to_string(), "BatchMode=yes".to_string()]);
+            args.push(format!("{}@{}", user, host));
+            args.push(wrapped_cmd);
+            let mut c = Command::new("ssh");
+            c.args(&args);
+            _pass_guard = None;
+            _key_guard = None;
+            c
+        }
+    };
+
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = command.spawn().map_err(|e| anyhow::anyhow!("启动 SSH 进程失败: {}", e))?;
+    let (status, stdout_bytes, stdout_truncated, stderr_bytes, _) =
+        wait_child_bounded(&mut child, max_bytes, 64 * 1024, timeout_secs + 10, cancel_rx).await?;
+
+    if stdout_truncated {
+        return Err(anyhow::anyhow!("远端返回数据超过 {} 字节上限", max_bytes));
+    }
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        return Err(anyhow::anyhow!("远端命令失败: {}", stderr.trim().chars().take(300).collect::<String>()));
+    }
+    Ok(stdout_bytes)
+}
+
+/// 按 run_id 终止宿主机上可能仍在运行的 AI 诊断进程组（核验 /proc/$P/environ 中的 PVETOOLS_RUN_ID，防止 PID 复用误杀无关进程）
+pub async fn ssh_kill_run_id(
+    host: &str,
+    port: u16,
+    user: &str,
+    auth: &SshAuth,
+    known_hosts: Option<&str>,
+    run_id: &str,
+) -> anyhow::Result<()> {
+    validate_run_id(run_id)?;
+    let cmd = format!(
+        "PIDF=/dev/shm/pvetools-ai/{id}.pid; if [ -f \"$PIDF\" ]; then P=$(cat \"$PIDF\" 2>/dev/null); if [ -n \"$P\" ] && tr '\\0' '\\n' < \"/proc/$P/environ\" 2>/dev/null | grep -Fxq \"PVETOOLS_RUN_ID={id}\"; then kill -TERM -- -\"$P\" 2>/dev/null || kill -TERM \"$P\" 2>/dev/null || true; sleep 1; kill -KILL -- -\"$P\" 2>/dev/null || kill -KILL \"$P\" 2>/dev/null || true; fi; rm -f \"$PIDF\"; fi",
+        id = run_id
+    );
+    let _ = tokio::time::timeout(
+        tokio::time::Duration::from_secs(15),
+        ssh_exec_kh_tolerant(host, port, user, auth, &cmd, known_hosts),
+    )
+    .await;
+    Ok(())
+}

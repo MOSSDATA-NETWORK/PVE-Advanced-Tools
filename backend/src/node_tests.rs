@@ -117,6 +117,7 @@ async fn host_sort_order() {
         static_dir: "static".into(),
         known_hosts_path: "data/known_hosts".into(),
         job_locks: crate::jobs::HostLocks::default(),
+        ai: crate::ai::AiRuntime::new(),
     });
     let app = crate::api::routes(state);
 
@@ -190,6 +191,7 @@ async fn host_sort_order() {
             static_dir: "static".into(),
             known_hosts_path: "data/known_hosts".into(),
             job_locks: crate::jobs::HostLocks::default(),
+            ai: crate::ai::AiRuntime::new(),
         });
         crate::api::routes(state)
     };
@@ -303,6 +305,7 @@ async fn team_invites_and_rbac() {
         static_dir: "static".into(),
         known_hosts_path: "data/known_hosts".into(),
         job_locks: crate::jobs::HostLocks::default(),
+        ai: crate::ai::AiRuntime::new(),
     });
     let app = crate::api::routes(state);
 
@@ -429,6 +432,7 @@ async fn schedule_disk_fallback_crud() {
         static_dir: "static".into(),
         known_hosts_path: "data/known_hosts".into(),
         job_locks: crate::jobs::HostLocks::default(),
+        ai: crate::ai::AiRuntime::new(),
     });
     let app = crate::api::routes(state);
 

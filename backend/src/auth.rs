@@ -58,16 +58,44 @@ pub struct CurrentUser {
 
 /// 路由最低权限策略（后端中间件强制校验）
 pub fn required_role(method: &Method, path: &str) -> Role {
-    // 超级管理员专属：全局平台设置、在线更新、系统 dist-upgrade、签发 QoS 节点接入令牌
+    // 超级管理员专属：全局平台设置、在线更新、系统 dist-upgrade、签发 QoS 节点接入令牌、AI 全局策略/全局模型管理
+    let is_ai_super_admin = (*method == Method::PUT && path == "/ai/settings")
+        || path.starts_with("/ai/providers/global");
+
     if (*method == Method::PUT && path == "/settings")
         || (*method == Method::POST && path == "/version/update")
         || (*method == Method::POST && path.starts_with("/optimize/upgrade/"))
         || (*method == Method::POST && path.starts_with("/qos/hosts/") && path.ends_with("/token"))
+        || is_ai_super_admin
     {
         return Role::SuperAdmin;
     }
 
-    // 普通管理员及以上：主机增删改与指纹/Agent、通知渠道、告警规则、巡检配置、团队管理
+    // 显式登记 AI 路由（未登记的 /ai/* 一律收紧到 SuperAdmin，防失败开放）
+    if path.starts_with("/ai/") {
+        // 脚本风险定级（放行免审批宿主机 root 只读执行）需普通管理员及以上，防止任意上传脚本提权
+        if *method == Method::PUT && path.starts_with("/ai/skills/scripts/") {
+            return Role::Admin;
+        }
+        let is_ai_operator_allowed = (*method == Method::GET && path == "/ai/settings")
+            || path == "/ai/skills"
+            || path.starts_with("/ai/skills/")
+            || path == "/ai/providers"
+            || path.starts_with("/ai/providers/personal")
+            || path.starts_with("/ai/providers/test")
+            || path.starts_with("/ai/providers/models")
+            || path.starts_with("/ai/sessions")
+            || path.starts_with("/ai/approvals")
+            || path.starts_with("/ai/rollouts")
+            || path == "/ai/usage";
+        return if is_ai_operator_allowed {
+            Role::Operator
+        } else {
+            Role::SuperAdmin
+        };
+    }
+
+    // 普通管理员及以上：主机增删改与指纹/Agent、任意主机自定义 Job 下发、通知渠道、告警规则、巡检配置、团队管理
     let is_host_admin = (*method == Method::POST && path == "/hosts")
         || ((*method == Method::PUT || *method == Method::DELETE)
             && path.starts_with("/hosts/")
@@ -76,7 +104,8 @@ pub fn required_role(method: &Method, path: &str) -> Role {
             && path.starts_with("/hosts/")
             && (path.ends_with("/hostkey/scan")
                 || path.ends_with("/hostkey/confirm")
-                || path.ends_with("/deploy")));
+                || path.ends_with("/deploy")
+                || path.ends_with("/jobs")));
 
     let is_notify_or_alert_admin = (*method != Method::GET && path.starts_with("/notifications"))
         || (*method != Method::GET && path.starts_with("/alerts/rules"))

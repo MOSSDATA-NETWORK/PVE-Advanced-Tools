@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod alerts;
 pub mod arp;
 pub mod audit;
@@ -159,6 +160,37 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .route("/version/check", get(version::check))
         .route("/version/changelog", get(version::changelog))
         .route("/version/update", post(version::update))
+        // AI 助手路由（权限均在 auth::required_role 显式登记）
+        .route("/ai/settings", get(ai::get_settings).put(ai::put_settings))
+        .route("/ai/providers", get(ai::list_providers))
+        .route("/ai/providers/global", post(ai::create_global_provider))
+        .route("/ai/providers/global/{id}", put(ai::update_global_provider).delete(ai::delete_global_provider))
+        .route("/ai/providers/personal", post(ai::create_personal_provider))
+        .route("/ai/providers/personal/{id}", put(ai::update_personal_provider).delete(ai::delete_personal_provider))
+        .route("/ai/providers/test", post(ai::test_provider))
+        .route("/ai/providers/models", post(ai::fetch_provider_models))
+        .route("/ai/skills", get(ai::list_skills))
+        .route("/ai/skills/{id}/files", get(ai::list_skill_files))
+        .route(
+            "/ai/skills/import",
+            post(ai::import_skill_zip).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route("/ai/skills/import-github", post(ai::import_skill_github))
+        .route("/ai/skills/seed-builtin", post(ai::seed_builtin_skills))
+        .route("/ai/skills/{id}/toggle", put(ai::toggle_skill))
+        .route("/ai/skills/{id}", axum::routing::delete(ai::delete_skill))
+        .route("/ai/skills/scripts/{script_id}", put(ai::classify_script))
+        .route("/ai/sessions", get(ai::list_sessions).post(ai::create_session))
+        .route("/ai/sessions/{id}", get(ai::get_session).put(ai::update_session).delete(ai::delete_session))
+        .route("/ai/sessions/{id}/messages", post(ai::send_message))
+        .route("/ai/sessions/{id}/stop", post(ai::stop_session))
+        .route("/ai/sessions/{id}/outputs/{output_id}", get(ai::get_tool_output))
+        .route("/ai/approvals", get(ai::list_approvals))
+        .route("/ai/approvals/{id}/decide", post(ai::decide_approval))
+        .route("/ai/rollouts", get(ai::list_rollouts))
+        .route("/ai/rollouts/{id}", get(ai::get_rollout))
+        .route("/ai/rollouts/{id}/abort", post(ai::abort_rollout))
+        .route("/ai/usage", get(ai::get_usage))
         .with_state(state.clone())
         .layer(middleware::from_fn_with_state(state.clone(), crate::auth::auth_middleware));
 

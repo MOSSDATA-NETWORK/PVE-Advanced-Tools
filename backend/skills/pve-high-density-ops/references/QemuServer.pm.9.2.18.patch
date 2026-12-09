@@ -1,0 +1,103 @@
+--- /usr/share/perl5/PVE/QemuServer.pm.orig
++++ /usr/share/perl5/PVE/QemuServer.pm
+@@ -2518,7 +2518,19 @@
+ 
+     my $storecfg = PVE::Storage::config();
+ 
+-    my $list = vzlist();
++    my $list;
++    if ($opt_vmid) {
++        $list = {};
++        my $cfglist = config_list();
++        if (defined($cfglist->{$opt_vmid})) {
++            $list->{$opt_vmid} = $cfglist->{$opt_vmid};
++            if (my $pid = check_running($opt_vmid, 1)) {
++                $list->{$opt_vmid}->{pid} = $pid;
++            }
++        }
++    } else {
++        $list = vzlist();
++    }
+     my $defaults = load_defaults();
+ 
+     my ($uptime) = PVE::ProcFSTools::read_proc_uptime(1);
+@@ -2578,21 +2590,40 @@
+         $res->{$vmid} = $d;
+     }
+ 
+-    my $netdev = PVE::ProcFSTools::read_proc_net_dev();
+-    foreach my $dev (keys %$netdev) {
+-        next if $dev !~ m/^tap([1-9]\d*)i/;
+-        my $vmid = $1;
+-        my $d = $res->{$vmid};
+-        next if !$d;
+-
+-        $d->{netout} += $netdev->{$dev}->{receive};
+-        $d->{netin} += $netdev->{$dev}->{transmit};
+-
+-        if ($full) {
+-            $d->{nics}->{$dev}->{netout} = int($netdev->{$dev}->{receive});
+-            $d->{nics}->{$dev}->{netin} = int($netdev->{$dev}->{transmit});
++    if ($opt_vmid) {
++        if (my $d = $res->{$opt_vmid}) {
++            for my $path (glob("/sys/class/net/tap${opt_vmid}i*")) {
++                my ($dev) = ($path =~ m|/([^/]+)$|);
++                next if !$dev || $dev !~ m/^tap([1-9]\d*)i/;
++                my $rx = PVE::Tools::file_read_firstline("$path/statistics/rx_bytes");
++                my $tx = PVE::Tools::file_read_firstline("$path/statistics/tx_bytes");
++                next if !defined($rx) || !defined($tx);
++
++                $d->{netout} += int($rx);
++                $d->{netin} += int($tx);
++
++                if ($full) {
++                    $d->{nics}->{$dev}->{netout} = int($rx);
++                    $d->{nics}->{$dev}->{netin} = int($tx);
++                }
++            }
++        }
++    } else {
++        my $netdev = PVE::ProcFSTools::read_proc_net_dev();
++        foreach my $dev (keys %$netdev) {
++            next if $dev !~ m/^tap([1-9]\d*)i/;
++            my $vmid = $1;
++            my $d = $res->{$vmid};
++            next if !$d;
++
++            $d->{netout} += $netdev->{$dev}->{receive};
++            $d->{netin} += $netdev->{$dev}->{transmit};
++
++            if ($full) {
++                $d->{nics}->{$dev}->{netout} = int($netdev->{$dev}->{receive});
++                $d->{nics}->{$dev}->{netin} = int($netdev->{$dev}->{transmit});
++            }
+         }
+-
+     }
+ 
+     my $ctime = gettimeofday;
+@@ -2751,13 +2782,22 @@
+         $res->{$vmid}->{qmpstatus} = $resp->{'return'}->{status};
+     };
+ 
++    my @qmp_vmids;
+     foreach my $vmid (keys %$list) {
+         next if $opt_vmid && ($vmid ne $opt_vmid);
+         next if !$res->{$vmid}->{pid}; # not running
+-        $qmpclient->queue_cmd(vm_qmp_peer($vmid), $statuscb, 'query-status');
++        push @qmp_vmids, $vmid;
+     }
+ 
+-    $qmpclient->queue_execute(undef, 2);
++    my $qmp_batch_size = 40;
++    for (my $i = 0; $i < scalar(@qmp_vmids); $i += $qmp_batch_size) {
++        my $end = $i + $qmp_batch_size - 1;
++        $end = $#qmp_vmids if $end > $#qmp_vmids;
++        for my $vmid (@qmp_vmids[$i .. $end]) {
++            $qmpclient->queue_cmd(vm_qmp_peer($vmid), $statuscb, 'query-status');
++        }
++        $qmpclient->queue_execute(undef, 2);
++    }
+ 
+     foreach my $vmid (keys %$list) {
+         next if $opt_vmid && ($vmid ne $opt_vmid);

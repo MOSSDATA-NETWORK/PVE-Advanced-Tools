@@ -1,3 +1,4 @@
+mod ai;
 mod api;
 mod alerts;
 mod audit;
@@ -21,6 +22,8 @@ mod vms;
 mod web_ui;
 
 #[cfg(test)]
+mod ai_tests;
+#[cfg(test)]
 mod mfa_tests;
 #[cfg(test)]
 mod node_tests;
@@ -43,6 +46,8 @@ pub struct AppState {
     pub known_hosts_path: String,
     /// 每主机任务串行锁
     pub job_locks: jobs::HostLocks,
+    /// AI 助手运行时协调器（取消信号、独立只读/QGA 并发限流、截屏冷却、升级排空）
+    pub ai: ai::AiRuntime,
 }
 
 /// 迁移器：按名称记录已应用的迁移，避免重复执行（ALTER 不具备幂等性）
@@ -51,7 +56,7 @@ async fn run_migrations(pool: &sqlx::SqlitePool) -> anyhow::Result<()> {
         .execute(pool)
         .await?;
 
-    let migrations: [(&str, &str); 12] = [
+    let migrations: [(&str, &str); 15] = [
         ("001_init", include_str!("../migrations/001_init.sql")),
         ("002_p0", include_str!("../migrations/002_p0.sql")),
         ("003_p1", include_str!("../migrations/003_p1.sql")),
@@ -64,6 +69,9 @@ async fn run_migrations(pool: &sqlx::SqlitePool) -> anyhow::Result<()> {
         ("010_host_sort_order", include_str!("../migrations/010_host_sort_order.sql")),
         ("011_team_rbac", include_str!("../migrations/011_team_rbac.sql")),
         ("012_schedule_disk_fallback", include_str!("../migrations/012_schedule_disk_fallback.sql")),
+        ("013_ai_assistant", include_str!("../migrations/013_ai_assistant.sql")),
+        ("014_ai_approval_mode", include_str!("../migrations/014_ai_approval_mode.sql")),
+        ("015_ai_provider_models", include_str!("../migrations/015_ai_provider_models.sql")),
     ];
 
     for (name, sql) in migrations {
@@ -235,6 +243,7 @@ async fn main() -> anyhow::Result<()> {
         static_dir: static_dir.clone(),
         known_hosts_path: known_hosts_path.clone(),
         job_locks: jobs::HostLocks::default(),
+        ai: ai::AiRuntime::new(),
     });
 
     // 启动时重建 known_hosts（所有已确认指纹的主机）
@@ -242,6 +251,9 @@ async fn main() -> anyhow::Result<()> {
         Ok(n) => tracing::info!("known_hosts 已重建（{} 台已确认主机）", n),
         Err(e) => tracing::warn!("known_hosts 重建失败: {}", e),
     }
+
+    // AI 助手重启对账（须在 known_hosts 重建之后：中断会话标 interrupted、清理残留 run_id、暂停进行中的金丝雀滚动）
+    ai::reconcile_on_boot(state.clone()).await;
 
     // 平台重启对账：中断的 running 任务标记失败，queued 任务重新入队
     match jobs::reconcile_on_boot(&state.db).await {
@@ -519,4 +531,9 @@ async fn seed_builtin(pool: &sqlx::SqlitePool) {
     )
     .bind(crate::qos::builtin_template().to_string())
     .execute(pool).await;
+
+    // 默认导入内置脱敏 PVE 运维 Skill（幂等，仅补齐缺失项，保留管理员后续定级/开关）
+    if let Err(e) = crate::ai::builtin_skills::seed_builtin_skills(pool, false, "system-builtin").await {
+        tracing::warn!("内置 PVE Skill 初始化失败: {}", e);
+    }
 }

@@ -195,3 +195,54 @@ export const settingsApi = {
   get: () => api.get('/settings').then(r => r.data),
   put: (key: string, value: string) => api.put('/settings', { key, value }).then(r => r.data),
 }
+
+export const aiApi = {
+  getSettings: () => api.get('/ai/settings').then(r => r.data),
+  putSettings: (data: any) => api.put('/ai/settings', data).then(r => r.data),
+  usage: () => api.get('/ai/usage').then(r => r.data),
+
+  listProviders: () => api.get('/ai/providers').then(r => r.data),
+  createGlobalProvider: (data: any) => api.post('/ai/providers/global', data).then(r => r.data),
+  updateGlobalProvider: (id: number, data: any) => api.put(`/ai/providers/global/${id}`, data).then(r => r.data),
+  deleteGlobalProvider: (id: number) => api.delete(`/ai/providers/global/${id}`).then(r => r.data),
+  createPersonalProvider: (data: any) => api.post('/ai/providers/personal', data).then(r => r.data),
+  updatePersonalProvider: (id: number, data: any) => api.put(`/ai/providers/personal/${id}`, data).then(r => r.data),
+  deletePersonalProvider: (id: number) => api.delete(`/ai/providers/personal/${id}`).then(r => r.data),
+  testProvider: (data: any) => api.post('/ai/providers/test', data).then(r => r.data),
+  fetchProviderModels: (data: any) => api.post('/ai/providers/models', data, { timeout: 30000 }).then(r => r.data),
+
+  listSkills: () => api.get('/ai/skills').then(r => r.data),
+  listSkillFiles: (id: number) => api.get(`/ai/skills/${id}/files`).then(r => r.data),
+  importSkillZip: (filename: string, content_base64: string) =>
+    api.post('/ai/skills/import', { filename, content_base64 }, { timeout: 60000 }).then(r => r.data),
+  importSkillGitHub: (data: { url: string; git_ref?: string; subpath?: string; github_token?: string }) =>
+    api.post('/ai/skills/import-github', data, { timeout: 60000 }).then(r => r.data),
+  seedBuiltinSkills: () => api.post('/ai/skills/seed-builtin').then(r => r.data),
+  toggleSkill: (id: number, enabled: boolean) => api.put(`/ai/skills/${id}/toggle`, { enabled }).then(r => r.data),
+  deleteSkill: (id: number) => api.delete(`/ai/skills/${id}`).then(r => r.data),
+  classifyScript: (scriptId: number, data: { risk_level: string; allowed_subcommands: string[]; timeout_secs: number }) =>
+    api.put(`/ai/skills/scripts/${scriptId}`, data).then(r => r.data),
+
+  listSessions: (include_archived = false) =>
+    api.get('/ai/sessions', { params: { include_archived } }).then(r => r.data),
+  createSession: (data: any) => api.post('/ai/sessions', data).then(r => r.data),
+  getSession: (id: number, after_id = 0) =>
+    api.get(`/ai/sessions/${id}`, { params: { after_id } }).then(r => r.data),
+  updateSession: (id: number, data: any) => api.put(`/ai/sessions/${id}`, data).then(r => r.data),
+  deleteSession: (id: number) => api.delete(`/ai/sessions/${id}`).then(r => r.data),
+  sendMessage: (id: number, content?: string, resume = false) =>
+    api.post(`/ai/sessions/${id}/messages`, { content, resume }).then(r => r.data),
+  stopSession: (id: number) => api.post(`/ai/sessions/${id}/stop`).then(r => r.data),
+  getToolOutput: (sessionId: number, outputId: number) =>
+    api.get(`/ai/sessions/${sessionId}/outputs/${outputId}`).then(r => r.data),
+
+  listApprovals: (params?: { session_id?: number; status?: string }) =>
+    api.get('/ai/approvals', { params }).then(r => r.data),
+  decideApproval: (id: number, approve: boolean, note?: string) =>
+    api.post(`/ai/approvals/${id}/decide`, { approve, note }).then(r => r.data),
+
+  listRollouts: (session_id?: number) =>
+    api.get('/ai/rollouts', { params: session_id ? { session_id } : {} }).then(r => r.data),
+  getRollout: (id: number) => api.get(`/ai/rollouts/${id}`).then(r => r.data),
+  abortRollout: (id: number) => api.post(`/ai/rollouts/${id}/abort`).then(r => r.data),
+}

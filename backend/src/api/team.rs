@@ -211,6 +211,11 @@ pub async fn set_user_enabled(
         return Json(json!({"ok": false, "error": e.to_string()}));
     }
 
+    if !body.enabled {
+        // 停用时立即停止其运行中的 AI 会话并撤销待审批申请
+        crate::ai::cleanup_on_user_disabled_or_deleted(&state, id, false).await;
+    }
+
     let detail = format!("{}（{}）", username, if body.enabled { "已启用" } else { "已停用并踢下线" });
     crate::audit::log(&state.db, &me.username, "team.user_toggle", Some("user"), Some(id), Some(&detail), None).await;
     Json(json!({"ok": true, "message": if body.enabled { "账号已启用" } else { "账号已停用，当前会话已立即失效" }}))
@@ -286,6 +291,8 @@ pub async fn delete_user(
     if target_role == Role::SuperAdmin && enabled != 0 && active_super_admin_count(&state.db).await <= 1 {
         return Json(json!({"ok": false, "error": "至少需要保留一名启用状态的超级管理员"}));
     }
+
+    crate::ai::cleanup_on_user_disabled_or_deleted(&state, id, true).await;
 
     match sqlx::query("DELETE FROM users WHERE id = ?").bind(id).execute(&state.db).await {
         Ok(_) => {

@@ -25,6 +25,7 @@ const router = createRouter({
       component: () => import('./views/Layout.vue'),
       children: [
         { path: '', name: 'dashboard', component: () => import('./views/Dashboard.vue') },
+        { path: 'ai', name: 'ai', component: () => import('./views/AiAssistant.vue') },
         { path: 'hosts', name: 'hosts', component: () => import('./views/Hosts.vue') },
         { path: 'hosts/:id', name: 'host-detail', component: () => import('./views/HostDetail.vue') },
         { path: 'scans', name: 'scans', component: () => import('./views/Scans.vue') },

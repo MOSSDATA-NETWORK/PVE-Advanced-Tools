@@ -171,7 +171,7 @@ function changePage(p: number) {
       <div v-else>
         <div class="table-container m-card-wrap">
           <table class="m-card-table">
-            <thead><tr><th>时间</th><th>级别</th><th>标题</th><th>主机</th><th>详情</th><th>已通知</th></tr></thead>
+            <thead><tr><th>时间</th><th>级别</th><th>标题</th><th>主机</th><th>详情</th><th>已通知</th><th>操作</th></tr></thead>
             <tbody>
               <tr v-for="a in history" :key="a.id">
                 <td class="m-card-title" style="font-size: 13px; color: var(--text-secondary); white-space: nowrap;">
@@ -183,6 +183,16 @@ function changePage(p: number) {
                 <td data-label="主机">{{ a.host_id ? (hostMap[a.host_id] || '#' + a.host_id) : '-' }}</td>
                 <td class="m-card-block" data-label="详情" style="font-size: 13px; color: var(--text-secondary); max-width: 320px;">{{ a.message || '-' }}</td>
                 <td data-label="已通知">{{ a.notified ? '✅' : '—' }}</td>
+                <td class="m-card-actions" style="white-space: nowrap;">
+                  <router-link
+                    v-if="a.host_id"
+                    class="btn btn-sm btn-secondary"
+                    style="text-decoration: none;"
+                    :to="{ path: '/ai', query: { tab: 'chat', host_id: String(a.host_id), title: `告警诊断：${a.title}`, prompt: `主机触发了告警「${a.title}」：${(a.message || '').slice(0, 300)}。请先只读排查根因并给出处理建议。` } }"
+                  >
+                    AI 诊断
+                  </router-link>
+                </td>
               </tr>
             </tbody>
           </table>

@@ -33,6 +33,8 @@ pub async fn update(State(state): State<Arc<AppState>>, jar: CookieJar) -> Json<
     let actor = crate::audit::actor_from_cookie(&state.db, &jar).await;
     crate::audit::log(&state.db, &actor, "system.update", Some("system"), None,
         Some(&format!("from {}", crate::version::VERSION)), None).await;
+    // 更新前排空正在运行的 AI 会话，防止中断失控
+    state.ai.drain_for_upgrade(8).await;
     // 在独立任务里执行：浏览器或反代超时断开会取消请求，不能让更新停在半途
     let db = state.db.clone();
     match tokio::spawn(async move { crate::version::perform_update(&db).await }).await {

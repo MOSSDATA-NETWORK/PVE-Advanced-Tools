@@ -18,6 +18,14 @@ interface NavGroup { name: string; label: string; icon: string; path?: string; c
 const navGroups: NavGroup[] = [
   { name: 'dashboard', label: '总览', icon: 'dashboard', path: '/' },
   {
+    name: 'ai', label: 'AI 助手', icon: 'ai',
+    children: [
+      { label: '对话诊断', path: '/ai?tab=chat' },
+      { label: '模型与授权', path: '/ai?tab=models' },
+      { label: 'PVE Skill', path: '/ai?tab=skills' },
+    ],
+  },
+  {
     name: 'hosts', label: '宿主机管理', icon: 'hosts',
     children: [
       { label: '主机列表', path: '/hosts' },
@@ -223,7 +231,8 @@ function goToSettings() {
               :class="{ active: activeGroup === group.name }"
               @click="toggleGroup(group.name)"
             >
-              <svg v-if="group.icon === 'hosts'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
+              <svg v-if="group.icon === 'ai'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.8L20 10.7l-5.1 3.7 1.9 5.9L12 16.6l-4.8 3.7 1.9-5.9L4 10.7l6.1-1.9L12 3z"/></svg>
+              <svg v-else-if="group.icon === 'hosts'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
               <svg v-else-if="group.icon === 'scans'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
               <svg v-else-if="group.icon === 'netguard'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><line x1="4" y1="4" x2="20" y2="20"/></svg>
               <svg v-else-if="group.icon === 'arp'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>

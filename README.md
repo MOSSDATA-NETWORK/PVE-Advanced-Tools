@@ -9,6 +9,22 @@ One web console to manage many PVE hosts: **abuse detection + network control + 
 - **Frontend**: Vue 3 + Vite
 - **Node-side execution**: SSH job runner (no permanent platform agent on nodes); the only resident node components are the ones being managed (vmqos daemon, systemd services)
 
+## What's new in v0.1.0 — AI Assistant
+
+v0.1.0 adds a built-in **AI Assistant** (sidebar → *AI 助手*) for PVE host and VM troubleshooting. It is read-only by default; every write goes through an approval card in the chat.
+
+- **Chat diagnosis**: sessions are saved and survive page reloads and server restarts. Pick the model, scope (single host / selected hosts / all hosts), optional VMID and IP-masking mode right on the chat page. A turn keeps running in the background if you lock the screen or switch away.
+- **Two execution modes, switchable at any time in the chat**:
+  - 🔒 **Ask for approval** (default): every write action (QGA repair, SSH change, rescue ISO, multi-host rollout) shows an approval card above the input box; nothing runs until you approve.
+  - ⚡ **No approval**: writes run automatically after audit logging. The safety rails below still apply. Super admins can disable this mode globally.
+- **Multiple AI keys and model import**: add several keys (OpenAI-compatible, Anthropic, third-party relays, or an internal Ollama/vLLM). *Fetch model list* pulls the provider's models, all selected by default; untick the ones you do not want. Pick the active model per session. Personal keys (BYOK) are encrypted with AES-GCM and visible only to their owner; super admins manage shared keys and decide which roles or users may use them.
+- **Zero-leak gateway**: passwords, private keys and tokens never reach the model. Tool output goes through a five-layer redaction pipeline; IPs are replaced by reversible pseudonyms (`198.18.x.y`) or fully masked, and restored only in the page you see. Upstream error text is redacted too.
+- **PVE Skills**: runbooks (`SKILL.md` + `references/` + `scripts/`) the assistant follows. Two built-in Skills ship in Chinese: `pve-high-density-ops` (full-stack diagnosis for 400–1000+ VM nodes) and `pve-api-timeout-opt` (API/QMP timeout tuning). You can import more from a ZIP or a GitHub repository. Imported scripts start as *unclassified* and cannot run; an admin reviews and classifies them, and the classification is locked to the script's SHA-256, so editing the file revokes it. Scripts that change the system are always blocked for the AI.
+- **Safe changes**: QGA commands run once with a guest-side timeout and a blocklist for dangerous commands; rescue-ISO mounting refuses to touch a disk already on `ide3`; multi-host actions use a canary host first, then wait for your go-ahead for the rest, with health probes and a one-click abort. Tenant data (QGA, VGA screenshots) needs a time-limited authorization (30 minutes) and can be limited to self-hosted models.
+- **Audit and limits**: approvals, executions and rollouts are logged; per-user daily token limits, per-turn step limits and per-session SSH limits are configurable under *模型与授权*.
+
+The assistant has had three independent security reviews; all findings were fixed before release.
+
 ## Features
 
 ### Detection (inherited from the Noqjj base)
@@ -151,10 +167,11 @@ Passkeys need the panel opened through a domain over HTTPS (or `http://localhost
 4. **带宽 QoS**: issue node tokens → install vmqos → add per-VM rate policies → nodes pull their snapshot and start dynamic rate limiting; events appear in the QoS event stream
 5. **滥用检测**: add a daily or weekly scan under **定时扫描**; findings appear under **检测结果**
 6. **告警与巡检**: configure Telegram / WeCom channels, tune inspection interval and alert rules
+7. **AI 助手** → *模型与授权*: add an AI key and fetch its model list (super admins can add shared keys and grant them to roles or members), then open *对话诊断* and describe the problem
 
 ## Update & rollback
 
-**Upgrading:** upgrading from a build older than v0.0.1 signs everyone out once; accounts without TOTP or a passkey must then bind one at the next sign-in. Panels installed from the first v0.0.1 build (since replaced by the current v0.0.1) cannot update themselves: reinstall once with Option A. Findings stored by v0.0.1 do not say which VM they belong to, so the first scan after upgrading reports VMs that are still affected once more.
+**Upgrading to v0.1.0:** the database migrations for the AI Assistant (013–015) run automatically on first start, and existing data is untouched. The assistant needs at least one AI key before it can answer; until then the rest of the panel behaves as before. Upgrading from a build older than v0.0.1 signs everyone out once; accounts without TOTP or a passkey must then bind one at the next sign-in. Panels installed from the first v0.0.1 build (since replaced by the current v0.0.1) cannot update themselves: reinstall once with Option A. Findings stored by v0.0.1 do not say which VM they belong to, so the first scan after upgrading reports VMs that are still affected once more.
 
 - **Panel**: Settings → check for updates → one-click update. The panel downloads the binary from the latest GitHub Release, checks it against the release's `SHA256SUMS`, swaps it (the web UI comes with it) and restarts the systemd service. The server must reach `api.github.com` and `github.com`. Behind your own reverse proxy, allow up to 15 minutes for `/api/version/update` (the provided nginx config does).
 - **Docker**: back up the data volume, load the new image (Docker steps above), then run `docker compose up -d` again (or remove and re-create the container). The in-app update button refuses to run in Docker.

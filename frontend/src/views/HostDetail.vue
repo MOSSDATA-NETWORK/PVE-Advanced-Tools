@@ -91,13 +91,23 @@ const jobStatusLabel: Record<string, string> = {
 
 <template>
   <div>
-    <div class="page-header">
-      <h1 class="page-title">{{ host?.name || '主机详情' }}</h1>
-      <p class="page-subtitle" v-if="host">
-        {{ host.host }}:{{ host.port }} ·
-        指纹{{ host.host_key_status === 'confirmed' ? '已确认' : '未确认' }} ·
-        {{ host.pve_version ? 'PVE ' + host.pve_version : '版本未知' }}
-      </p>
+    <div class="page-header" style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap;">
+      <div>
+        <h1 class="page-title">{{ host?.name || '主机详情' }}</h1>
+        <p class="page-subtitle" v-if="host">
+          {{ host.host }}:{{ host.port }} ·
+          指纹{{ host.host_key_status === 'confirmed' ? '已确认' : '未确认' }} ·
+          {{ host.pve_version ? 'PVE ' + host.pve_version : '版本未知' }}
+        </p>
+      </div>
+      <router-link
+        v-if="host"
+        class="btn btn-primary btn-sm"
+        style="text-decoration: none;"
+        :to="{ path: '/ai', query: { tab: 'chat', host_id: String(hostId), title: `AI 诊断：${host.name}`, prompt: `请对宿主机「${host.name}」执行全面只读体检，检查负载、IO PSI、LVM-thin、PVE 核心服务与近期告警/任务，给出诊断结论。` } }"
+      >
+        ✨ AI 诊断
+      </router-link>
     </div>
 
     <div v-if="notice" :class="notice.ok ? 'notice-ok' : 'notice-err'" style="margin-bottom: 12px;">{{ notice.text }}</div>
@@ -165,15 +175,24 @@ const jobStatusLabel: Record<string, string> = {
       </div>
       <div class="table-container m-card-wrap">
         <table class="m-card-table">
-          <thead><tr><th>VMID</th><th>名称</th><th>UUID</th><th>状态</th></tr></thead>
+          <thead><tr><th>VMID</th><th>名称</th><th>UUID</th><th>状态</th><th>操作</th></tr></thead>
           <tbody>
             <tr v-for="v in vms" :key="v.id">
               <td class="m-card-title"><span>VM {{ v.vmid }}<span class="m-only-inline" v-if="v.name"> · {{ v.name }}</span></span></td>
               <td data-label="名称">{{ v.name || '—' }}</td>
               <td class="m-card-block" data-label="UUID" style="font-family: monospace; font-size: 12px; word-break: break-all;">{{ v.uuid || '—' }}</td>
               <td data-label="状态">{{ v.status }}</td>
+              <td class="m-card-actions" style="white-space: nowrap;">
+                <router-link
+                  class="btn btn-sm btn-secondary"
+                  style="text-decoration: none;"
+                  :to="{ path: '/ai', query: { tab: 'chat', host_id: String(hostId), vmid: String(v.vmid), title: `AI 诊断 VM ${v.vmid}`, prompt: `请从宿主机侧只读诊断 VM ${v.vmid}（${v.name || '无名'}，当前状态 ${v.status}）的配置、磁盘、网络与近期任务状态。` } }"
+                >
+                  AI 诊断
+                </router-link>
+              </td>
             </tr>
-            <tr v-if="!vms.length" class="m-card-empty"><td colspan="4" style="text-align: center; color: #888;">暂无 VM 记录，点「同步 VM 列表」</td></tr>
+            <tr v-if="!vms.length" class="m-card-empty"><td colspan="5" style="text-align: center; color: #888;">暂无 VM 记录，点「同步 VM 列表」</td></tr>
           </tbody>
         </table>
       </div>

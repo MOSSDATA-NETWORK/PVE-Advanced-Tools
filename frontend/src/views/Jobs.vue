@@ -229,6 +229,15 @@ function kindLabel(kind: string) {
           </div>
         </div>
         <div class="modal-footer">
+          <router-link
+            v-if="detail.job.host_id"
+            class="btn btn-primary"
+            style="text-decoration: none;"
+            :to="{ path: '/ai', query: { tab: 'chat', host_id: String(detail.job.host_id), title: `分析任务 #${detail.job.id}`, prompt: `请结合宿主机上下文和日志，帮我分析任务 #${detail.job.id}（${detail.job.kind}，状态 ${detail.job.status}）的报错原因并给出安全处理建议：${(detail.job.error || '').slice(0, 300)}` } }"
+            @click="detail = null"
+          >
+            ✨ AI 分析原因
+          </router-link>
           <button class="btn btn-secondary" @click="detail = null">关闭</button>
         </div>
       </div>

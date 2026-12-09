@@ -29,6 +29,32 @@ pub async fn log(
     }
 }
 
+/// 严格审计日志：AI 写操作/审批/授权等高敏动作必须先写审计，写失败直接阻断执行
+pub async fn log_strict(
+    pool: &SqlitePool,
+    actor: &str,
+    action: &str,
+    target_type: Option<&str>,
+    target_id: Option<i64>,
+    detail: Option<&str>,
+    ip: Option<&str>,
+) -> anyhow::Result<()> {
+    let target_id = target_id.map(|v| v.to_string());
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, target_type, target_id, detail, ip) VALUES (?, ?, ?, ?, ?, ?)"
+    )
+    .bind(actor)
+    .bind(action)
+    .bind(target_type)
+    .bind(target_id)
+    .bind(detail)
+    .bind(ip)
+    .execute(pool)
+    .await
+    .map_err(|e| anyhow::anyhow!("审计日志写入失败，已阻断高敏操作: {}", e))?;
+    Ok(())
+}
+
 /// 从 session cookie 解析当前用户名，用于审计 actor
 pub async fn actor_from_cookie(pool: &SqlitePool, jar: &axum_extra::extract::CookieJar) -> String {
     let Some(cookie) = jar.get("session") else {
