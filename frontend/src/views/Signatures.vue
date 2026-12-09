@@ -8,6 +8,7 @@ const hosts = ref<any[]>([])
 const loading = ref(true)
 const pushing = ref(false)
 const notice = ref<{ ok: boolean; text: string } | null>(null)
+const loadError = ref('')
 let noticeTimer: ReturnType<typeof setTimeout> | null = null
 
 const selectedHostIds = ref<number[]>([])
@@ -66,15 +67,21 @@ onBeforeUnmount(() => {
 
 async function loadAll() {
   loading.value = true
+  loadError.value = ''
   try {
     const [r, h] = await Promise.all([signaturesApi.list(), hostsApi.list()])
     if (r.ok) sigs.value = r.data
+    else loadError.value = r.error || '特征列表加载失败'
     if (h.ok) {
       hosts.value = h.data
       // 剔除已不存在或指纹未确认的已选项
       const validIds = new Set(hosts.value.filter(x => x.host_key_status === 'confirmed').map(x => x.id))
       selectedHostIds.value = selectedHostIds.value.filter(id => validIds.has(id))
+    } else if (!loadError.value) {
+      loadError.value = h.error || '主机列表加载失败'
     }
+  } catch (e: any) {
+    loadError.value = e.response?.data?.error || '特征库加载失败'
   } finally {
     loading.value = false
   }
@@ -110,16 +117,46 @@ async function create() {
     showNotice(false, '请填写名称与特征值')
     return
   }
-  const res = await signaturesApi.create({
-    name: form.value.name.trim(),
-    sig_type: form.value.sig_type,
-    value: form.value.value.trim(),
-  })
-  if (res.ok) {
-    form.value = { name: '', sig_type: form.value.sig_type, value: '' }
-    loadAll()
+  try {
+    const res = await signaturesApi.create({
+      name: form.value.name.trim(),
+      sig_type: form.value.sig_type,
+      value: form.value.value.trim(),
+    })
+    if (res.ok) {
+      form.value = { name: '', sig_type: form.value.sig_type, value: '' }
+      loadAll()
+    }
+    showNotice(res.ok, res.ok ? `已添加（${res.note || '下发后生效'}）` : (res.error || '添加失败'))
+  } catch (e: any) {
+    showNotice(false, e.response?.data?.error || '添加失败')
   }
-  showNotice(res.ok, res.ok ? `已添加（${res.note || '下发后生效'}）` : res.error)
+}
+
+async function toggleSig(id: number) {
+  try {
+    const res = await signaturesApi.toggle(id)
+    if (!res.ok) {
+      showNotice(false, res.error || '切换失败')
+      return
+    }
+    await loadAll()
+  } catch (e: any) {
+    showNotice(false, e.response?.data?.error || '切换失败')
+  }
+}
+
+async function deleteSig(id: number) {
+  try {
+    const res = await signaturesApi.del(id)
+    if (!res.ok) {
+      showNotice(false, res.error || '删除失败')
+      return
+    }
+    await loadAll()
+  } catch (e: any) {
+    showNotice(false, e.response?.data?.error || '删除失败')
+  }
 }
 
 async function pushSelected() {
@@ -157,6 +194,10 @@ async function pushSelected() {
     <div class="page-header">
       <h1 class="page-title">特征库管理</h1>
       <p class="page-subtitle">内置特征检测切鸡（Incus / NodeHatch / Runman 等）、卖流量程序和 VPS 蜜罐程序；此处维护自定义追加特征，下发后随扫描生效</p>
+    </div>
+
+    <div v-if="loadError" style="margin-bottom: 16px; padding: 12px 16px; border-radius: 12px; background: rgba(255,59,48,0.08); border: 1px solid rgba(255,59,48,0.2);">
+      <span style="font-size: 14px;">{{ loadError }}</span>
     </div>
 
     <!-- 操作通知条 -->
@@ -227,7 +268,7 @@ async function pushSelected() {
       <div v-if="loading" style="text-align: center; padding: 24px;">
         <div class="spinner" style="margin: 0 auto;"></div>
       </div>
-      <div v-else-if="hosts.length === 0" style="padding: 18px 0 4px; font-size: 13px; color: var(--text-secondary);">
+      <div v-else-if="!loadError && hosts.length === 0" style="padding: 18px 0 4px; font-size: 13px; color: var(--text-secondary);">
         还没有添加主机，请先到「主机管理」添加并确认 SSH 指纹。
       </div>
       <div v-else class="host-picker-grid">
@@ -274,12 +315,17 @@ async function pushSelected() {
               <td data-label="状态"><span class="badge" :class="sg.enabled ? 'badge-online' : 'badge-unknown'">{{ sg.enabled ? '启用' : '停用' }}</span></td>
               <td class="m-card-actions" style="text-align: right;">
                 <div style="display: inline-flex; gap: 6px;">
-                  <button class="btn btn-sm btn-secondary" @click="signaturesApi.toggle(sg.id).then(loadAll)">{{ sg.enabled ? '停用' : '启用' }}</button>
-                  <button v-if="!sg.builtin" class="btn btn-sm btn-danger" @click="signaturesApi.del(sg.id).then(loadAll)">删除</button>
+                  <button class="btn btn-sm btn-secondary" @click="toggleSig(sg.id)">{{ sg.enabled ? '停用' : '启用' }}</button>
+                  <button v-if="!sg.builtin" class="btn btn-sm btn-danger" @click="deleteSig(sg.id)">删除</button>
                 </div>
               </td>
             </tr>
-            <tr v-if="!sigs.length" class="m-card-empty">
+            <tr v-if="loading && !sigs.length" class="m-card-empty">
+              <td colspan="6" style="text-align: center; padding: 28px;">
+                <div class="spinner" style="margin: 0 auto;"></div>
+              </td>
+            </tr>
+            <tr v-else-if="!loadError && !sigs.length" class="m-card-empty">
               <td colspan="6" style="text-align: center; color: var(--text-secondary); padding: 28px;">
                 暂无自定义特征（内置特征在检测脚本中，无需管理）
               </td>

@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import LoadError from '../components/LoadError.vue'
 import {ref, onMounted, computed, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { hostsApi } from '../api'
+import { checkResponses, requestError, hostsApi } from '../api'
 import { formatTime } from '../time'
 import axios from 'axios'
 import AppleSelect from '../components/AppleSelect.vue'
@@ -17,6 +18,7 @@ const total = ref(0)
 const pageSize = 50
 const currentPage = ref(1)
 const loading = ref(true)
+const loadError = ref('')
 const notice = ref<{ ok: boolean; text: string } | null>(null)
 const inspectEnabled = ref(true)
 const inspectInterval = ref(60)
@@ -47,10 +49,16 @@ async function loadAll() {
       axios.get('/api/inspect/settings'),
       hostsApi.list(),
     ])
-    if (r.data.ok) rules.value = r.data.data
-    if (h.data.ok) { history.value = h.data.data; total.value = h.data.total }
-    if (s.data.ok) { inspectEnabled.value = s.data.enabled; inspectInterval.value = s.data.interval_mins }
-    if (hs.ok) hosts.value = hs.data
+    checkResponses(r.data, h.data, s.data, hs)
+    rules.value = r.data.data
+    history.value = h.data.data
+    total.value = h.data.total
+    inspectEnabled.value = s.data.enabled
+    inspectInterval.value = s.data.interval_mins
+    hosts.value = hs.data
+    loadError.value = ''
+  } catch (e) {
+    loadError.value = requestError(e)
   } finally {
     loading.value = false
   }
@@ -109,9 +117,10 @@ function changePage(p: number) {
       <span style="font-size: 14px;">{{ notice.text }}</span>
     </div>
 
+    <LoadError v-if="loadError" :message="loadError" @retry="loadAll" />
     <!-- 巡检设置 -->
 
-    <div class="card" v-if="tab === 'inspect'" id="inspect" style="margin-bottom: 16px;">
+    <div class="card" v-else-if="tab === 'inspect'" id="inspect" style="margin-bottom: 16px;">
       <h3 style="margin: 0 0 12px; font-size: 16px;">定时巡检<span class="section-note">（检测组件存活 + 资源水位）</span></h3>
       <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
         <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 14px;">
@@ -124,12 +133,12 @@ function changePage(p: number) {
         <button class="btn btn-sm btn-primary" @click="saveInspect">保存</button>
       </div>
       <div v-if="hosts.length" style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);">
-        <button v-for="h in hosts" :key="h.id" class="btn btn-sm btn-secondary" @click="inspectNow(h.id)">巡检 {{ h.name }}</button>
+        <button v-for="h in hosts" :key="h.id" class="btn btn-sm btn-secondary inspect-host" @click="inspectNow(h.id)">巡检 {{ h.name }}</button>
       </div>
     </div>
 
     <!-- 告警规则 -->
-    <div class="card" v-if="tab === 'rules'" id="rules" style="margin-bottom: 16px;">
+    <div class="card" v-else-if="tab === 'rules'" id="rules" style="margin-bottom: 16px;">
       <h3 style="margin: 0 0 12px; font-size: 16px;">告警规则</h3>
       <div class="table-container m-card-wrap">
         <table class="m-card-table">
@@ -164,7 +173,7 @@ function changePage(p: number) {
     </div>
 
     <!-- 告警历史 -->
-    <div class="card card-list-shell" v-if="tab === 'history'" id="history">
+    <div class="card card-list-shell" v-else-if="tab === 'history'" id="history">
       <h3 style="margin: 0 0 12px; font-size: 16px;">告警历史</h3>
       <div v-if="loading" style="text-align: center; padding: 40px;"><div class="spinner" style="margin: 0 auto;"></div></div>
       <div v-else-if="!history.length" class="empty-state"><p>暂无告警</p></div>
@@ -208,3 +217,7 @@ function changePage(p: number) {
     </div>
   </div>
 </template>
+
+<style scoped>
+.inspect-host { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+</style>

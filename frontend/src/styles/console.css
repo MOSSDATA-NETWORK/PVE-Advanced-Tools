@@ -148,7 +148,7 @@
 :root[data-theme="console"] .host-name { color: var(--accent); overflow-wrap: anywhere; }
 :root[data-theme="console"] .host-name:hover { text-decoration: underline; }
 :root[data-theme="console"] .tab-bar { gap: 4px; margin-bottom: 20px; padding: 2px 2px 0; border-bottom: 1px solid var(--border); }
-:root[data-theme="console"] :is(.tab-bar .btn, .ai-tabs .ai-tab) {
+:root[data-theme="console"] .tab-bar .btn {
   border: 0;
   border-bottom: 2px solid transparent;
   border-radius: 6px 6px 0 0;
@@ -156,7 +156,7 @@
   color: var(--text-secondary);
   box-shadow: none;
 }
-:root[data-theme="console"] :is(.tab-bar .btn-primary, .ai-tabs .ai-tab.active) { border-bottom-color: var(--accent); color: var(--accent); }
+:root[data-theme="console"] .tab-bar .btn-primary { border-bottom-color: var(--accent); color: var(--accent); }
 :root[data-theme="console"] .tab-bar .btn:hover:not(:disabled) { background: var(--surface-muted); color: var(--accent); }
 :root[data-theme="console"] .page-btn.active { background: var(--accent-soft); color: var(--accent); }
 :root[data-theme="console"] .empty-state { padding: 40px 20px; }
@@ -191,8 +191,6 @@
 :root[data-theme="console"] .settings-grid .settings-item-danger { border-color: var(--border); }
 
 /* Assistant workspace */
-:root[data-theme="console"] .ai-tabs { padding: 2px 2px 0; border-radius: 0; border-bottom: 1px solid var(--border); background: transparent; }
-:root[data-theme="console"] .ai-tab { min-height: 36px; }
 :root[data-theme="console"] .ai-page .card { padding: 24px; }
 :root[data-theme="console"] :is(.ai-session-pane, .ai-chat-main) { border-radius: var(--radius); box-shadow: var(--shadow); }
 :root[data-theme="console"] .ai-context-bar { background: var(--surface-muted); }

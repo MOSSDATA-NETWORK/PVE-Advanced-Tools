@@ -13,7 +13,9 @@ const authTypeOptions = [
 
 const route = useRoute()
 const hosts = ref<any[]>([])
+const visibleAddresses = ref<Record<number, boolean>>({})
 const loading = ref(true)
+const loadError = ref('')
 const showModal = ref(false)
 const editHost = ref<any>(null)
 const form = ref({ name: '', host: '', port: 22, username: 'root', auth_type: 'password', password: '', ssh_key_content: '', api_token: '' })
@@ -51,15 +53,21 @@ onBeforeUnmount(() => {
 
 async function loadHosts() {
   loading.value = true
+  loadError.value = ''
+  visibleAddresses.value = {}
   try {
     const res = await hostsApi.list()
     if (res.ok) hosts.value = res.data
+    else loadError.value = res.error || '无法加载主机列表'
+  } catch {
+    loadError.value = '无法加载主机列表，请重试'
   } finally {
     loading.value = false
   }
 }
 
 function openAdd() {
+  if (!hasMinRole('admin')) return
   editHost.value = null
   formError.value = ''
   form.value = { name: '', host: '', port: 22, username: 'root', auth_type: 'password', password: '', ssh_key_content: '', api_token: '' }
@@ -96,10 +104,12 @@ async function saveHost() {
   if (!data.api_token) delete data.api_token
 
   try {
-    if (editHost.value) {
-      await hostsApi.update(editHost.value.id, data)
-    } else {
-      await hostsApi.create(data)
+    const res = editHost.value
+      ? await hostsApi.update(editHost.value.id, data)
+      : await hostsApi.create(data)
+    if (!res.ok) {
+      formError.value = res.error || '保存失败'
+      return
     }
   } catch (e: any) {
     formError.value = e.response?.data?.error || '保存失败，请检查网络或稍后重试'
@@ -399,10 +409,14 @@ async function commitOrder(next: any[]) {
 
     <div class="card card-list-shell">
       <div v-if="loading" style="text-align: center; padding: 40px;"><div class="spinner" style="margin: 0 auto;"></div></div>
+      <div v-else-if="loadError" class="empty-state" role="alert">
+        <p>{{ loadError }}</p>
+        <button class="btn btn-secondary" @click="loadHosts">重试</button>
+      </div>
       <div v-else-if="hosts.length === 0" class="empty-state">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" width="48" height="48"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
         <p>还没有添加主机</p>
-        <button class="btn btn-primary" @click="openAdd">添加第一台 PVE</button>
+        <button v-if="hasMinRole('admin')" class="btn btn-primary" @click="openAdd">添加第一台 PVE</button>
       </div>
       <div v-else class="table-container m-card-wrap">
         <table class="m-card-table">
@@ -458,7 +472,20 @@ async function commitOrder(next: any[]) {
                   </div>
                 </div>
               </td>
-              <td data-label="地址"><code style="font-size: 13px;">{{ h.host }}:{{ h.port }}</code></td>
+              <td data-label="地址">
+                <span class="host-address">
+                  <code>{{ visibleAddresses[h.id] ? `${h.host}:${h.port}` : '••••••' }}</code>
+                  <button type="button" class="address-toggle" aria-label="显示主机地址"
+                    :aria-pressed="!!visibleAddresses[h.id]" :title="visibleAddresses[h.id] ? '隐藏地址' : '显示地址'"
+                    @click="visibleAddresses[h.id] = !visibleAddresses[h.id]">
+                    <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/>
+                      <circle cx="12" cy="12" r="2.75"/>
+                      <path v-if="visibleAddresses[h.id]" d="m3 3 18 18"/>
+                    </svg>
+                  </button>
+                </span>
+              </td>
               <td data-label="接入方式">{{ authTypeLabel(h.auth_type) }}</td>
               <td class="m-card-hide" data-label="状态"><span :class="['badge', `badge-${h.status}`]">{{ h.status }}</span></td>
               <td data-label="指纹 / PVE">
@@ -621,6 +648,25 @@ async function commitOrder(next: any[]) {
 </template>
 
 <style scoped>
+.host-address { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+.host-address code { font-size: 13px; overflow-wrap: anywhere; }
+.address-toggle {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.address-toggle:hover, .address-toggle:focus-visible { color: var(--accent); }
+.address-toggle:focus-visible { outline: 2px solid currentColor; }
+@media (pointer: coarse) {
+  .address-toggle { width: 44px; height: 44px; }
+}
 .host-name {
   color: inherit;
   text-decoration: none;

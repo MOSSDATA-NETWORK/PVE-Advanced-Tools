@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, computed } from 'vue'
+import { ref, onMounted, onUnmounted, computed, nextTick } from 'vue'
 import { resultsApi, hostsApi } from '../api'
 import { formatTime } from '../time'
 import axios from 'axios'
@@ -23,6 +23,7 @@ const currentPage = ref(1)
 const filterHost = ref<number | null>(null)
 const filterStatus = ref('')
 const needsDiskTotal = ref(0)
+const loadError = ref('')
 const scanningId = ref<number | null>(null)
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 const hostMap = computed(() => {
@@ -55,6 +56,7 @@ async function loadNeedsDiskCount() {
 
 async function loadResults() {
   loading.value = true
+  loadError.value = ''
   try {
     const offset = (currentPage.value - 1) * pageSize.value
     const params: any = { limit: pageSize.value, offset }
@@ -64,7 +66,11 @@ async function loadResults() {
     if (res.ok) {
       results.value = res.data
       total.value = res.total || 0
+    } else {
+      loadError.value = res.error || '检测结果加载失败'
     }
+  } catch (e: any) {
+    loadError.value = e.response?.data?.error || '检测结果加载失败'
   } finally {
     loading.value = false
   }
@@ -184,13 +190,32 @@ function historyEvidence(e: string | null | undefined) {
 }
 
 const detailRow = ref<any>(null)
+const detailEl = ref<HTMLElement | null>(null)
+const confirmEl = ref<HTMLElement | null>(null)
 const historyRows = ref<any[]>([])
 const historyState = ref<'loading' | 'ready' | 'error'>('loading')
 let historyReq = 0
 
+function activeDialog() {
+  return confirmBox.value ? confirmEl.value : detailEl.value
+}
+
 function onEscape(e: KeyboardEvent) {
-  if (e.key !== 'Escape' || !detailRow.value) return
-  closeDetail()
+  const root = activeDialog()
+  if (!root) return
+  if (e.key === 'Escape') {
+    if (confirmBox.value) confirmBox.value = null
+    else closeDetail()
+    return
+  }
+  if (e.key !== 'Tab') return
+  const items = [...root.querySelectorAll<HTMLElement>('button, [href], input, select, textarea')]
+    .filter(el => !el.hasAttribute('disabled'))
+  if (!items.length) return
+  const first = items[0]
+  const last = items[items.length - 1]
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus() }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus() }
 }
 
 function closeDetail() {
@@ -203,6 +228,7 @@ async function openDetail(row: any) {
   historyRows.value = []
   historyState.value = 'loading'
   const req = ++historyReq
+  nextTick(() => detailEl.value?.focus())
   try {
     const res = await resultsApi.history(row.id)
     if (req !== historyReq || detailRow.value?.id !== row.id) return
@@ -223,6 +249,7 @@ const confirmBox = ref<{ title: string; message: string; confirmText: string; ac
 
 function askConfirm(title: string, message: string, confirmText: string, action: () => void) {
   confirmBox.value = { title, message, confirmText, action }
+  nextTick(() => confirmEl.value?.focus())
 }
 
 function runConfirm() {
@@ -320,12 +347,16 @@ function getPageNumbers() {
       <button class="btn btn-sm btn-secondary" @click="diskResult = null">关闭</button>
     </div>
 
+    <div v-if="loadError" style="margin-bottom: 16px; padding: 12px 16px; border-radius: 12px; background: rgba(255,59,48,0.08); border: 1px solid rgba(255,59,48,0.2);">
+      <span style="font-size: 14px;">{{ loadError }}</span>
+    </div>
+
     <div class="card card-list-shell">
       <div v-if="loading" style="text-align: center; padding: 40px;">
         <div class="spinner" style="margin: 0 auto;"></div>
       </div>
       <div v-else-if="results.length === 0" class="empty-state">
-        <p>暂无检测结果</p>
+        <p>{{ loadError ? '检测结果加载失败' : '暂无检测结果' }}</p>
       </div>
       <div v-else>
         <div class="table-container m-card-wrap">
@@ -414,7 +445,7 @@ function getPageNumbers() {
 
     <!-- 确认弹窗 -->
     <div v-if="confirmBox" class="modal-overlay" @click.self="confirmBox = null">
-      <div class="modal" style="max-width: 440px;">
+      <div ref="confirmEl" class="modal" role="dialog" aria-modal="true" tabindex="-1" style="max-width: 440px;">
         <div class="modal-header">{{ confirmBox.title }}</div>
         <div class="modal-body">
           <p style="font-size: 14px; color: var(--text-secondary); line-height: 1.8; margin: 0; white-space: pre-line;">{{ confirmBox.message }}</p>
@@ -428,7 +459,7 @@ function getPageNumbers() {
 
     <!-- 检测详情弹窗 -->
     <div v-if="detailRow" class="modal-overlay" @click.self="closeDetail">
-      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="result-detail-title" style="max-width: 560px;">
+      <div ref="detailEl" class="modal" role="dialog" aria-modal="true" aria-labelledby="result-detail-title" tabindex="-1" style="max-width: 560px;">
         <div class="modal-header" id="result-detail-title">VM {{ detailRow.vmid }} 检测详情</div>
         <div class="modal-body">
           <div style="display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 14px; font-size: 13px; color: var(--text-secondary);">

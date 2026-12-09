@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
 import { dashboardApi } from '../api'
+import LoadError from '../components/LoadError.vue'
 import { timeAgo } from '../time'
 
 const d = ref<any>({
@@ -11,17 +12,25 @@ const d = ref<any>({
 })
 const loading = ref(true)
 
-onMounted(async () => {
+const loadError = ref('')
+
+async function loadOverview() {
+  loading.value = true
+  loadError.value = ''
   try {
     const res = await dashboardApi.overview()
     if (res.ok) d.value = res.data
+    else loadError.value = res.error || '无法加载总览'
+  } catch {
+    loadError.value = '无法加载总览，请重试'
   } finally {
     loading.value = false
   }
-})
+}
+onMounted(loadOverview)
 
 const todoCount = () =>
-  d.value.todos.hosts.length + d.value.todos.jobs.length +
+  d.value.todos.hosts.length + d.value.todos.jobs.length + d.value.todos.alerts.length +
   (d.value.active_threats > 0 ? 1 : 0) + (d.value.qos.stale > 0 ? 1 : 0)
 
 function shortErr(e: string | null | undefined) {
@@ -40,6 +49,7 @@ function shortErr(e: string | null | undefined) {
 
     <div v-if="loading" style="text-align: center; padding: 60px;"><div class="spinner" style="margin: 0 auto;"></div></div>
 
+    <LoadError v-else-if="loadError" :message="loadError" @retry="loadOverview" />
     <template v-else>
       <!-- 集群概览 -->
       <div class="card-grid dashboard-summary">
@@ -119,7 +129,7 @@ function shortErr(e: string | null | undefined) {
           <div v-for="a in d.todos.alerts" :key="'a' + a.id" class="todo-row">
             <span class="badge" :class="a.level === 'critical' ? 'badge-detected' : 'badge-confirmed'">告警</span>
             <span>{{ a.title }} <span style="color: var(--text-tertiary); font-size: 12px;">{{ timeAgo(a.created_at) }}</span></span>
-            <router-link to="/alerts#history" class="todo-link">查看 →</router-link>
+            <router-link to="/alerts?tab=history" class="todo-link">查看 →</router-link>
           </div>
         </div>
       </div>

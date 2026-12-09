@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import LoadError from '../components/LoadError.vue'
 import { ref, onMounted, computed, watch } from 'vue'
-import { useRoute } from 'vue-router'
-import { qosApi, hostsApi } from '../api'
+import { useRoute, useRouter } from 'vue-router'
+import { checkResponses, requestError, qosApi, hostsApi } from '../api'
 import { formatTime } from '../time'
 import AppleSelect from '../components/AppleSelect.vue'
 
@@ -11,24 +12,17 @@ const originOptions = [
 ]
 
 const route = useRoute()
-const tab = ref<string>(
-  ['policies', 'templates', 'events', 'nodes', 'access'].includes(route.query.tab as string)
-    ? (route.query.tab as string) : 'nodes')
-watch(() => route.query.tab, (t) => {
-  if (t && ['policies', 'templates', 'events', 'nodes', 'access'].includes(t as string)) {
-    tab.value = t as string
-    if (t === 'events') loadEvents()
-  } else if (!t) {
-    tab.value = 'nodes'
-  }
-})
+const router = useRouter()
+const tab = computed(() => route.query.tab || 'nodes')
 const hosts = ref<any[]>([])
 const nodes = ref<any[]>([])
 const templates = ref<any[]>([])
 const policies = ref<any[]>([])
 const events = ref<any[]>([])
+const eventError = ref('')
 const clusters = ref<any[]>([])
 const loading = ref(true)
+const loadError = ref('')
 const notice = ref<{ ok: boolean; text: string } | null>(null)
 
 const newPolicy = ref<{ host_id: number | null; vmid: string; origin: string; initial_mbps: number; net2_mbps: number | null }>(
@@ -38,6 +32,8 @@ const showTemplateForm = ref(false)
 const eventFilter = ref<{ host_id: number | null; vmid: string }>({ host_id: null, vmid: '' })
 const tokenResult = ref<{ host_id: number; purpose: string; token: string } | null>(null)
 const tokenPanel = ref<{ host_id: number; tokens: any[] } | null>(null)
+const tokenHost = ref<number | null>(null)
+const issuing = ref(false)
 
 const hostMap = computed(() => {
   const m: Record<number, string> = {}
@@ -46,6 +42,14 @@ const hostMap = computed(() => {
 })
 
 onMounted(loadAll)
+watch(tab, t => {
+  if (t === 'events') loadEvents()
+  if (t !== 'access') {
+    tokenHost.value = null
+    tokenPanel.value = null
+    tokenResult.value = null
+  }
+}, { immediate: true })
 
 async function loadAll() {
   loading.value = true
@@ -53,11 +57,15 @@ async function loadAll() {
     const [h, n, t, p, c] = await Promise.all([
       hostsApi.list(), qosApi.nodes(), qosApi.templates(), qosApi.policies(), qosApi.clusters(),
     ])
-    if (h.ok) hosts.value = h.data
-    if (n.ok) nodes.value = n.data
-    if (t.ok) templates.value = t.data
-    if (p.ok) policies.value = p.data
-    if (c.ok) clusters.value = c.data
+    checkResponses(h, n, t, p, c)
+    hosts.value = h.data
+    nodes.value = n.data
+    templates.value = t.data
+    policies.value = p.data
+    clusters.value = c.data
+    loadError.value = ''
+  } catch (e) {
+    loadError.value = requestError(e)
   } finally {
     loading.value = false
   }
@@ -99,23 +107,51 @@ async function loadEvents() {
   const params: any = { limit: 200 }
   if (eventFilter.value.host_id) params.host_id = eventFilter.value.host_id
   if (eventFilter.value.vmid) params.vmid = eventFilter.value.vmid
-  const res = await qosApi.events(params)
-  if (res.ok) events.value = res.data
+  try {
+    const res = await qosApi.events(params)
+    checkResponses(res)
+    events.value = res.data
+    eventError.value = ''
+  } catch (e) {
+    eventError.value = requestError(e)
+  }
 }
 
 async function issueToken(hostId: number, purpose: string) {
-  const res = await qosApi.issueToken(hostId, purpose)
-  if (res.ok) {
+  if (issuing.value) return
+  issuing.value = true
+  try {
+    const res = await qosApi.issueToken(hostId, purpose)
+    if (tokenHost.value !== hostId) return
+    if (!res.ok) { flash(false, res.error || '签发失败'); return }
     tokenResult.value = { host_id: hostId, purpose, token: res.token }
-    loadAll()
-  } else {
-    flash(false, res.error)
+    await Promise.all([showTokens(hostId), loadAll()])
+  } catch {
+    if (tokenHost.value === hostId) flash(false, '无法签发凭据，请检查连接')
+  } finally {
+    issuing.value = false
   }
 }
 
 async function showTokens(hostId: number) {
-  const res = await qosApi.tokens(hostId)
-  if (res.ok) tokenPanel.value = { host_id: hostId, tokens: res.data }
+  if (tokenHost.value !== hostId) {
+    tokenHost.value = hostId
+    tokenPanel.value = null
+    tokenResult.value = null
+  }
+  try {
+    const res = await qosApi.tokens(hostId)
+    if (tokenHost.value !== hostId) return
+    if (res.ok) tokenPanel.value = { host_id: hostId, tokens: res.data }
+    else flash(false, res.error || '无法加载凭据')
+  } catch {
+    if (tokenHost.value === hostId) flash(false, '无法加载凭据，请重试')
+  }
+}
+
+async function openAccess(hostId: number) {
+  await router.push({ path: '/qos', query: { ...route.query, tab: 'access' } })
+  await showTokens(hostId)
 }
 
 async function action(fn: (id: number) => Promise<any>, hostId: number, label: string) {
@@ -142,8 +178,9 @@ const purposeLabel: Record<string, string> = { snapshot: '快照', report: '上�
 
     <div v-if="notice" :class="notice.ok ? 'notice-ok' : 'notice-err'" style="margin-bottom: 12px;">{{ notice.text }}</div>
 
+    <LoadError v-if="loadError" :message="loadError" @retry="loadAll" />
     <!-- 节点状态 -->
-    <div v-if="tab === 'nodes'" class="card">
+    <div v-else-if="tab === 'nodes'" class="card">
       <h3 style="margin-bottom: 12px; font-size: 16px;">节点状态<span class="section-note">（快照拉取推断，非 vmqos 主动心跳）</span></h3>
       <div class="table-container m-card-wrap">
         <table class="m-card-table">
@@ -169,7 +206,7 @@ const purposeLabel: Record<string, string> = { snapshot: '快照', report: '上�
                   <button class="btn btn-sm btn-primary" @click="action(qosApi.install, n.host_id, '安装')">安装</button>
                   <button class="btn btn-sm btn-secondary" @click="action(qosApi.configApply, n.host_id, '配置下发')">下发配置</button>
                   <button class="btn btn-sm btn-secondary" @click="action(qosApi.status, n.host_id, '状态回采')">状态</button>
-                  <button class="btn btn-sm btn-secondary" @click="tab = 'access'; showTokens(n.host_id)">Token</button>
+                  <button class="btn btn-sm btn-secondary" @click="openAccess(n.host_id)">Token</button>
                   <button class="btn btn-sm btn-danger" @click="action(qosApi.uninstall, n.host_id, '卸载')">卸载</button>
                 </div>
               </td>
@@ -181,7 +218,7 @@ const purposeLabel: Record<string, string> = { snapshot: '快照', report: '上�
     </div>
 
     <!-- 带宽策略 -->
-    <div v-if="tab === 'policies'" class="card">
+    <div v-else-if="tab === 'policies'" class="card">
       <h3 style="margin-bottom: 12px; font-size: 16px;">VM 带宽策略<span class="section-note">（initial_mbps 为基础速率，0 = 保留记录但跳过限速；国内/国际为双数据来源，国内优先合并）</span></h3>
       <div class="toolbar-row" style="margin-bottom: 12px;">
         <AppleSelect
@@ -224,7 +261,7 @@ const purposeLabel: Record<string, string> = { snapshot: '快照', report: '上�
     </div>
 
     <!-- 档位模板 -->
-    <div v-if="tab === 'templates'" class="card">
+    <div v-else-if="tab === 'templates'" class="card">
       <h3 style="margin-bottom: 8px; font-size: 16px;">阶梯档位模板<span class="section-note">（节点级生效：vmqos 档位配置为节点全局，切换模板后需「下发配置」）</span></h3>
       <p style="color: #888; font-size: 13px; margin-bottom: 12px;">使用率持续超阈值 → 升档压缩速率；limits 为各档位相对基础速率的比例。</p>
       <button class="btn btn-primary" style="margin-bottom: 12px;" @click="showTemplateForm = !showTemplateForm">新建模板</button>
@@ -251,7 +288,7 @@ const purposeLabel: Record<string, string> = { snapshot: '快照', report: '上�
     </div>
 
     <!-- 限速事件流 -->
-    <div v-if="tab === 'events'" class="card">
+    <div v-else-if="tab === 'events'" class="card">
       <h3 style="margin-bottom: 12px; font-size: 16px;">限速事件流<span class="section-note">（vmqos 上报；同内容 2 分钟内去重）</span></h3>
       <div class="toolbar-row" style="margin-bottom: 12px;">
         <AppleSelect
@@ -262,7 +299,8 @@ const purposeLabel: Record<string, string> = { snapshot: '快照', report: '上�
         <input class="form-input" v-model="eventFilter.vmid" placeholder="VMID" style="width: 100px;" />
         <button class="btn btn-primary" @click="loadEvents">查询</button>
       </div>
-      <div class="table-container m-card-wrap">
+      <LoadError v-if="eventError" :message="eventError" @retry="loadEvents" />
+      <div v-else class="table-container m-card-wrap">
         <table class="m-card-table">
           <thead><tr><th>时间</th><th>主机</th><th>VMID</th><th>来源</th><th>档位</th><th>限速值</th></tr></thead>
           <tbody>
@@ -281,7 +319,7 @@ const purposeLabel: Record<string, string> = { snapshot: '快照', report: '上�
     </div>
 
     <!-- 快照 API 接入 -->
-    <div v-if="tab === 'access'" class="card">
+    <div v-else-if="tab === 'access'" class="card">
       <h3 style="margin-bottom: 8px; font-size: 16px;">快照 API 接入<span class="section-note">（vmqos 节点凭据签发与轮换）</span></h3>
       <p style="color: #888; font-size: 13px; margin-bottom: 12px; word-break: break-word;">
         节点 vmqos 配置中的接入地址：<code>平台地址/api/v1/vmqos/snapshot</code>（快照）、<code>平台地址/api/v1/vmqos/qos</code>（上报）。
@@ -290,7 +328,8 @@ const purposeLabel: Record<string, string> = { snapshot: '快照', report: '上�
       <div class="toolbar-row" style="margin-bottom: 12px;">
         <AppleSelect
           style="width: 240px;"
-          :model-value="tokenPanel?.host_id ?? null"
+          :model-value="tokenHost"
+          :disabled="issuing"
           placeholder="选择主机管理 token"
           :options="hosts.map(h => ({ value: h.id, label: `${h.name}（${h.host}）` }))"
           @update:model-value="v => { if (v != null) showTokens(Number(v)) }"
@@ -314,9 +353,9 @@ const purposeLabel: Record<string, string> = { snapshot: '快照', report: '上�
           </table>
         </div>
         <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px;">
-          <button class="btn btn-sm btn-secondary" @click="issueToken(tokenPanel.host_id, 'snapshot')">签发/轮换快照 token</button>
-          <button class="btn btn-sm btn-secondary" @click="issueToken(tokenPanel.host_id, 'report')">签发/轮换上报 token</button>
-          <button class="btn btn-sm btn-secondary" @click="issueToken(tokenPanel.host_id, 'intl')">签发/轮换国际站 token</button>
+          <button class="btn btn-sm btn-secondary" :disabled="issuing" @click="issueToken(tokenPanel.host_id, 'snapshot')">签发/轮换快照 token</button>
+          <button class="btn btn-sm btn-secondary" :disabled="issuing" @click="issueToken(tokenPanel.host_id, 'report')">签发/轮换上报 token</button>
+          <button class="btn btn-sm btn-secondary" :disabled="issuing" @click="issueToken(tokenPanel.host_id, 'intl')">签发/轮换国际站 token</button>
         </div>
       </div>
 

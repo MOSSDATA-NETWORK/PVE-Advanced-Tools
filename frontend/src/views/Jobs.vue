@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { ref, onMounted, computed } from 'vue'
+import { ref, onMounted, onUnmounted, computed, nextTick, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { jobsApi, hostsApi } from '../api'
 import { formatTime } from '../time'
 import AppleSelect from '../components/AppleSelect.vue'
@@ -20,7 +21,9 @@ const loading = ref(true)
 const filterHost = ref<number | null>(null)
 const filterStatus = ref('')
 const detail = ref<{ job: any; steps: any[] } | null>(null)
+const detailEl = ref<HTMLElement | null>(null)
 const actionMsg = ref<{ ok: boolean; text: string } | null>(null)
+const loadError = ref('')
 
 const hostMap = computed(() => {
   const map: Record<number, string> = {}
@@ -28,7 +31,26 @@ const hostMap = computed(() => {
   return map
 })
 
+const route = useRoute()
+const router = useRouter()
+let detailReq = 0
+
+function rawJobQuery(): string | null {
+  const raw = route.query.job
+  const value = Array.isArray(raw) ? raw[0] : raw
+  if (value == null || value === '') return null
+  return value
+}
+
+function clearJobQuery() {
+  if (rawJobQuery() == null) return
+  const query = { ...route.query }
+  delete query.job
+  router.replace({ query })
+}
+
 onMounted(async () => {
+  window.addEventListener('keydown', onKey, true)
   try {
     const h = await hostsApi.list()
     if (h.ok) hosts.value = h.data
@@ -36,14 +58,43 @@ onMounted(async () => {
   await loadJobs()
 })
 
+onUnmounted(() => {
+  window.removeEventListener('keydown', onKey, true)
+})
+
+function onKey(e: KeyboardEvent) {
+  if (document.querySelector('.apple-select-menu')) return
+  if (e.key === 'Escape' && !detail.value && actionMsg.value && !actionMsg.value.ok && rawJobQuery() != null) {
+    dismissAction()
+    return
+  }
+  if (!detail.value || !detailEl.value) return
+  if (e.key === 'Escape') {
+    closeDetail()
+    return
+  }
+  if (e.key !== 'Tab') return
+  const items = [...detailEl.value.querySelectorAll<HTMLElement>('button, [href], input, select, textarea')]
+    .filter(el => !el.hasAttribute('disabled'))
+  if (!items.length) return
+  const first = items[0]
+  const last = items[items.length - 1]
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus() }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus() }
+}
+
 async function loadJobs() {
   loading.value = true
+  loadError.value = ''
   try {
     const params: any = { limit: 100 }
     if (filterHost.value) params.host_id = filterHost.value
     if (filterStatus.value) params.status = filterStatus.value
     const res = await jobsApi.list(params)
     if (res.ok) jobs.value = res.data
+    else loadError.value = res.error || '任务加载失败'
+  } catch (e: any) {
+    loadError.value = e.response?.data?.error || '任务加载失败'
   } finally {
     loading.value = false
   }
@@ -51,17 +102,70 @@ async function loadJobs() {
 
 function onFilterChange() { loadJobs() }
 
-async function openDetail(id: number) {
-  const res = await jobsApi.get(id)
-  if (res.ok) detail.value = res.data
+function requestJob(id: number) {
+  if (rawJobQuery() === String(id)) {
+    openDetail(id)
+    return
+  }
+  router.replace({ query: { ...route.query, job: String(id) } })
 }
+
+function closeDetail() {
+  detailReq++
+  detail.value = null
+  clearJobQuery()
+}
+
+function dismissAction() {
+  actionMsg.value = null
+  if (!detail.value) clearJobQuery()
+}
+
+async function openDetail(id: number) {
+  const req = ++detailReq
+  try {
+    const res = await jobsApi.get(id)
+    if (req !== detailReq) return
+    if (res.ok && res.data?.job) {
+      detail.value = res.data
+      if (actionMsg.value && !actionMsg.value.ok) actionMsg.value = null
+      nextTick(() => detailEl.value?.focus())
+    } else {
+      detail.value = null
+      actionMsg.value = { ok: false, text: res.error || '无法打开任务详情' }
+    }
+  } catch (e: any) {
+    if (req !== detailReq) return
+    detail.value = null
+    actionMsg.value = { ok: false, text: e.response?.data?.error || '无法打开任务详情' }
+  }
+}
+
+watch(rawJobQuery, (value) => {
+  if (value == null) {
+    detailReq++
+    detail.value = null
+    return
+  }
+  if (!/^\d+$/.test(value) || Number(value) <= 0) {
+    detailReq++
+    detail.value = null
+    actionMsg.value = { ok: false, text: '任务编号无效' }
+    return
+  }
+  openDetail(Number(value))
+}, { immediate: true })
 
 async function retryJob(id: number) {
   actionMsg.value = null
-  const res = await jobsApi.retry(id)
-  actionMsg.value = res.ok
-    ? { ok: true, text: `任务 #${id} 已重新入队（从检查点续跑）` }
-    : { ok: false, text: res.error || '重跑失败' }
+  try {
+    const res = await jobsApi.retry(id)
+    actionMsg.value = res.ok
+      ? { ok: true, text: `任务 #${id} 已重新入队（从检查点续跑）` }
+      : { ok: false, text: res.error || '重跑失败' }
+  } catch (e: any) {
+    actionMsg.value = { ok: false, text: e.response?.data?.error || '重跑失败' }
+  }
   await loadJobs()
   if (detail.value?.job?.id === id) openDetail(id)
 }
@@ -147,9 +251,14 @@ function kindLabel(kind: string) {
       </div>
     </div>
 
-    <div v-if="actionMsg" style="margin-bottom: 16px; padding: 12px 16px; border-radius: 12px;"
+    <div v-if="actionMsg" style="margin-bottom: 16px; display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-radius: 12px;"
       :style="{ background: actionMsg.ok ? 'rgba(52,199,89,0.08)' : 'rgba(255,59,48,0.08)', border: '1px solid ' + (actionMsg.ok ? 'rgba(52,199,89,0.2)' : 'rgba(255,59,48,0.2)') }">
-      <span style="font-size: 14px;">{{ actionMsg.text }}</span>
+      <span style="font-size: 14px; flex: 1;">{{ actionMsg.text }}</span>
+      <button class="btn btn-sm btn-secondary" @click="dismissAction">关闭</button>
+    </div>
+
+    <div v-if="loadError" style="margin-bottom: 16px; padding: 12px 16px; border-radius: 12px; background: rgba(255,59,48,0.08); border: 1px solid rgba(255,59,48,0.2);">
+      <span style="font-size: 14px;">{{ loadError }}</span>
     </div>
 
     <div class="card card-list-shell">
@@ -157,7 +266,7 @@ function kindLabel(kind: string) {
         <div class="spinner" style="margin: 0 auto;"></div>
       </div>
       <div v-else-if="jobs.length === 0" class="empty-state">
-        <p>暂无任务</p>
+        <p>{{ loadError ? '任务加载失败' : '暂无任务' }}</p>
       </div>
       <div v-else class="table-container m-card-wrap">
         <table class="m-card-table">
@@ -194,7 +303,7 @@ function kindLabel(kind: string) {
               <td data-label="创建时间" style="font-size: 13px; color: var(--text-secondary);">{{ formatTime(j.created_at) }}</td>
               <td class="m-card-actions" style="white-space: nowrap;">
                 <div style="display: inline-flex; gap: 8px;">
-                  <button class="btn btn-sm btn-secondary" @click="openDetail(j.id)">详情</button>
+                  <button class="btn btn-sm btn-secondary" @click="requestJob(j.id)">详情</button>
                   <button v-if="['failed','rolled_back','abandoned'].includes(j.status)"
                     class="btn btn-sm btn-primary" @click="retryJob(j.id)">重跑</button>
                 </div>
@@ -206,9 +315,9 @@ function kindLabel(kind: string) {
     </div>
 
     <!-- 任务详情弹窗 -->
-    <div v-if="detail" class="modal-overlay" @click.self="detail = null">
-      <div class="modal" style="max-width: 640px;">
-        <div class="modal-header">任务 #{{ detail.job.id }} · {{ detail.job.kind }}</div>
+    <div v-if="detail" class="modal-overlay" @click.self="closeDetail">
+      <div ref="detailEl" class="modal" role="dialog" aria-modal="true" aria-labelledby="job-detail-title" tabindex="-1" style="max-width: 640px;">
+        <div class="modal-header" id="job-detail-title">任务 #{{ detail.job.id }} · {{ detail.job.kind }}</div>
         <div class="modal-body">
           <div style="display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 14px; font-size: 13px; color: var(--text-secondary);">
             <span>状态：<b style="color: var(--text);">{{ statusLabel(detail.job.status) }}</b></span>
@@ -238,7 +347,7 @@ function kindLabel(kind: string) {
           >
             AI 分析原因
           </router-link>
-          <button class="btn btn-secondary" @click="detail = null">关闭</button>
+          <button class="btn btn-secondary" @click="closeDetail">关闭</button>
         </div>
       </div>
     </div>

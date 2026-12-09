@@ -126,6 +126,7 @@ html[data-theme="console"] .update-banner {
   font-size: 12px;
   font-weight: 600;
   color: var(--accent);
+  text-decoration: none;
   cursor: pointer;
 }
 
@@ -469,6 +470,10 @@ html[data-theme="console"] .btn-danger {
 html[data-theme="console"] .btn-danger:hover { background: color-mix(in srgb, var(--red) 16%, white); }
 
 html[data-theme="console"] .btn-sm { min-height: 32px; padding: 4px 8px; font-size: 13px; }
+html[data-theme="console"] .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+html[data-theme="console"] .btn-primary:disabled:hover { background: var(--accent); }
+html[data-theme="console"] .btn-secondary:disabled:hover { background: var(--bg-secondary); }
+html[data-theme="console"] .btn-danger:disabled:hover { background: color-mix(in srgb, var(--red) 10%, white); }
 
 html[data-theme="console"] .form-group { margin-bottom: 12px; }
 
@@ -602,6 +607,12 @@ html[data-theme="console"] .settings-item {
   background: var(--bg-secondary);
   cursor: pointer;
 }
+html[data-theme="console"] button.settings-item {
+  width: 100%;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+}
 
 html[data-theme="console"] .settings-item:hover { background: var(--work); }
 
@@ -658,6 +669,7 @@ html[data-theme="console"] .inset-panel {
 }
 
 html[data-theme="console"] .key-dropzone {
+  position: relative;
   border: 1px dashed var(--control-border);
   border-radius: var(--radius);
   padding: 16px;

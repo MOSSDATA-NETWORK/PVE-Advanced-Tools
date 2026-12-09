@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import LoadError from '../components/LoadError.vue'
 import { ref, onMounted, computed, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { netguardApi, hostsApi, jobsApi } from '../api'
+import { checkResponses, requestError, netguardApi, hostsApi, jobsApi } from '../api'
 import AppleSelect from '../components/AppleSelect.vue'
 
 const ports = ref<any[]>([])
@@ -11,6 +12,7 @@ const scope = ref<Record<number, boolean>>({})
 const whitelist = ref<any[]>([])
 const components = ref<Record<string, any>>({})
 const loading = ref(true)
+const loadError = ref('')
 const notice = ref<{ ok: boolean; text: string } | null>(null)
 
 const newPort = ref({ name: '', ports: '' })
@@ -21,6 +23,7 @@ const route = useRoute()
 const tab = ref<string>((route.query.tab as string) || 'overview')
 watch(() => route.query.tab, t => { tab.value = (t as string) || 'overview' })
 const logEnabled = ref(false)
+const savingLog = ref(false)
 const logHost = ref<number | null>(null)
 const logOutput = ref('')
 const logLoading = ref(false)
@@ -43,17 +46,19 @@ async function loadAll() {
       netguardApi.listPorts(), netguardApi.listDomains(), hostsApi.list(),
       netguardApi.getScope(), api200('/netguard/status'), netguardApi.getLogEnabled(),
     ])
-    if (p.ok) ports.value = p.data
-    if (d.ok) domains.value = d.data
-    if (h.ok) hosts.value = h.data
-    if (s.ok) {
-      const m: Record<number, boolean> = {}
-      s.scope.forEach((r: any) => { m[r.host_id] = r.enabled })
-      scope.value = m
-      whitelist.value = s.whitelist
-    }
-    if (st?.ok) components.value = st.components
-    if ((lg as any)?.ok) logEnabled.value = (lg as any).enabled
+    checkResponses(p, d, h, s, st, lg)
+    ports.value = p.data
+    domains.value = d.data
+    hosts.value = h.data
+    const m: Record<number, boolean> = {}
+    s.scope.forEach((r: any) => { m[r.host_id] = r.enabled })
+    scope.value = m
+    whitelist.value = s.whitelist
+    components.value = st.components
+    logEnabled.value = lg.enabled
+    loadError.value = ''
+  } catch (e) {
+    loadError.value = requestError(e)
   } finally {
     loading.value = false
   }
@@ -171,9 +176,18 @@ async function detectOne(h: any) {
 }
 
 async function toggleLog() {
-  const res = await netguardApi.setLogEnabled(logEnabled.value)
-  if (res.ok) showNotice(true, '已保存，点「下发到生效主机」后生效')
-  else showNotice(false, res.error)
+  const requested = logEnabled.value
+  savingLog.value = true
+  try {
+    const res = await netguardApi.setLogEnabled(requested)
+    if (!res.ok) throw new Error(res.error || '无法保存日志设置')
+    showNotice(true, '已保存，点「下发到生效主机」后生效')
+  } catch (e: any) {
+    logEnabled.value = !requested
+    showNotice(false, e.response?.data?.error || e.message || '无法保存日志设置')
+  } finally {
+    savingLog.value = false
+  }
 }
 
 async function fetchLogs() {
@@ -209,10 +223,10 @@ async function fetchLogs() {
         <p class="page-subtitle">VM 出网端口封堵与域名拦截（SNI/DNS 双通道，IPv4+IPv6），支持自动识别节点已有部署</p>
       </div>
       <div class="page-actions">
-        <button class="btn btn-secondary" @click="detectAll" :disabled="detectingAll">
+        <button class="btn btn-secondary" @click="detectAll" :disabled="loading || !!loadError || detectingAll">
           {{ detectingAll ? '检测中...' : '检测节点状态' }}
         </button>
-        <button class="btn btn-primary" @click="deployAll">下发到生效主机</button>
+        <button class="btn btn-primary" @click="deployAll" :disabled="loading || !!loadError">下发到生效主机</button>
       </div>
     </div>
 
@@ -222,9 +236,10 @@ async function fetchLogs() {
       <button class="btn btn-sm btn-secondary" @click="notice = null">关闭</button>
     </div>
 
+    <LoadError v-if="loadError" :message="loadError" @retry="loadAll" />
     <!-- 页签 -->
     <!-- 管控总览 -->
-    <div class="card card-list-shell" v-if="tab === 'overview'" id="overview" style="margin-bottom: 16px;">
+    <div class="card card-list-shell" v-else-if="tab === 'overview'" id="overview" style="margin-bottom: 16px;">
       <h3 style="margin: 0 0 12px; font-size: 16px;">管控总览<span class="section-note">（各节点组件状态）</span></h3>
       <div class="table-container m-card-wrap">
         <table class="m-card-table">
@@ -255,14 +270,14 @@ async function fetchLogs() {
       </div>
       <div class="ng-log-toggle">
         <label style="display: flex; align-items: flex-start; gap: 8px; font-size: 13.5px; line-height: 1.5; cursor: pointer;">
-          <input type="checkbox" v-model="logEnabled" @change="toggleLog" style="margin-top: 3px;" />
+          <input type="checkbox" v-model="logEnabled" :disabled="loading || savingLog" @change="toggleLog" style="margin-top: 3px;" />
           <span>记录拦截日志（节点内核日志，限速 5 条/分钟；下发配置后生效）</span>
         </label>
       </div>
     </div>
 
     <!-- 拦截日志 -->
-    <div class="card" v-if="tab === 'logs'" id="logs" style="margin-bottom: 16px;">
+    <div class="card" v-else-if="tab === 'logs'" id="logs" style="margin-bottom: 16px;">
       <h3 style="margin: 0 0 12px; font-size: 16px;">拦截日志<span class="section-note">（近 2 小时内核日志）</span></h3>
       <div class="toolbar-row" style="margin-bottom: 12px;">
         <AppleSelect
@@ -275,7 +290,7 @@ async function fetchLogs() {
       <pre v-if="logOutput" style="background: #1e1e1e; color: #d4d4d4; padding: 12px; border-radius: 8px; font-size: 12px; max-height: 320px; overflow: auto; white-space: pre-wrap;">{{ logOutput }}</pre>
     </div>
 
-    <div v-if="loading" style="text-align: center; padding: 40px;"><div class="spinner" style="margin: 0 auto;"></div></div>
+    <div v-else-if="loading" style="text-align: center; padding: 40px;"><div class="spinner" style="margin: 0 auto;"></div></div>
     <template v-else>
       <!-- 生效范围 -->
       <div class="card card-list-shell" v-if="tab === 'scope'" id="scope" style="margin-bottom: 16px;">

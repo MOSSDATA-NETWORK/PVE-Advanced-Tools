@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import LoadError from '../components/LoadError.vue'
 import { ref, onMounted, computed, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { arpApi, hostsApi, arpStatsApi, jobsApi } from '../api'
+import { checkResponses, requestError, arpApi, hostsApi, arpStatsApi, jobsApi } from '../api'
 import { formatTime } from '../time'
 import AppleSelect from '../components/AppleSelect.vue'
 
@@ -13,6 +14,7 @@ const hosts = ref<any[]>([])
 const modes = ref<Record<number, string>>({})
 const modeDetails = ref<Record<number, string>>({})
 const loading = ref(true)
+const loadError = ref('')
 const detectingAll = ref(false)
 const detectingHost = ref<number | null>(null)
 const statsHost = ref<number | null>(null)
@@ -38,17 +40,19 @@ async function loadAll() {
   loading.value = true
   try {
     const [h, m] = await Promise.all([hostsApi.list(), arpApi.modes()])
-    if (h.ok) hosts.value = h.data
-    if (m.ok) {
-      const mm: Record<number, string> = {}
-      const dm: Record<number, string> = {}
-      m.data.forEach((r: any) => {
-        mm[r.host_id] = r.mode
-        if (r.detail) dm[r.host_id] = r.detail
-      })
-      modes.value = mm
-      modeDetails.value = dm
-    }
+    checkResponses(h, m)
+    hosts.value = h.data
+    const mm: Record<number, string> = {}
+    const dm: Record<number, string> = {}
+    m.data.forEach((r: any) => {
+      mm[r.host_id] = r.mode
+      if (r.detail) dm[r.host_id] = r.detail
+    })
+    modes.value = mm
+    modeDetails.value = dm
+    loadError.value = ''
+  } catch (e) {
+    loadError.value = requestError(e)
   } finally {
     loading.value = false
   }
@@ -73,8 +77,16 @@ async function uninstall(hostId: number) {
 }
 
 async function openDetail(hostId: number) {
+  if (detailHost.value !== hostId) {
+    whitelist.value = []
+    maps.value = []
+    newWlVmid.value = ''
+    newMap.value = { vmid: '', nic: 0, ip: '' }
+    importText.value = ''
+  }
   detailHost.value = hostId
   const [w, m] = await Promise.all([arpApi.whitelistList(hostId), arpApi.mapList(hostId)])
+  if (detailHost.value !== hostId) return
   if (w.ok) whitelist.value = w.data
   if (m.ok) maps.value = m.data
 }
@@ -197,9 +209,11 @@ async function collectStats() {
 }
 
 async function loadStats() {
-  if (!statsHost.value) { statsRows.value = []; return }
-  const res = await arpStatsApi.list(statsHost.value)
-  if (res.ok) statsRows.value = res.data
+  const hostId = statsHost.value
+  statsRows.value = []
+  if (!hostId) return
+  const res = await arpStatsApi.list(hostId)
+  if (statsHost.value === hostId && res.ok) statsRows.value = res.data
 }
 </script>
 
@@ -211,7 +225,7 @@ async function loadStats() {
         <p class="page-subtitle">过滤上游网关的 ARP 广播风暴（fail-open 设计），支持自动识别节点已有部署</p>
       </div>
       <div class="page-actions">
-        <button class="btn btn-secondary" @click="detectAll" :disabled="detectingAll">
+        <button class="btn btn-secondary" @click="detectAll" :disabled="loading || !!loadError || detectingAll">
           {{ detectingAll ? '检测中...' : '检测节点状态' }}
         </button>
       </div>
@@ -223,7 +237,8 @@ async function loadStats() {
       <button class="btn btn-sm btn-secondary" @click="notice = null">关闭</button>
     </div>
 
-    <div class="card card-list-shell" v-if="tab === 'mode'" id="mode">
+    <LoadError v-if="loadError" :message="loadError" @retry="loadAll" />
+    <div class="card card-list-shell" v-else-if="tab === 'mode'" id="mode">
       <p style="font-size: 13px; color: var(--text-secondary); margin: 0 0 12px;">被动学习：新网卡先监听 4 小时，再开始过滤。静态映射：写进映射表的 VM 要写全它的每个 IP，漏掉的基本不通。</p>
       <div v-if="loading" style="text-align: center; padding: 40px;"><div class="spinner" style="margin: 0 auto;"></div></div>
       <div v-else class="table-container m-card-wrap">
@@ -256,7 +271,7 @@ async function loadStats() {
     </div>
 
     <!-- 效果统计 -->
-    <div class="card" v-if="tab === 'stats'" id="stats" style="margin-top: 16px;">
+    <div class="card" v-else-if="tab === 'stats'" id="stats" style="margin-top: 16px;">
       <h3 style="margin: 0 0 12px; font-size: 16px;">效果统计<span class="section-note">（广播包丢弃计数，节点最近一次应用以来）</span></h3>
       <div class="toolbar-row" style="margin-bottom: 12px;">
         <AppleSelect
@@ -285,7 +300,7 @@ async function loadStats() {
     </div>
 
     <!-- 白名单管理：选主机后进入白名单/映射管理 -->
-    <div class="card card-list-shell" v-if="tab === 'whitelist'" id="whitelist" style="margin-top: 16px;">
+    <div class="card card-list-shell" v-else-if="tab === 'whitelist'" id="whitelist" style="margin-top: 16px;">
       <h3 style="margin: 0 0 12px; font-size: 16px;">白名单与静态映射管理</h3>
       <p style="font-size: 13px; color: var(--text-tertiary); margin: 0 0 12px;">灰度白名单：非空时只有列出的 VM 装过滤规则；静态映射表：static 模式的权威数据源。</p>
       <div class="table-container m-card-wrap">

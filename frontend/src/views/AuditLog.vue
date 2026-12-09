@@ -11,6 +11,7 @@ const currentPage = ref(1)
 const filterAction = ref('')
 const filterActor = ref('')
 const excludeSystem = ref(false)
+const loadError = ref('')
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 
 const ACTION_LABELS: Record<string, string> = {
@@ -181,6 +182,7 @@ onMounted(loadLogs)
 
 async function loadLogs() {
   loading.value = true
+  loadError.value = ''
   try {
     const params: any = { limit: pageSize.value, offset: (currentPage.value - 1) * pageSize.value }
     if (filterAction.value) params.action = filterAction.value
@@ -190,7 +192,11 @@ async function loadLogs() {
     if (res.ok) {
       logs.value = res.data
       total.value = res.total || 0
+    } else {
+      loadError.value = res.error || '审计日志加载失败'
     }
+  } catch (e: any) {
+    loadError.value = e.response?.data?.error || '审计日志加载失败'
   } finally {
     loading.value = false
   }
@@ -225,12 +231,16 @@ function changePage(page: number) {
       </div>
     </div>
 
+    <div v-if="loadError" style="margin-bottom: 16px; padding: 12px 16px; border-radius: 12px; background: rgba(255,59,48,0.08); border: 1px solid rgba(255,59,48,0.2);">
+      <span style="font-size: 14px;">{{ loadError }}</span>
+    </div>
+
     <div class="card card-list-shell">
       <div v-if="loading" style="text-align: center; padding: 40px;">
         <div class="spinner" style="margin: 0 auto;"></div>
       </div>
       <div v-else-if="logs.length === 0" class="empty-state">
-        <p>暂无审计记录</p>
+        <p>{{ loadError ? '审计日志加载失败' : '暂无审计记录' }}</p>
       </div>
       <div v-else>
         <div class="table-container m-card-wrap">

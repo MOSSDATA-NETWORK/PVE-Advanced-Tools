@@ -14,6 +14,7 @@ const scanHostId = ref<string | number>('')
 const scanDiskFallback = ref(false)
 const startingScan = ref(false)
 const scanNotice = ref<{ ok: boolean; text: string } | null>(null)
+const loadError = ref('')
 let refreshTimer: ReturnType<typeof setInterval> | null = null
 
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
@@ -43,13 +44,18 @@ onUnmounted(() => {
 
 async function loadScans() {
   loading.value = scans.value.length === 0
+  loadError.value = ''
   try {
     const offset = (currentPage.value - 1) * pageSize.value
     const res = await scansApi.list(pageSize.value, offset)
     if (res.ok) {
       scans.value = res.data
       total.value = res.total || 0
+    } else {
+      loadError.value = res.error || '扫描记录加载失败'
     }
+  } catch (e: any) {
+    loadError.value = e.response?.data?.error || '扫描记录加载失败'
   } finally {
     loading.value = false
   }
@@ -119,9 +125,12 @@ async function startScan() {
 
 async function stopScan(scanId: number) {
   try {
-    await scansApi.stop(scanId)
+    const res = await scansApi.stop(scanId)
+    if (!res.ok) scanNotice.value = { ok: false, text: res.error || '停止扫描失败' }
     await loadScans()
-  } catch {}
+  } catch (e: any) {
+    scanNotice.value = { ok: false, text: e.response?.data?.error || '停止扫描失败' }
+  }
 }
 
 // formatTime 从 ../time 导入
@@ -182,6 +191,10 @@ function getPageNumbers() {
       </div>
     </div>
 
+    <div v-if="loadError" style="margin-bottom: 16px; padding: 12px 16px; border-radius: 12px; background: rgba(255,59,48,0.08); border: 1px solid rgba(255,59,48,0.2);">
+      <span style="font-size: 14px;">{{ loadError }}</span>
+    </div>
+
     <div v-if="scanNotice" style="margin-bottom: 16px; display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-radius: 12px;"
       :style="{ background: scanNotice.ok ? 'rgba(52,199,89,0.08)' : 'rgba(255,59,48,0.08)', border: '1px solid ' + (scanNotice.ok ? 'rgba(52,199,89,0.2)' : 'rgba(255,59,48,0.2)') }">
       <span style="font-size: 16px;">{{ scanNotice.ok ? '✅' : '❌' }}</span>
@@ -194,7 +207,7 @@ function getPageNumbers() {
         <div class="spinner" style="margin: 0 auto;"></div>
       </div>
       <div v-else-if="scans.length === 0" class="empty-state">
-        <p>暂无扫描记录</p>
+        <p>{{ loadError ? '扫描记录加载失败' : '暂无扫描记录' }}</p>
       </div>
       <div v-else>
         <div class="table-container m-card-wrap">

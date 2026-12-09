@@ -1,5 +1,16 @@
 import axios from 'axios'
 
+export function checkResponses(...responses: ({ ok: boolean; error?: string } | null)[]) {
+  for (const response of responses) {
+    if (!response?.ok) throw new Error(response?.error || '无法读取数据，请重试')
+  }
+}
+
+export function requestError(error: unknown): string {
+  if (axios.isAxiosError(error) && error.response?.data?.error) return error.response.data.error
+  return error instanceof Error ? error.message : '无法读取数据，请重试'
+}
+
 const api = axios.create({ baseURL: '/api' })
 
 export const hostsApi = {

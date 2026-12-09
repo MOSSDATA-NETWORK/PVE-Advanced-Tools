@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { aiSection } from '../router'
 import { aiApi, hostsApi } from '../api'
 import { hasMinRole } from '../auth'
 import { formatTime } from '../time'
@@ -9,8 +10,7 @@ import { renderSafeMarkdown } from '../utils/safeMarkdown'
 const route = useRoute()
 const router = useRouter()
 
-type TabKey = 'chat' | 'models' | 'skills'
-const activeTab = ref<TabKey>('chat')
+const activeTab = computed(() => aiSection(route.query.tab))
 const historyModalOpen = ref(false)
 const approvalDockCollapsed = ref(false)
 
@@ -59,6 +59,15 @@ const ghModal = ref({
 const sessions = ref<any[]>([])
 const showArchived = ref(false)
 const mobileSessionsOpen = ref(false)
+const sessionMenuTrigger = ref<HTMLButtonElement | null>(null)
+const sessionMenuClose = ref<HTMLButtonElement | null>(null)
+
+async function toggleSessionMenu(open: boolean) {
+  mobileSessionsOpen.value = open
+  await nextTick()
+  if (open) sessionMenuClose.value?.focus()
+  else sessionMenuTrigger.value?.focus()
+}
 const activeSessionId = ref<number | null>(null)
 const sessionDetail = ref<any>(null)
 const draftConfig = ref<{
@@ -260,23 +269,14 @@ const quickPrompts = [
   { label: '排查 VM 卡 GRUB', text: '请从宿主机侧只读检查当前目标 VM 的配置、启动顺序、磁盘和 LVM-thin 空间，排查卡 GRUB/无法启动的可能原因。' },
 ]
 
-function syncTabFromQuery() {
-  const t = route.query.tab as string | undefined
-  if (t === 'chat' || t === 'models' || t === 'skills') {
-    activeTab.value = t
-  } else if (t === 'approvals') {
-    activeTab.value = 'chat'
-    openHistoryModal()
-  }
-}
+watch(() => route.query.tab, tab => {
+  if (tab === 'approvals') openHistoryModal()
+  if (activeTab.value === 'skills') loadSkills()
+  else loadProvidersAndSettings()
+})
 
-watch(() => route.query.tab, syncTabFromQuery)
-
-function switchTab(tab: TabKey) {
-  activeTab.value = tab
+function switchTab(tab: 'chat' | 'models') {
   router.replace({ path: '/ai', query: { tab } })
-  if (tab === 'chat' || tab === 'models') loadProvidersAndSettings()
-  if (tab === 'skills') loadSkills()
 }
 
 async function openHistoryModal() {
@@ -376,7 +376,7 @@ let outputReqSeq = 0
 async function selectSession(id: number) {
   activeSessionId.value = id
   localStorage.setItem('pve_ai_last_session', String(id))
-  mobileSessionsOpen.value = false
+  if (mobileSessionsOpen.value) toggleSessionMenu(false)
   outputModal.value.open = false
   outputModal.value.data = null
   // 先清空旧会话本地状态，杜绝切换瞬间轮询拿旧会话 lastId 拉新会话导致消息混串
@@ -1117,7 +1117,7 @@ function scriptDisplayHint(relPath: string) {
 }
 
 onMounted(async () => {
-  syncTabFromQuery()
+  if (route.query.tab === 'approvals') historyModalOpen.value = true
   await Promise.all([loadHosts(), loadProvidersAndSettings(), loadSkills(), loadGlobalApprovalsAndRollouts()])
 
   // 支持从主机详情 / 告警 / 任务 / 扫描结果页一键跳入并自动开诊断会话
@@ -1152,26 +1152,15 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="ai-page">
-    <!-- 顶部切换栏（3 项精简分段导航，审批直接在对话内弹出） -->
     <div class="ai-topbar">
-      <div class="ai-tabs">
-        <button class="ai-tab" :class="{ active: activeTab === 'chat' }" @click="switchTab('chat')">
-          对话诊断
-          <span v-if="pendingApprovalsCount > 0" class="ai-tab-dot">{{ pendingApprovalsCount }}</span>
-        </button>
-        <button class="ai-tab" :class="{ active: activeTab === 'models' }" @click="switchTab('models')">模型与授权</button>
-        <button class="ai-tab" :class="{ active: activeTab === 'skills' }" @click="switchTab('skills')">PVE Skill</button>
-      </div>
-      <div class="ai-top-right">
-        <span v-if="usage" class="ai-usage-pill" title="今日 Token 消耗">
-          今日 {{ ((usage.total_tokens || 0) / 1000).toFixed(1) }}k tokens
-          <template v-if="usage.daily_limit > 0"> / {{ (usage.daily_limit / 1000).toFixed(0) }}k</template>
-        </span>
-        <button class="ai-history-btn" @click="openHistoryModal">
-          执行记录
-          <span v-if="otherSessionsPendingCount > 0" class="ai-tab-dot">{{ otherSessionsPendingCount }}</span>
-        </button>
-      </div>
+      <span v-if="usage" class="ai-usage-pill" title="今日 Token 消耗">
+        今日 {{ ((usage.total_tokens || 0) / 1000).toFixed(1) }}k tokens
+        <template v-if="usage.daily_limit > 0"> / {{ (usage.daily_limit / 1000).toFixed(0) }}k</template>
+      </span>
+      <button class="ai-history-btn" @click="openHistoryModal">
+        执行记录
+        <span v-if="pendingApprovalsCount > 0" class="ai-pending-count" :aria-label="`${pendingApprovalsCount} 条待审批操作`">{{ pendingApprovalsCount }}</span>
+      </button>
     </div>
 
     <div v-if="toastMsg" class="ai-toast">{{ toastMsg }}</div>
@@ -1179,11 +1168,12 @@ onBeforeUnmount(() => {
     <!-- ==================== TAB 1: 对话诊断 ==================== -->
     <div v-if="activeTab === 'chat'" class="ai-chat-shell">
       <!-- 移动端会话抽屉遮罩 -->
-      <div v-if="mobileSessionsOpen" class="ai-drawer-mask" @click="mobileSessionsOpen = false"></div>
+      <div v-if="mobileSessionsOpen" class="ai-drawer-mask" @click="toggleSessionMenu(false)"></div>
 
       <!-- 左侧持久化会话列表 -->
-      <aside class="ai-session-pane" :class="{ open: mobileSessionsOpen }">
+      <aside id="ai-session-list" class="ai-session-pane" :class="{ open: mobileSessionsOpen }" @keydown.esc="mobileSessionsOpen && toggleSessionMenu(false)">
         <div class="ai-session-head">
+          <button ref="sessionMenuClose" type="button" class="btn btn-sm ai-mobile-sessions-btn" aria-label="关闭会话列表" @click="toggleSessionMenu(false)">关闭</button>
           <button class="btn btn-primary btn-sm" style="flex: 1;" @click="createNewSession()">+ 新建会话</button>
           <button class="btn btn-sm" :title="showArchived ? '隐藏已归档' : '显示已归档'" @click="showArchived = !showArchived; loadSessions(false)">
             {{ showArchived ? '隐归档' : '看归档' }}
@@ -1199,7 +1189,7 @@ onBeforeUnmount(() => {
             @click="selectSession(s.id)"
           >
             <div class="ai-session-row1">
-              <span class="ai-session-title">{{ s.title }}</span>
+              <button type="button" class="ai-session-title" :aria-pressed="activeSessionId === s.id" @click.stop="selectSession(s.id)">{{ s.title }}</button>
               <span class="badge" :class="s.status === 'running' ? 'badge-blue' : s.status === 'waiting_approval' ? 'badge-orange' : s.status === 'interrupted' ? 'badge-red' : 'badge-gray'">
                 {{ statusBadgeText(s.status) }}
               </span>
@@ -1222,7 +1212,7 @@ onBeforeUnmount(() => {
       <section class="ai-chat-main">
         <!-- 上下文配置条（新建会话前与对话中均常驻展示，随时选模型与主机范围） -->
         <div class="ai-context-bar">
-          <button class="btn btn-sm ai-mobile-sessions-btn" @click="mobileSessionsOpen = true">
+          <button ref="sessionMenuTrigger" class="btn btn-sm ai-mobile-sessions-btn" aria-controls="ai-session-list" :aria-expanded="mobileSessionsOpen" @click="toggleSessionMenu(true)">
             会话列表 ({{ sessions.length }})
           </button>
 
@@ -2159,12 +2149,8 @@ onBeforeUnmount(() => {
   gap: 16px;
   padding-bottom: 28px;
 }
-.ai-topbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-.ai-top-right { display: flex; align-items: center; gap: 8px; }
-.ai-tabs { display: flex; gap: 4px; background: rgba(142, 142, 147, 0.14); padding: 4px; border-radius: 12px; overflow-x: auto; max-width: 100%; }
-.ai-tab { border: none; background: transparent; padding: 7px 14px; border-radius: 9px; font-size: 13px; font-weight: 500; color: var(--text-secondary); cursor: pointer; white-space: nowrap; display: inline-flex; align-items: center; justify-content: center; gap: 6px; transition: background 0.15s, color 0.15s; }
-.ai-tab.active { background: var(--surface, #fff); color: var(--text-primary); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08); }
-.ai-tab-dot { background: var(--red); color: #fff; font-size: 11px; padding: 1px 6px; border-radius: 999px; font-weight: 600; }
+.ai-topbar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+.ai-pending-count { background: var(--red); color: #fff; font-size: 11px; padding: 1px 6px; border-radius: 999px; font-weight: 600; }
 .ai-usage-pill { font-size: 12px; color: var(--text-secondary); background: rgba(142, 142, 147, 0.12); padding: 5px 11px; border-radius: 999px; white-space: nowrap; }
 .ai-history-btn { border: 1px solid rgba(0,0,0,0.1); background: #fff; color: var(--text-primary); font-size: 12px; font-weight: 500; padding: 5px 12px; border-radius: 999px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
 .ai-history-btn:hover { background: #f5f5f7; }
@@ -2329,7 +2315,7 @@ onBeforeUnmount(() => {
 .ai-session-item:hover { background: rgba(0, 122, 255, 0.05); }
 .ai-session-item.active { background: rgba(0, 122, 255, 0.1); border-color: rgba(0, 122, 255, 0.25); }
 .ai-session-row1 { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 4px; }
-.ai-session-title { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-session-title { border: 0; padding: 0; background: none; color: inherit; font: inherit; font-size: 13px; font-weight: 600; text-align: left; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ai-session-row2 { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11.5px; color: var(--text-secondary); }
 .ai-session-ops { display: flex; gap: 2px; flex-shrink: 0; }
 .ai-icon-btn { border: none; background: transparent; cursor: pointer; font-size: 13px; padding: 2px 5px; border-radius: 6px; color: var(--text-secondary); }
@@ -2670,9 +2656,7 @@ onBeforeUnmount(() => {
   .ai-composer-btns .btn { height: 40px; padding: 0 16px; }
   .ai-page { padding-bottom: calc(96px + env(safe-area-inset-bottom)); }
   .ai-section-stack { padding-bottom: calc(110px + env(safe-area-inset-bottom)); }
-  .ai-tabs { width: 100%; }
-  .ai-tab { flex: 1; padding: 8px 8px; font-size: 13px; }
-  .ai-top-right { width: 100%; justify-content: space-between; }
+  .ai-topbar { justify-content: space-between; }
   .ai-chat-shell { grid-template-columns: 1fr; height: calc(100dvh - 160px); min-height: 460px; }
   .ai-form-grid-2 { grid-template-columns: 1fr; }
   .ai-settings-grid { grid-template-columns: 1fr; }
@@ -2690,6 +2674,7 @@ onBeforeUnmount(() => {
     padding-top: env(safe-area-inset-top);
     padding-bottom: env(safe-area-inset-bottom);
   }
+  .ai-session-pane:not(.open) { visibility: hidden; }
   .ai-session-pane.open { transform: translateX(0); }
   .ai-drawer-mask { position: fixed; inset: 0; background: rgba(0,0,0,0.35); z-index: 1190; }
   .ai-mobile-sessions-btn { display: inline-flex; }

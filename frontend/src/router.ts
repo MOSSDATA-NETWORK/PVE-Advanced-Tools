@@ -2,13 +2,30 @@ import { createRouter, createWebHistory } from 'vue-router'
 import axios from 'axios'
 import { fetchCurrentUser, clearCurrentUser, hasMinRole } from './auth'
 
+export function aiSection(tab: unknown): 'chat' | 'models' | 'skills' {
+  return tab === 'models' || tab === 'skills' ? tab : 'chat'
+}
+
+const sectionTabs: Record<string, string[]> = {
+  'host-detail': ['overview', 'components', 'vms', 'jobs', 'rollback'],
+  netguard: ['overview', 'scope', 'ports', 'domains', 'logs'],
+  arp: ['mode', 'whitelist', 'stats'],
+  qos: ['nodes', 'policies', 'templates', 'events', 'access'],
+  optimize: ['init', 'tune', 'rollback'],
+  alerts: ['inspect', 'rules', 'history'],
+  settings: ['account', 'notify', 'about'],
+}
+
 const router = createRouter({
   history: createWebHistory(),
   // 二级菜单 hash 锚点滚动（等目标组件渲染后再滚）
   scrollBehavior(to) {
     if (to.hash) {
       return new Promise((resolve) => {
-        setTimeout(() => resolve({ el: to.hash, behavior: 'smooth', top: 80 }), 150)
+        setTimeout(() => {
+          const el = document.getElementById(to.hash.slice(1))
+          resolve(el ? { el, behavior: 'smooth', top: 80 } : { top: 0 })
+        }, 150)
       })
     }
     return { top: 0 }
@@ -41,12 +58,23 @@ const router = createRouter({
         { path: 'audit', name: 'audit', component: () => import('./views/AuditLog.vue') },
         { path: 'team', name: 'team', component: () => import('./views/Team.vue') },
         { path: 'settings', name: 'settings', component: () => import('./views/Settings.vue') },
+        { path: ':pathMatch(.*)*', name: 'not-found', component: () => import('./views/NotFound.vue') },
       ]
     },
   ]
 })
 
 router.beforeEach(async (to, _from, next) => {
+  const tabs = sectionTabs[String(to.name)]
+  if (tabs && to.query.tab !== undefined && (typeof to.query.tab !== 'string' || !tabs.includes(to.query.tab))) {
+    next({ path: to.path, query: { ...to.query, tab: undefined }, replace: true })
+    return
+  }
+  const oldTab = to.hash.slice(1)
+  if (tabs && !to.query.tab && tabs.includes(oldTab)) {
+    next({ path: to.path, query: { ...to.query, tab: oldTab }, replace: true })
+    return
+  }
   // Setup、Login、邀请注册页直接放行
   if (to.name === 'setup' || to.name === 'login' || to.name === 'invite') {
     next()

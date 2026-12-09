@@ -55,9 +55,12 @@ async function loadAll() {
   loading.value = true
   try {
     const [u, inv] = await Promise.all([teamApi.listUsers(), teamApi.listInvites()])
+    const errors: string[] = []
     if (u.ok) users.value = u.data
-    else showNotice(false, u.error || '加载成员列表失败')
+    else errors.push(u.error || '加载成员列表失败')
     if (inv.ok) invites.value = inv.data
+    else errors.push(inv.error || '加载邀请记录失败')
+    if (errors.length) showNotice(false, errors.join('；'))
   } catch (e: any) {
     showNotice(false, e.response?.data?.error || '无权访问团队管理')
   } finally {
@@ -141,6 +144,20 @@ async function removeUser(u: any) {
   if (res.ok) loadAll()
 }
 
+function nameParts(name: string) {
+  const parts: { text: string; breakAfter: boolean }[] = []
+  const re = /[.-]/g
+  let last = 0
+  let match: RegExpExecArray | null
+  while ((match = re.exec(name))) {
+    if (match.index > last) parts.push({ text: name.slice(last, match.index), breakAfter: false })
+    parts.push({ text: match[0], breakAfter: true })
+    last = match.index + 1
+  }
+  if (last < name.length || !parts.length) parts.push({ text: name.slice(last), breakAfter: false })
+  return parts
+}
+
 function roleBadgeClass(role: string) {
   if (role === 'super_admin') return 'badge-detected'
   if (role === 'admin') return 'badge-confirmed'
@@ -195,23 +212,29 @@ function inviteStatusClass(st: string) {
     <div class="card" style="margin-bottom: 16px;">
       <h3 style="margin: 0 0 12px; font-size: 16px;">邀请新成员<span class="section-note">（一次性链接）</span></h3>
       <div class="toolbar-row">
+        <label class="visually-hidden" for="team-invite-role">邀请角色</label>
         <AppleSelect
+          id="team-invite-role"
           v-model="inviteForm.role"
           :options="inviteRoleOptions"
           :menu-min-width="260"
           style="width: 180px;"
         />
+        <label class="visually-hidden" for="team-invite-note">备注</label>
         <input
+          id="team-invite-note"
           class="form-input"
           v-model="inviteForm.note"
           placeholder="备注（如：张三 - 晚班运维）"
           style="flex: 1; min-width: 200px;"
           @keyup.enter="createInvite"
         />
+        <label class="visually-hidden" for="team-invite-expiry">有效期</label>
         <AppleSelect
+          id="team-invite-expiry"
           v-model="inviteForm.expires_hours"
           :options="expiryOptions"
-          style="width: 150px;"
+          style="width: 168px;"
         />
         <button class="btn btn-primary" @click="createInvite" :disabled="creatingInvite">
           {{ creatingInvite ? '生成中...' : '生成邀请链接' }}
@@ -253,19 +276,22 @@ function inviteStatusClass(st: string) {
           </thead>
           <tbody>
             <tr v-for="u in users" :key="u.id">
-              <td class="m-card-title" style="font-weight: 600;">
-                <span>{{ u.username }}<span v-if="u.is_self" style="font-size: 11px; color: var(--accent); margin-left: 6px;">（当前）</span></span>
+              <td class="m-card-title member-name" style="font-weight: 600;">
+                <span class="member-name-text"><template v-for="(part, i) in nameParts(u.username)" :key="i">{{ part.text }}<wbr v-if="part.breakAfter" /></template><span v-if="u.is_self" style="font-size: 11px; color: var(--accent); margin-left: 6px;">（当前）</span></span>
                 <span class="badge m-only-badge" :class="u.enabled ? 'badge-online' : 'badge-offline'">{{ u.enabled ? '正常' : '已停用' }}</span>
               </td>
               <td data-label="角色">
-                <AppleSelect
-                  v-if="u.manageable && isSuperAdmin"
-                  size="sm"
-                  style="width: 132px;"
-                  :model-value="u.role"
-                  :options="allRoleOptions.map(r => ({ value: r.value, label: r.label }))"
-                  @update:model-value="v => changeRole(u, String(v))"
-                />
+                <template v-if="u.manageable && isSuperAdmin">
+                  <label class="visually-hidden" :for="'team-role-' + u.id">修改 {{ u.username }} 的角色</label>
+                  <AppleSelect
+                    :id="'team-role-' + u.id"
+                    size="sm"
+                    style="width: 132px;"
+                    :model-value="u.role"
+                    :options="allRoleOptions.map(r => ({ value: r.value, label: r.label }))"
+                    @update:model-value="v => changeRole(u, String(v))"
+                  />
+                </template>
                 <span v-else class="badge" :class="roleBadgeClass(u.role)">{{ u.role_label }}</span>
               </td>
               <td data-label="二次验证">
@@ -281,9 +307,9 @@ function inviteStatusClass(st: string) {
                 </span>
               </td>
               <td class="numeric" data-label="活跃会话" style="font-size: 13px; color: var(--text-secondary);">{{ u.active_sessions }}</td>
-              <td data-label="加入时间" style="font-size: 13px; color: var(--text-secondary); white-space: nowrap;">{{ formatTime(u.created_at) }}</td>
+              <td data-label="加入时间" style="font-size: 13px; color: var(--text-secondary);">{{ formatTime(u.created_at) }}</td>
               <td class="m-card-actions" style="text-align: right;">
-                <div v-if="u.manageable" style="display: inline-flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end;">
+                <div v-if="u.manageable" class="member-actions">
                   <button class="btn btn-sm btn-secondary" @click="toggleEnabled(u)">
                     {{ u.enabled ? '停用' : '启用' }}
                   </button>
@@ -294,6 +320,9 @@ function inviteStatusClass(st: string) {
                   {{ u.is_self ? '个人账号' : '无权操作' }}
                 </span>
               </td>
+            </tr>
+            <tr v-if="!loading && !users.length" class="m-card-empty">
+              <td colspan="7" style="text-align: center; color: var(--text-secondary); padding: 24px;">暂无团队成员</td>
             </tr>
           </tbody>
         </table>
@@ -333,7 +362,7 @@ function inviteStatusClass(st: string) {
                 <span v-else style="font-size: 12px; color: var(--text-tertiary);">—</span>
               </td>
             </tr>
-            <tr v-if="!invites.length" class="m-card-empty">
+            <tr v-if="!loading && !invites.length" class="m-card-empty">
               <td colspan="6" style="text-align: center; color: var(--text-secondary); padding: 24px;">暂无邀请记录</td>
             </tr>
           </tbody>
@@ -367,6 +396,33 @@ function inviteStatusClass(st: string) {
   border-radius: var(--radius-sm);
   background: rgba(52, 199, 89, 0.08);
   border: 1px solid rgba(52, 199, 89, 0.22);
+}
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.member-name-text {
+  overflow-wrap: break-word;
+}
+.member-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
+  width: 108px;
+}
+@media (max-width: 768px) {
+  .member-actions {
+    width: auto;
+    justify-content: flex-start;
+  }
 }
 .invite-url-box {
   display: block;

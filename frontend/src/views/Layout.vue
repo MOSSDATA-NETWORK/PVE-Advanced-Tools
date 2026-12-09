@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { useRoute, useRouter } from 'vue-router'
-import { computed, ref, onMounted, onBeforeUnmount, watch } from 'vue'
+import { computed, ref, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
 import { versionApi } from '../api'
 import { currentUser, hasMinRole } from '../auth'
+import { aiSection } from '../router'
 
 const route = useRoute()
 const router = useRouter()
@@ -10,6 +11,10 @@ const appVersion = ref('')
 const updateAvailable = ref(false)
 const latestVersion = ref('')
 const sidebarOpen = ref(false)
+const menuTrigger = ref<HTMLButtonElement | null>(null)
+const menuCloseButton = ref<HTMLButtonElement | null>(null)
+const mobileWidth = window.matchMedia('(max-width: 768px)')
+const mobile = ref(mobileWidth.matches)
 
 interface SubItem { label: string; path: string; minRole?: 'operator' | 'admin' | 'super_admin' }
 interface NavGroup { name: string; label: string; icon: string; path?: string; children?: SubItem[] }
@@ -118,7 +123,7 @@ const activeGroup = computed(() => {
 
 const expanded = ref<Record<string, boolean>>({ hosts: true })
 function toggleGroup(name: string) {
-  expanded.value[name] = !expanded.value[name]
+  expanded.value[name] = !isExpanded(name)
 }
 function isExpanded(name: string) {
   return expanded.value[name] ?? activeGroup.value === name
@@ -127,6 +132,14 @@ function isExpanded(name: string) {
 const pageTitle = computed(() => {
   const g = navGroups.find(g => g.name === activeGroup.value)
   return g?.label || 'PVE Advanced Tools'
+})
+
+const activeSubPath = computed(() => {
+  if (route.name === 'ai') return `/ai?tab=${aiSection(route.query.tab)}`
+  if (route.name === 'host-detail') return '/hosts'
+  const children = visibleNavGroups.value.find(group => group.name === activeGroup.value)?.children
+  const paths = children?.map(sub => sub.path).filter(path => path.split('?')[0] === route.path) || []
+  return paths.find(path => router.resolve(path).query.tab === route.query.tab) || paths[0]
 })
 
 async function checkVersion() {
@@ -145,7 +158,14 @@ async function checkVersion() {
   } catch {}
 }
 
-onMounted(checkVersion)
+function closeOnDesktop() {
+  mobile.value = mobileWidth.matches
+  if (!mobile.value) sidebarOpen.value = false
+}
+onMounted(() => {
+  checkVersion()
+  mobileWidth.addEventListener('change', closeOnDesktop)
+})
 
 watch(() => route.fullPath, () => {
   sidebarOpen.value = false
@@ -157,11 +177,15 @@ watch(() => route.path, () => {
 })
 
 // iOS 抽屉打开时锁定背景滚动，避免穿透滑动
-watch(sidebarOpen, (open) => {
+watch(sidebarOpen, async (open) => {
   document.body.style.overflow = open ? 'hidden' : ''
+  await nextTick()
+  if (open) menuCloseButton.value?.focus()
+  else if (mobileWidth.matches) menuTrigger.value?.focus()
 })
 
 onBeforeUnmount(() => {
+  mobileWidth.removeEventListener('change', closeOnDesktop)
   document.body.style.overflow = ''
 })
 
@@ -175,16 +199,12 @@ function navigate(path: string) {
   sidebarOpen.value = false
 }
 
-function goToSettings() {
-  router.push('/settings?tab=about')
-  sidebarOpen.value = false
-}
 </script>
 
 <template>
   <!-- Mobile Header -->
-  <header class="mobile-header">
-    <button class="hamburger" aria-label="打开菜单" @click="toggleSidebar">
+  <header class="mobile-header" :inert="sidebarOpen">
+    <button ref="menuTrigger" class="hamburger" aria-label="打开菜单" aria-controls="app-navigation" :aria-expanded="sidebarOpen" @click="toggleSidebar">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="22" height="22">
         <line x1="3" y1="6" x2="21" y2="6"/>
         <line x1="3" y1="12" x2="21" y2="12"/>
@@ -201,33 +221,36 @@ function goToSettings() {
   <div class="sidebar-overlay" :class="{ open: sidebarOpen }" @click="sidebarOpen = false"></div>
 
   <div class="app-layout">
-    <aside class="sidebar" :class="{ open: sidebarOpen }">
+    <aside id="app-navigation" class="sidebar" :class="{ open: sidebarOpen }" :inert="mobile && !sidebarOpen" @keydown.esc="sidebarOpen = false">
       <div class="sidebar-logo">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
           <path d="M9 12l2 2 4-4"/>
         </svg>
         <span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">PVE Advanced Tools</span>
-        <button type="button" class="sidebar-close-btn" aria-label="关闭菜单" @click="sidebarOpen = false">
+        <button ref="menuCloseButton" type="button" class="sidebar-close-btn" aria-label="关闭菜单" @click="sidebarOpen = false">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
       </div>
       <nav class="sidebar-nav">
         <template v-for="group in visibleNavGroups" :key="group.name">
           <!-- 无子项的一级项（总览） -->
-          <div
+          <router-link
             v-if="!group.children"
             class="nav-item"
             :class="{ active: activeGroup === group.name }"
-            @click="navigate(group.path!)"
+            :to="group.path!"
+            @click="sidebarOpen = false"
           >
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
             {{ group.label }}
-          </div>
+          </router-link>
           <!-- 有子项的一级组（可折叠） -->
           <div v-else>
-            <div
+            <button
+              type="button"
               class="nav-item nav-group-header"
+              :aria-expanded="isExpanded(group.name)"
               :class="{ active: activeGroup === group.name }"
               @click="toggleGroup(group.name)"
             >
@@ -242,40 +265,44 @@ function goToSettings() {
               <svg v-else-if="group.icon === 'settings'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>
               <span style="flex: 1;">{{ group.label }}</span>
               <svg class="chevron" :class="{ open: isExpanded(group.name) }" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><polyline points="6 9 12 15 18 9"/></svg>
-            </div>
+            </button>
             <div v-show="isExpanded(group.name)" class="nav-children">
-              <div
+              <router-link
                 v-for="sub in group.children"
                 :key="sub.path"
+                :to="sub.path"
                 class="nav-subitem"
-                :class="{ active: route.fullPath === sub.path }"
-                @click="navigate(sub.path)"
+                :class="{ active: activeSubPath === sub.path }"
+                :aria-current-value="activeSubPath === sub.path ? 'page' : 'false'"
+                @click="sidebarOpen = false"
               >
                 {{ sub.label }}
-              </div>
+              </router-link>
             </div>
           </div>
         </template>
       </nav>
       <div class="sidebar-footer">
-        <div v-if="currentUser" class="user-pill" @click="navigate('/settings?tab=account')" title="账户与安全">
+        <router-link v-if="currentUser" class="user-pill" to="/settings?tab=account" @click="sidebarOpen = false" title="账户与安全">
           <div style="font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{{ currentUser.username }}</div>
           <span class="user-role-tag">{{ currentUser.role_label }}</span>
-        </div>
-        <div v-if="updateAvailable && hasMinRole('super_admin')" class="update-banner" @click="goToSettings">
+        </router-link>
+        <router-link v-if="updateAvailable && hasMinRole('super_admin')" class="update-banner" to="/settings?tab=about" @click="sidebarOpen = false">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
           <span>新版本 v{{ latestVersion }} 可用</span>
-        </div>
+        </router-link>
         <div class="version-text">v{{ appVersion || '...' }}</div>
       </div>
     </aside>
-    <main class="main-content">
-      <router-view />
+    <main class="main-content" :inert="sidebarOpen">
+      <router-view :key="route.path" />
     </main>
   </div>
 </template>
 
 <style scoped>
+a.nav-item, .user-pill, .update-banner { text-decoration: none; }
+.user-pill { color: inherit; }
 .sidebar-footer {
   padding: 12px;
 }
@@ -332,6 +359,14 @@ function goToSettings() {
   color: var(--text-tertiary);
 }
 
+:where(.nav-group-header) {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  font-family: inherit;
+  line-height: inherit;
+  text-align: left;
+}
 .nav-group-header .chevron {
   transition: transform 0.2s;
   flex-shrink: 0;
@@ -345,6 +380,8 @@ function goToSettings() {
 }
 
 .nav-subitem {
+  display: block;
+  text-decoration: none;
   padding: 7px 12px 7px 40px;
   font-size: 13px;
   color: var(--text-secondary, #666);
@@ -400,6 +437,7 @@ function goToSettings() {
 }
 
 @media (max-width: 768px) {
+  .nav-group-header, .nav-subitem { transition-property: color, background-color; }
   .sidebar-close-btn {
     display: inline-flex;
   }

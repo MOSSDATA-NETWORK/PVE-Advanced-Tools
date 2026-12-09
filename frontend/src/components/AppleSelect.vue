@@ -84,7 +84,6 @@ function updatePosition() {
 
 function addGlobalListeners() {
   document.addEventListener('pointerdown', handleOutsideClick, true)
-  document.addEventListener('keydown', handleKeydown)
   window.addEventListener('resize', updatePosition)
   window.visualViewport?.addEventListener('resize', updatePosition)
   window.addEventListener('scroll', handleWindowScroll, true)
@@ -92,7 +91,6 @@ function addGlobalListeners() {
 
 function removeGlobalListeners() {
   document.removeEventListener('pointerdown', handleOutsideClick, true)
-  document.removeEventListener('keydown', handleKeydown)
   window.removeEventListener('resize', updatePosition)
   window.visualViewport?.removeEventListener('resize', updatePosition)
   window.removeEventListener('scroll', handleWindowScroll, true)
@@ -111,6 +109,10 @@ async function openMenu() {
   addGlobalListeners()
   await nextTick()
   updatePosition()
+  const options = enabledButtons()
+  const current = options.find(button => button.getAttribute('aria-selected') === 'true')
+  const firstFocus = current || options[0]
+  firstFocus?.focus()
 }
 
 function toggleMenu() {
@@ -139,38 +141,32 @@ function handleWindowScroll(e: Event) {
   updatePosition()
 }
 
+function enabledButtons() {
+  return Array.from(menuRef.value?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') || [])
+}
+
 function handleKeydown(e: KeyboardEvent) {
-  if (!open.value) return
-  if (e.key === 'Escape') {
-    e.preventDefault()
+  if (props.disabled) return
+  if (!open.value) {
+    if (['ArrowDown', 'ArrowUp', 'Enter', ' '].includes(e.key)) {
+      e.preventDefault()
+      openMenu()
+    }
+    return
+  }
+  if (e.key === 'Escape' || e.key === 'Tab') {
+    if (e.key === 'Escape') e.preventDefault()
     closeMenu()
     triggerRef.value?.focus()
     return
   }
-  const enabled = props.options.filter(o => !o.disabled)
-  if (!enabled.length) return
-  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-    e.preventDefault()
-    const idx = enabled.findIndex(o => o.value === props.modelValue)
-    const nextIdx = e.key === 'ArrowDown'
-      ? (idx + 1) % enabled.length
-      : (idx <= 0 ? enabled.length - 1 : idx - 1)
-    const next = enabled[nextIdx]
-    emit('update:modelValue', next.value)
-    emit('change', next.value)
-  } else if (e.key === 'Enter') {
-    e.preventDefault()
-    closeMenu()
-    triggerRef.value?.focus()
-  }
-}
-
-function handleTriggerKeydown(e: KeyboardEvent) {
-  if (props.disabled) return
-  if (!open.value && (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ')) {
-    e.preventDefault()
-    openMenu()
-  }
+  if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return
+  e.preventDefault()
+  const buttons = enabledButtons()
+  if (!buttons.length) return
+  const index = buttons.indexOf(document.activeElement as HTMLButtonElement)
+  const direction = e.key === 'ArrowUp' ? -1 : 1
+  buttons[(index + direction + buttons.length) % buttons.length]?.focus()
 }
 
 function focus() {
@@ -194,7 +190,7 @@ onBeforeUnmount(removeGlobalListeners)
       :aria-expanded="open"
       aria-haspopup="listbox"
       @click="toggleMenu"
-      @keydown="handleTriggerKeydown"
+      @keydown="handleKeydown"
     >
       <span class="apple-select-value">{{ displayLabel }}</span>
       <svg class="apple-select-chevron" viewBox="0 0 12 12" width="12" height="12" fill="none" aria-hidden="true">
@@ -209,6 +205,7 @@ onBeforeUnmount(removeGlobalListeners)
         class="apple-select-menu"
         :style="menuStyle"
         role="listbox"
+        @keydown="handleKeydown"
       >
         <button
           v-for="(opt, idx) in options"
@@ -221,6 +218,7 @@ onBeforeUnmount(removeGlobalListeners)
           }"
           :disabled="opt.disabled"
           role="option"
+          tabindex="-1"
           :aria-selected="opt.value === modelValue"
           @click="selectOption(opt)"
         >

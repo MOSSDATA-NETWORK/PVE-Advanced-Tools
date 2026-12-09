@@ -51,6 +51,7 @@ const loading = ref(true)
 const showModal = ref(false)
 const editItem = ref<any>(null)
 const testing = ref(false)
+const notifyError = ref('')
 const notifyType = ref('telegram')
 
 // Version
@@ -173,6 +174,7 @@ function openAdd(type?: string) {
   tgForm.value = { bot_token: '', chat_id: '' }
   wcForm.value = { webhook: '' }
   notifyLevel.value = 'detected_and_cleaned'
+  notifyError.value = ''
   showModal.value = true
 }
 
@@ -188,20 +190,28 @@ function openEdit(n: any) {
     }
   } catch {}
   notifyLevel.value = n.notify_level || 'detected_and_cleaned'
+  notifyError.value = ''
   showModal.value = true
 }
 
 async function saveNotification() {
+  notifyError.value = ''
   const type = editItem.value?.type || notifyType.value
   const config = type === 'telegram' ? JSON.stringify(tgForm.value) : JSON.stringify(wcForm.value)
   const data = { type, enabled: true, config, notify_level: notifyLevel.value }
-  if (editItem.value) {
-    await notificationsApi.update(editItem.value.id, data)
-  } else {
-    await notificationsApi.create(data)
+  try {
+    const res = editItem.value
+      ? await notificationsApi.update(editItem.value.id, data)
+      : await notificationsApi.create(data)
+    if (res && res.ok === false) {
+      notifyError.value = res.error || '保存失败'
+      return
+    }
+    showModal.value = false
+    loadNotifications()
+  } catch (e: any) {
+    notifyError.value = e.response?.data?.error || '保存失败'
   }
-  showModal.value = false
-  loadNotifications()
 }
 
 async function testNotifications() {
@@ -211,7 +221,11 @@ async function testNotifications() {
     if (res.ok) {
       const msgs = res.data.map((r: any) => `${r.type}: ${r.success ? '✅' : '❌'} ${r.message}`).join('\n')
       alert(msgs || '没有启用的通知')
+    } else {
+      alert(res.error || '测试失败')
     }
+  } catch (e: any) {
+    alert(e.response?.data?.error || '测试失败')
   } finally {
     testing.value = false
   }
@@ -291,6 +305,7 @@ async function doResetTotpStep1() {
 }
 
 async function doResetTotpStep3() {
+  if (totpCode.value.length !== 6) return
   totpLoading.value = true
   try {
     const res = await axios.post('/api/auth/totp/confirm', { code: totpCode.value })
@@ -417,7 +432,7 @@ async function deletePasskey() {
         <h3 id="account">账户设置</h3>
       </div>
       <div class="settings-grid">
-        <div class="settings-item" @click="openChangePassword">
+        <button type="button" class="settings-item" @click="openChangePassword">
           <div class="settings-item-icon" style="background: var(--settings-icon-bg, rgba(0,122,255,0.1)); color: var(--settings-icon-ink, var(--accent));">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0110 0v4"/></svg>
           </div>
@@ -426,9 +441,9 @@ async function deletePasskey() {
             <div class="settings-item-desc">更改登录密码</div>
           </div>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16" style="margin-left:auto;color:var(--text-tertiary)"><polyline points="9 18 15 12 9 6"/></svg>
-        </div>
+        </button>
 
-        <div class="settings-item" @click="openResetTotp">
+        <button type="button" class="settings-item" @click="openResetTotp">
           <div class="settings-item-icon" style="background: var(--settings-icon-bg, rgba(175,82,222,0.1)); color: var(--settings-icon-ink, var(--purple));">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
           </div>
@@ -437,9 +452,9 @@ async function deletePasskey() {
             <div class="settings-item-desc">重新绑定或禁用二次验证</div>
           </div>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16" style="margin-left:auto;color:var(--text-tertiary)"><polyline points="9 18 15 12 9 6"/></svg>
-        </div>
+        </button>
 
-        <div v-if="passkeySupported" class="settings-item" @click="passkeyRegistered ? deletePasskey() : registerPasskeyAction()">
+        <button v-if="passkeySupported" type="button" class="settings-item" @click="passkeyRegistered ? deletePasskey() : registerPasskeyAction()">
           <div class="settings-item-icon" style="background: var(--settings-icon-bg, rgba(52,199,89,0.1)); color: var(--settings-icon-ink, var(--green));">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20"><path d="M15 3h4a2 2 0 012 2v14a2 2 0 01-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>
           </div>
@@ -450,7 +465,7 @@ async function deletePasskey() {
           <span v-if="passkeyRegistered" class="badge badge-online">已注册</span>
           <span v-else-if="passkeyLoading" class="spinner" style="width:16px;height:16px;border-width:2px;"></span>
           <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16" style="color:var(--text-tertiary)"><polyline points="9 18 15 12 9 6"/></svg>
-        </div>
+        </button>
         <div v-else class="settings-item" style="opacity:0.5;cursor:default;">
           <div class="settings-item-icon" style="background: var(--settings-icon-bg, rgba(52,199,89,0.1)); color: var(--settings-icon-ink, var(--green));">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20"><path d="M15 3h4a2 2 0 012 2v14a2 2 0 01-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>
@@ -461,7 +476,7 @@ async function deletePasskey() {
           </div>
         </div>
 
-        <div class="settings-item settings-item-danger" @click="logout">
+        <button type="button" class="settings-item settings-item-danger" @click="logout">
           <div class="settings-item-icon" style="background: var(--settings-icon-bg, rgba(255,59,48,0.1)); color: var(--settings-icon-ink, var(--red));">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20"><path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
           </div>
@@ -469,7 +484,7 @@ async function deletePasskey() {
             <div class="settings-item-title" style="color:var(--red)">退出登录</div>
             <div class="settings-item-desc">退出当前账户</div>
           </div>
-        </div>
+        </button>
       </div>
     </div>
 
@@ -483,12 +498,12 @@ async function deletePasskey() {
     </div>
 
     <!-- Version Card -->
-    <div v-if="hasMinRole('super_admin')" class="card" style="margin-bottom: 16px;">
+    <div v-if="tab === 'account' && hasMinRole('super_admin')" class="card" style="margin-bottom: 16px;">
       <h3 style="margin: 0 0 12px; font-size: 16px;">平台设置</h3>
       <div class="platform-setting-block">
-        <label class="form-label">节点可达的平台地址（platform_public_url）</label>
+        <label class="form-label" for="platform-public-url">节点可达的平台地址（platform_public_url）</label>
         <div class="toolbar-row">
-          <input class="form-input" v-model="platformUrl" placeholder="https://panel.example.com" style="width: 340px; max-width: 100%;" />
+          <input id="platform-public-url" class="form-input" v-model="platformUrl" placeholder="https://panel.example.com" style="width: 340px; max-width: 100%;" />
           <button class="btn btn-primary" @click="savePlatformUrl">保存</button>
         </div>
         <p style="font-size: 13px; color: var(--text-secondary); margin-top: 6px;">
@@ -496,9 +511,9 @@ async function deletePasskey() {
         </p>
       </div>
       <div class="platform-setting-block" style="margin-top: 14px;">
-        <label class="form-label">GitHub 镜像 token（vmqos 为私有仓库时，节点经平台代理下载）</label>
+        <label class="form-label" for="github-mirror-token">GitHub 镜像 token（vmqos 为私有仓库时，节点经平台代理下载）</label>
         <div class="toolbar-row">
-          <input class="form-input" type="password" v-model="mirrorToken" placeholder="ghp_...（不修改请留 ***）" style="width: 340px; max-width: 100%;" />
+          <input id="github-mirror-token" class="form-input" type="password" v-model="mirrorToken" placeholder="ghp_...（不修改请留 ***）" style="width: 340px; max-width: 100%;" />
           <button class="btn btn-secondary" @click="saveMirrorToken">保存</button>
         </div>
       </div>
@@ -578,11 +593,11 @@ async function deletePasskey() {
     <!-- Notification Section -->
     <div v-if="tab === 'notify'" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin: 20px 0 16px;">
       <h2 style="font-size: 20px; font-weight: 600;">通知设置</h2>
-      <div class="page-actions">
-        <button class="btn btn-secondary" @click="testNotifications" :disabled="testing">
+      <div v-if="hasMinRole('admin')" class="page-actions">
+        <button type="button" class="btn btn-secondary" @click="testNotifications" :disabled="testing">
           {{ testing ? '发送中...' : '测试通知' }}
         </button>
-        <button class="btn btn-primary" @click="openAdd()">+ 添加通知</button>
+        <button type="button" class="btn btn-primary" @click="openAdd()">+ 添加通知</button>
       </div>
     </div>
 
@@ -592,9 +607,9 @@ async function deletePasskey() {
       </div>
       <div v-else-if="notifications.length === 0" class="empty-state">
         <p>还没有配置通知</p>
-        <div style="display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; margin-top: 16px;">
-          <button class="btn btn-primary" @click="openAdd('telegram')">添加 Telegram</button>
-          <button class="btn btn-primary" @click="openAdd('wecom')">添加企业微信</button>
+        <div v-if="hasMinRole('admin')" style="display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; margin-top: 16px;">
+          <button type="button" class="btn btn-primary" @click="openAdd('telegram')">添加 Telegram</button>
+          <button type="button" class="btn btn-primary" @click="openAdd('wecom')">添加企业微信</button>
         </div>
       </div>
       <div v-else class="table-container m-card-wrap">
@@ -611,7 +626,7 @@ async function deletePasskey() {
               <td class="m-card-hide" data-label="状态"><span :class="['badge', n.enabled ? 'badge-online' : 'badge-offline']">{{ n.enabled ? '已启用' : '已禁用' }}</span></td>
               <td data-label="通知级别">{{ levelLabel(n.notify_level) }}</td>
               <td class="m-card-block" data-label="配置" style="font-size: 13px; color: var(--text-secondary); max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{{ n.config }}</td>
-              <td class="m-card-actions" style="text-align: right;"><div><button class="btn btn-sm btn-secondary" @click="openEdit(n)">编辑</button></div></td>
+              <td class="m-card-actions" style="text-align: right;"><div v-if="hasMinRole('admin')"><button type="button" class="btn btn-sm btn-secondary" @click="openEdit(n)">编辑</button></div></td>
             </tr>
           </tbody>
         </table>
@@ -623,6 +638,7 @@ async function deletePasskey() {
       <div class="modal">
         <div class="modal-header">{{ editItem ? '编辑通知' : '添加通知' }}</div>
         <div class="modal-body">
+          <p v-if="notifyError" role="alert" style="color: var(--red); font-size: 14px; margin-bottom: 12px;">{{ notifyError }}</p>
           <!-- Type selector for new notifications -->
           <div v-if="!editItem" class="form-group">
             <label class="form-label">通知类型</label>
@@ -635,26 +651,26 @@ async function deletePasskey() {
           <!-- Telegram fields -->
           <template v-if="notifyType === 'telegram'">
             <div class="form-group">
-              <label class="form-label">Telegram Bot Token</label>
-              <input class="form-input" v-model="tgForm.bot_token" placeholder="123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11" />
+              <label class="form-label" for="tg-bot-token">Telegram Bot Token</label>
+              <input id="tg-bot-token" class="form-input" v-model="tgForm.bot_token" placeholder="123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11" />
             </div>
             <div class="form-group">
-              <label class="form-label">Chat ID</label>
-              <input class="form-input" v-model="tgForm.chat_id" placeholder="123456789" />
+              <label class="form-label" for="tg-chat-id">Chat ID</label>
+              <input id="tg-chat-id" class="form-input" v-model="tgForm.chat_id" placeholder="123456789" />
             </div>
           </template>
 
           <!-- WeCom fields -->
           <template v-if="notifyType === 'wecom'">
             <div class="form-group">
-              <label class="form-label">企业微信 Webhook URL</label>
-              <input class="form-input" v-model="wcForm.webhook" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." />
+              <label class="form-label" for="wc-webhook">企业微信 Webhook URL</label>
+              <input id="wc-webhook" class="form-input" v-model="wcForm.webhook" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." />
             </div>
           </template>
 
           <div class="form-group">
-            <label class="form-label">通知级别</label>
-            <AppleSelect v-model="notifyLevel" :options="notifyLevelOptions" />
+            <label class="form-label" for="notify-level">通知级别</label>
+            <AppleSelect id="notify-level" v-model="notifyLevel" :options="notifyLevelOptions" />
           </div>
         </div>
         <div class="modal-footer">
@@ -670,16 +686,16 @@ async function deletePasskey() {
         <div class="modal-header">修改密码</div>
         <div class="modal-body">
           <div class="form-group">
-            <label class="form-label">当前密码</label>
-            <input class="form-input" type="password" v-model="passwordForm.old_password" placeholder="请输入当前密码" />
+            <label class="form-label" for="pw-old">当前密码</label>
+            <input id="pw-old" class="form-input" type="password" v-model="passwordForm.old_password" placeholder="请输入当前密码" />
           </div>
           <div class="form-group">
-            <label class="form-label">新密码</label>
-            <input class="form-input" type="password" v-model="passwordForm.new_password" placeholder="至少8位" />
+            <label class="form-label" for="pw-new">新密码</label>
+            <input id="pw-new" class="form-input" type="password" v-model="passwordForm.new_password" placeholder="至少8位" />
           </div>
           <div class="form-group">
-            <label class="form-label">确认新密码</label>
-            <input class="form-input" type="password" v-model="passwordForm.confirm_password" placeholder="再次输入新密码" />
+            <label class="form-label" for="pw-confirm">确认新密码</label>
+            <input id="pw-confirm" class="form-input" type="password" v-model="passwordForm.confirm_password" placeholder="再次输入新密码" />
           </div>
         </div>
         <div class="modal-footer">
@@ -700,8 +716,8 @@ async function deletePasskey() {
           <template v-if="totpStep === 1">
             <p style="font-size: 14px; color: var(--text-secondary); margin-bottom: 16px;">请输入密码以验证身份</p>
             <div class="form-group">
-              <label class="form-label">密码</label>
-              <input class="form-input" type="password" v-model="totpPassword" placeholder="请输入登录密码" @keyup.enter="doResetTotpStep1" />
+              <label class="form-label" for="settings-totp-password">密码</label>
+              <input id="settings-totp-password" class="form-input" type="password" v-model="totpPassword" placeholder="请输入登录密码" @keyup.enter="doResetTotpStep1" />
             </div>
             <div style="display: flex; gap: 10px; justify-content: flex-end; flex-wrap: wrap;">
               <button class="btn btn-danger" @click="doDisableTotp" :disabled="totpLoading">禁用 TOTP</button>
@@ -716,14 +732,15 @@ async function deletePasskey() {
             <p style="font-size: 14px; color: var(--text-secondary); margin-bottom: 16px;">请使用身份验证器 App 扫描二维码</p>
             <div style="text-align: center; margin: 16px 0;">
               <div style="background: white; display: inline-block; padding: 16px; border-radius: 12px;">
-                <img v-if="totpQrDataUrl" :src="totpQrDataUrl" alt="TOTP QR Code" width="200" height="200" />
+                <img v-if="totpQrDataUrl" :src="totpQrDataUrl" alt="TOTP 绑定二维码" width="200" height="200" />
               </div>
             </div>
             <div class="form-group">
-              <label class="form-label">密钥（手动输入）</label>
-              <input class="form-input" :value="totpSecret" readonly style="font-family: monospace; text-align: center;" />
+              <label class="form-label" for="settings-totp-secret">密钥（手动输入）</label>
+              <input id="settings-totp-secret" class="form-input" :value="totpSecret" readonly style="font-family: monospace; text-align: center;" />
             </div>
-            <button class="btn btn-primary" style="width: 100%;" @click="totpStep = 3">已绑定，下一步</button>
+            <button type="button" class="btn btn-primary" style="width: 100%;" @click="totpStep = 3">已绑定，下一步</button>
+            <button type="button" class="btn btn-secondary" style="width: 100%; margin-top: 12px;" @click="totpStep = 1">返回</button>
           </template>
 
           <!-- Step 3: Verify code -->
@@ -737,9 +754,10 @@ async function deletePasskey() {
                 @input="onTotpCodeInput"
                 @keyup.enter="doResetTotpStep3" />
             </div>
-            <button class="btn btn-primary" style="width: 100%;" @click="doResetTotpStep3" :disabled="totpLoading">
+            <button type="button" class="btn btn-primary" style="width: 100%;" @click="doResetTotpStep3" :disabled="totpLoading || totpCode.length !== 6">
               {{ totpLoading ? '验证中...' : '验证并完成' }}
             </button>
+            <button type="button" class="btn btn-secondary" style="width: 100%; margin-top: 12px;" :disabled="totpLoading" @click="totpStep = 2">返回</button>
           </template>
         </div>
         <div class="modal-footer" v-if="totpStep === 1">
@@ -792,11 +810,16 @@ async function deletePasskey() {
   display: flex;
   align-items: center;
   gap: 14px;
+  width: 100%;
   padding: 14px 16px;
   border-radius: 12px;
   cursor: pointer;
   transition: background 0.15s;
   border: 1px solid var(--border);
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  text-align: left;
 }
 .settings-item-danger { border: 1px solid rgba(255,59,48,0.2); }
 .settings-item:hover { background: rgba(0,0,0,0.03); }

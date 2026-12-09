@@ -63,7 +63,10 @@ function onTotpInput(e: Event) {
 }
 
 async function verifyTotp() {
-  if (!totpCode.value) return
+  if (totpCode.value.length !== 6) {
+    error.value = '请输入6位验证码'
+    return
+  }
   loading.value = true
   error.value = ''
   try {

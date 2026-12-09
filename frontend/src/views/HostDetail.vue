@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted, computed, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { hostsApi, vmsApi, jobsApi, qosApi, netguardApi, arpApi, optimizeApi } from '../api'
+import { hostsApi, vmsApi, jobsApi, qosApi, arpApi, optimizeApi } from '../api'
 import { formatTime } from '../time'
 
 const route = useRoute()
@@ -18,12 +18,14 @@ const components = ref<any[]>([])
 const vms = ref<any[]>([])
 const jobs = ref<any[]>([])
 const loading = ref(true)
+const loadError = ref('')
 const notice = ref<{ ok: boolean; text: string } | null>(null)
 
 onMounted(loadAll)
 
 async function loadAll() {
   loading.value = true
+  loadError.value = ''
   try {
     const [h, c, v, j] = await Promise.all([
       hostsApi.get(hostId),
@@ -31,10 +33,16 @@ async function loadAll() {
       vmsApi.list(hostId),
       jobsApi.list({ host_id: hostId, limit: 50 }),
     ])
-    if (h.ok) host.value = h.data
+    if (!h.ok) {
+      loadError.value = h.error || '未找到该主机'
+      return
+    }
+    host.value = h.data
     if (c.ok) components.value = c.data
     if (v.ok) vms.value = v.data
     if (j.ok) jobs.value = j.data
+  } catch {
+    loadError.value = '无法加载主机详情，请重试'
   } finally {
     loading.value = false
   }
@@ -57,7 +65,8 @@ async function run(fn: () => Promise<any>, label: string) {
 const compActions = computed(() => ([
   {
     name: 'netguard', label: '出网管控（netguard）',
-    install: () => netguardApi.deploy(),
+    install: null,
+    link: '/netguard?tab=scope',
     uninstall: null,
     note: '安装/更新请到「出网管控」页按生效范围下发',
   },
@@ -92,7 +101,7 @@ const jobStatusLabel: Record<string, string> = {
 <template>
   <div>
     <div class="page-header" style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap;">
-      <div>
+      <div class="host-heading">
         <h1 class="page-title">{{ host?.name || '主机详情' }}</h1>
         <p class="page-subtitle" v-if="host">
           {{ host.host }}:{{ host.port }} ·
@@ -112,7 +121,7 @@ const jobStatusLabel: Record<string, string> = {
 
     <div v-if="notice" :class="notice.ok ? 'notice-ok' : 'notice-err'" style="margin-bottom: 12px;">{{ notice.text }}</div>
 
-    <div class="tab-bar">
+    <div v-if="host && !loadError" class="tab-bar">
       <button v-for="t in ['overview', 'components', 'vms', 'jobs', 'rollback']" :key="t"
         class="btn btn-sm" :class="tab === t ? 'btn-primary' : 'btn-secondary'" @click="setTab(t)">
         {{ { overview: '概览', components: '组件管理', vms: 'VM 列表', jobs: '任务历史', rollback: '回滚操作' }[t] }}
@@ -120,6 +129,12 @@ const jobStatusLabel: Record<string, string> = {
     </div>
 
     <div v-if="loading" style="text-align: center; padding: 40px;"><div class="spinner" style="margin: 0 auto;"></div></div>
+
+    <div v-else-if="loadError" class="card empty-state" role="alert">
+      <p>{{ loadError }}</p>
+      <button class="btn btn-secondary" @click="loadAll">重试</button>
+      <router-link class="btn btn-secondary" to="/hosts">返回主机列表</router-link>
+    </div>
 
     <!-- 概览 -->
     <div v-else-if="tab === 'overview' && host" class="card">
@@ -156,8 +171,9 @@ const jobStatusLabel: Record<string, string> = {
                 </span>
               </td>
               <td class="m-card-block" data-label="说明" style="font-size: 13px; color: var(--text-secondary); min-width: 180px;">{{ c.note }}</td>
-              <td class="m-card-actions" :class="{ 'm-card-hide': !c.install && (!c.uninstall || !compInstalled(c.name)) }" style="white-space: nowrap;">
+              <td class="m-card-actions" :class="{ 'm-card-hide': !c.link && !c.install && (!c.uninstall || !compInstalled(c.name)) }" style="white-space: nowrap;">
                 <div style="display: inline-flex; gap: 6px;">
+                  <router-link v-if="c.link" class="btn btn-sm btn-secondary" :to="c.link">查看生效范围</router-link>
                   <button v-if="c.install" class="btn btn-sm btn-primary" @click="run(c.install!, '安装/更新')">安装/更新</button>
                   <button v-if="c.uninstall && compInstalled(c.name)" class="btn btn-sm btn-danger" @click="run(c.uninstall!, '卸载')">卸载</button>
                 </div>
@@ -211,7 +227,7 @@ const jobStatusLabel: Record<string, string> = {
               <td data-label="创建时间" style="white-space: nowrap;">{{ formatTime(j.created_at) }}</td>
               <td class="m-card-actions" style="white-space: nowrap;">
                 <div style="display: inline-flex; align-items: center; gap: 8px;">
-                  <router-link class="btn btn-sm btn-secondary" :to="'/jobs'" style="text-decoration: none;">详情</router-link>
+                  <router-link class="btn btn-sm btn-secondary" :to="{ path: '/jobs', query: { job: j.id } }" style="text-decoration: none;">详情</router-link>
                   <button v-if="['failed','rolled_back','abandoned'].includes(j.status)" class="btn btn-sm btn-primary"
                     @click="run(() => jobsApi.retry(j.id), '重跑')">重跑</button>
                 </div>
@@ -241,6 +257,7 @@ const jobStatusLabel: Record<string, string> = {
 </template>
 
 <style scoped>
+.host-heading { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .notice-ok { padding: 8px 12px; background: #dcfce7; border-radius: 6px; }
 .notice-err { padding: 8px 12px; background: #fee2e2; border-radius: 6px; }
 </style>

@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import LoadError from '../components/LoadError.vue'
 import { ref, onMounted , watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { hostsApi } from '../api'
+import { checkResponses, requestError, hostsApi } from '../api'
 import axios from 'axios'
 
 const route = useRoute()
@@ -12,6 +13,7 @@ const hosts = ref<any[]>([])
 const components = ref<Record<string, any>>({})
 const statusMap = ref<Record<number, any>>({})
 const loading = ref(true)
+const loadError = ref('')
 const notice = ref<{ ok: boolean; text: string } | null>(null)
 const busy = ref<string | null>(null)
 
@@ -21,7 +23,8 @@ async function loadAll() {
   loading.value = true
   try {
     const h = await hostsApi.list()
-    if (h.ok) hosts.value = h.data
+    checkResponses(h)
+    hosts.value = h.data
     // 逐台读最近一次状态任务结果
     for (const host of hosts.value) {
       try {
@@ -35,6 +38,9 @@ async function loadAll() {
       const st = await axios.get('/api/netguard/status')
       if (st.data.ok) components.value = st.data.components
     } catch {}
+    loadError.value = ''
+  } catch (e) {
+    loadError.value = requestError(e)
   } finally {
     loading.value = false
   }
@@ -185,8 +191,8 @@ function parseStatus(hostId: number) {
         <p class="page-subtitle">一键初始化（换源/去弹窗）与内核参数自适应优化，所有改动支持备份回滚</p>
       </div>
       <div class="page-actions">
-        <button class="btn btn-secondary" @click="batchRun('init', '一键初始化')" :disabled="busy !== null">批量初始化</button>
-        <button class="btn btn-secondary" @click="openBatchTune" :disabled="busy !== null">批量优化</button>
+        <button class="btn btn-secondary" @click="batchRun('init', '一键初始化')" :disabled="loading || !!loadError || busy !== null">批量初始化</button>
+        <button class="btn btn-secondary" @click="openBatchTune" :disabled="loading || !!loadError || busy !== null">批量优化</button>
       </div>
     </div>
 
@@ -195,7 +201,8 @@ function parseStatus(hostId: number) {
       <span style="font-size: 14px;">{{ notice.text }}</span>
     </div>
 
-    <div class="card card-list-shell" id="init">
+    <LoadError v-if="loadError" :message="loadError" @retry="loadAll" />
+    <div v-else class="card card-list-shell" id="init">
       <div v-if="loading" style="text-align: center; padding: 40px;"><div class="spinner" style="margin: 0 auto;"></div></div>
       <div v-else class="table-container m-card-wrap">
         <table class="m-card-table">
@@ -231,8 +238,8 @@ function parseStatus(hostId: number) {
         <div class="modal-header">{{ tuneHost.name }} · 选择优化项{{ tuneBatch ? '（对每台主机生效）' : '' }}</div>
         <div class="modal-body">
           <div style="display: flex; gap: 12px; margin-bottom: 10px; font-size: 13px;">
-            <a style="cursor: pointer; color: var(--accent);" @click="tuneSel = OPT_ITEMS.map(i => i.id)">全选</a>
-            <a style="cursor: pointer; color: var(--text-secondary);" @click="tuneSel = []">清空</a>
+            <button type="button" class="selection-link" @click="tuneSel = OPT_ITEMS.map(i => i.id)">全选</button>
+            <button type="button" class="selection-link" style="color: var(--text-secondary);" @click="tuneSel = []">清空</button>
             <span style="color: var(--text-tertiary);">已选 {{ tuneSel.length }}/{{ OPT_ITEMS.length }}</span>
           </div>
           <label v-for="it in OPT_ITEMS" :key="it.id" style="display: flex; align-items: center; gap: 8px; padding: 6px 0; font-size: 14px; cursor: pointer;">
@@ -249,3 +256,7 @@ function parseStatus(hostId: number) {
     </div>
   </div>
 </template>
+
+<style scoped>
+.selection-link { padding: 0; border: 0; background: none; color: var(--accent); font: inherit; cursor: pointer; }
+</style>

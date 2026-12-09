@@ -64,16 +64,31 @@ function cronText(expr: string) {
 }
 
 onMounted(() => {
-  window.addEventListener('keydown', onKey)
+  window.addEventListener('keydown', onKey, true)
   load()
 })
 
 onUnmounted(() => {
-  window.removeEventListener('keydown', onKey)
+  window.removeEventListener('keydown', onKey, true)
 })
 
 function onKey(e: KeyboardEvent) {
-  if (e.key === 'Escape' && show.value) show.value = false
+  if (!show.value) return
+  if (document.querySelector('.apple-select-menu')) return
+  if (e.key === 'Escape') {
+    show.value = false
+    return
+  }
+  if (e.key !== 'Tab') return
+  const root = document.querySelector('.modal')
+  if (!root) return
+  const items = [...root.querySelectorAll<HTMLElement>('button, [href], input, select, textarea')]
+    .filter(el => !el.hasAttribute('disabled'))
+  if (!items.length) return
+  const first = items[0]
+  const last = items[items.length - 1]
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus() }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus() }
 }
 
 async function load() {
@@ -205,7 +220,7 @@ async function remove(row: any) {
         <div class="spinner" style="margin: 0 auto;"></div>
       </div>
       <div v-else-if="rows.length === 0" class="empty-state">
-        <p>还没有定时扫描</p>
+        <p>{{ message ? '定时扫描加载失败' : '还没有定时扫描' }}</p>
       </div>
       <div v-else class="table-container m-card-wrap">
         <table class="m-card-table" style="word-break: keep-all;">
