@@ -223,11 +223,10 @@ function navigate(path: string) {
   <div class="app-layout">
     <aside id="app-navigation" class="sidebar" :class="{ open: sidebarOpen }" :inert="mobile && !sidebarOpen" @keydown.esc="sidebarOpen = false">
       <div class="sidebar-logo">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
-          <path d="M9 12l2 2 4-4"/>
-        </svg>
-        <span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">PVE Advanced Tools</span>
+        <picture class="sidebar-brand">
+          <source media="(prefers-color-scheme: dark)" srcset="/pve-logo-header-dark.svg">
+          <img src="/pve-logo-header-light.svg" width="560" height="96" alt="PVE Advanced Tools">
+        </picture>
         <button ref="menuCloseButton" type="button" class="sidebar-close-btn" aria-label="关闭菜单" @click="sidebarOpen = false">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>

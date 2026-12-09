@@ -57,8 +57,8 @@ button, a, .nav-item, .nav-subitem, .settings-item {
 .sidebar {
   width: var(--sidebar-width);
   background: rgba(255,255,255,0.72);
-  backdrop-filter: saturate(180%) blur(20px);
   -webkit-backdrop-filter: saturate(180%) blur(20px);
+  backdrop-filter: saturate(180%) blur(20px);
   border-right: 1px solid var(--border);
   padding: 24px 16px;
   position: fixed;
@@ -81,9 +81,26 @@ button, a, .nav-item, .nav-subitem, .settings-item {
   gap: 8px;
 }
 
-.sidebar-logo svg {
-  width: 28px;
-  height: 28px;
+.sidebar-brand {
+  display: block;
+  width: 100%;
+  max-width: 220px;
+  min-width: 0;
+  margin-inline-end: auto;
+}
+
+.sidebar-brand img {
+  display: block;
+  width: 100%;
+  height: auto;
+  /* The 560 × 96 artwork has extra transparent space after the wordmark. */
+  aspect-ratio: 5 / 1;
+  object-fit: cover;
+  object-position: left center;
+}
+
+@media (prefers-color-scheme: dark) {
+  .sidebar-brand { background: #1d1d1f; border-radius: var(--radius-xs); }
 }
 
 .sidebar-nav {

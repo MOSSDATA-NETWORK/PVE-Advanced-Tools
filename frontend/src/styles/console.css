@@ -38,7 +38,6 @@
 }
 :root[data-theme="console"] .sidebar { border-right: 0; }
 :root[data-theme="console"] .sidebar-logo { font-size: 17px; font-weight: 650; letter-spacing: -.025em; }
-:root[data-theme="console"] .sidebar-logo > svg { width: 26px; height: 26px; flex: none; color: var(--accent); }
 :root[data-theme="console"] .sidebar-close-btn svg { width: 18px; height: 18px; }
 :root[data-theme="console"] .nav-item svg { width: 18px; height: 18px; }
 :root[data-theme="console"] .nav-item .chevron { width: 14px; height: 14px; }
@@ -226,7 +225,6 @@
 @media (min-width: 769px) and (max-width: 1100px) {
   :root[data-theme="console"] { --sidebar-width: 224px; }
   :root[data-theme="console"] .sidebar-logo { padding-inline: 4px; font-size: 15px; }
-  :root[data-theme="console"] .sidebar-logo > svg { width: 22px; height: 22px; }
   :root[data-theme="console"] .ai-chat-shell { grid-template-columns: minmax(144px, 24%) minmax(0, 1fr); }
 }
 

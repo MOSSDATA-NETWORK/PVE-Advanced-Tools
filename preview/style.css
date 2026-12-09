@@ -32,6 +32,19 @@ html:not([data-theme="console"]) body {
 }
 
 /* Sidebar */
+.sidebar-brand { display: block; width: 100%; max-width: 220px; min-width: 0; }
+.sidebar-brand img {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 5 / 1;
+  object-fit: cover;
+  object-position: left center;
+}
+@media (prefers-color-scheme: dark) {
+  .sidebar-brand { background: #1d1d1f; border-radius: var(--radius-xs); }
+}
+
 html:not([data-theme="console"]) .sidebar {
   width: var(--sidebar-width);
   background: rgba(255,255,255,0.72);
@@ -572,7 +585,7 @@ html:not([data-theme="console"]) .card:has(table) {
     border-bottom: 1px solid var(--border);
     padding: 12px 12px 8px;
     display: grid;
-    grid-template-columns: 1fr auto;
+    grid-template-columns: minmax(12rem, 1fr) minmax(0, auto);
     grid-template-areas:
       "logo foot"
       "nav nav";

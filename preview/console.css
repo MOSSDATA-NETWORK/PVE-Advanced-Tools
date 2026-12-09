@@ -66,13 +66,6 @@ html[data-theme="console"] .sidebar-logo {
   gap: 8px;
 }
 
-html[data-theme="console"] .sidebar-logo svg {
-  width: 20px;
-  height: 20px;
-  color: var(--accent);
-  flex: none;
-}
-
 html[data-theme="console"] .sidebar-nav {
   display: flex;
   flex-direction: column;
@@ -767,7 +760,7 @@ html[data-theme="console"] .changelog-link:hover { text-decoration: underline; }
     border-bottom: 1px solid var(--border);
     padding: 8px 12px 12px;
     display: grid;
-    grid-template-columns: 1fr auto;
+    grid-template-columns: minmax(12rem, 1fr) minmax(0, auto);
     grid-template-areas:
       "logo foot"
       "nav nav";
