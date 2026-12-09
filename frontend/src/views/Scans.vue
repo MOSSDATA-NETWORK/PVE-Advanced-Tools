@@ -204,11 +204,11 @@ function getPageNumbers() {
                 <th>ID</th>
                 <th>主机</th>
                 <th>状态</th>
-                <th>VM 总数</th>
-                <th>GA</th>
-                <th>磁盘</th>
-                <th>命中</th>
-                <th>耗时</th>
+                <th class="numeric">VM 总数</th>
+                <th class="numeric">GA</th>
+                <th class="numeric">磁盘</th>
+                <th class="numeric">命中</th>
+                <th class="numeric">耗时</th>
                 <th>时间</th>
               </tr>
             </thead>
@@ -238,15 +238,15 @@ function getPageNumbers() {
                     <div v-if="s.error" class="scan-error" :class="{ failed: s.status === 'failed' }">{{ s.error }}</div>
                   </div>
                 </td>
-                <td data-label="VM 总数">{{ s.total_vms || '-' }}</td>
-                <td data-label="GA 检测">{{ s.ga_count || '-' }}</td>
-                <td data-label="磁盘检测">{{ s.disk_count || '-' }}</td>
-                <td data-label="命中数">
+                <td class="numeric" data-label="VM 总数">{{ s.total_vms || '-' }}</td>
+                <td class="numeric" data-label="GA 检测">{{ s.ga_count || '-' }}</td>
+                <td class="numeric" data-label="磁盘检测">{{ s.disk_count || '-' }}</td>
+                <td class="numeric" data-label="命中数">
                   <span :style="{ color: s.found_count > 0 ? 'var(--red)' : 'var(--green)', fontWeight: 600 }">
                     {{ s.found_count }}
                   </span>
                 </td>
-                <td data-label="耗时">{{ duration(s) }}</td>
+                <td class="numeric" data-label="耗时">{{ duration(s) }}</td>
                 <td data-label="时间" style="font-size: 13px; color: var(--text-secondary);">{{ formatTime(s.created_at) }}</td>
               </tr>
             </tbody>

@@ -1,0 +1,265 @@
+/* Opt-in console theme. Shared components keep their original styles by default. */
+:root[data-theme="console"] {
+  --bg: #edf2f5;
+  --surface-muted: #f5f8fa;
+  --text: #1b2a36;
+  --text-secondary: #4c6070;
+  --text-tertiary: #596e7d;
+  --accent: #195d91;
+  --accent-hover: #124a76;
+  --accent-soft: #e5eff7;
+  --green: #186749;
+  --red: #b02c3a;
+  --orange: #975207;
+  --yellow: #936306;
+  --purple: #704995;
+  --border: #d9e2e8;
+  --control-border: #83939e;
+  --shadow: 0 1px 2px rgb(27 42 54 / 4%);
+  --shadow-lg: 0 12px 36px rgb(27 42 54 / 16%);
+  --radius: 12px;
+  --font: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  --mono: ui-monospace, 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
+}
+
+:root[data-theme="console"] :is(button, input, select, textarea) { font-family: inherit; }
+:root[data-theme="console"] :is(code, pre, kbd) { font-family: var(--mono); }
+:root[data-theme="console"] :is([type="checkbox"], [type="radio"]) { accent-color: var(--accent); }
+:root[data-theme="console"] :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Navigation frame and work area */
+:root[data-theme="console"] :is(.sidebar, .mobile-header) {
+  background: var(--bg);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+:root[data-theme="console"] .sidebar { border-right: 0; }
+:root[data-theme="console"] .sidebar-logo { font-size: 17px; font-weight: 650; letter-spacing: -.025em; }
+:root[data-theme="console"] .sidebar-logo > svg { width: 26px; height: 26px; flex: none; color: var(--accent); }
+:root[data-theme="console"] .sidebar-close-btn svg { width: 18px; height: 18px; }
+:root[data-theme="console"] .nav-item svg { width: 18px; height: 18px; }
+:root[data-theme="console"] .nav-item .chevron { width: 14px; height: 14px; }
+:root[data-theme="console"] .nav-item.active { background: #d9e6ef; color: var(--accent-hover); font-weight: 650; }
+:root[data-theme="console"] .nav-children {
+  margin: 4px 0 6px 20px;
+  padding-left: 8px;
+  border-left: 1px solid var(--control-border);
+}
+:root[data-theme="console"] .nav-subitem { margin: 2px 0; padding: 6px 12px; }
+:root[data-theme="console"] .nav-subitem.active { background: var(--bg-secondary); font-weight: 600; }
+:root[data-theme="console"] .sidebar-footer { margin-top: 12px; padding: 12px 8px 0; border-top: 1px solid var(--border); }
+:root[data-theme="console"] :is(.user-pill, .mobile-user-chip) { background: var(--bg-secondary); border: 1px solid var(--border); }
+:root[data-theme="console"] .user-pill { padding: 8px 12px; }
+:root[data-theme="console"] .user-role-tag { background: var(--accent-soft); border-radius: 5px; }
+:root[data-theme="console"] .update-banner { background: var(--accent-soft); border-color: var(--border); }
+:root[data-theme="console"] .update-banner:hover { border-color: var(--accent); }
+:root[data-theme="console"] .main-content { background: var(--bg-secondary); }
+:root[data-theme="console"] .page-header { margin-bottom: 24px; padding-bottom: 20px; border-bottom: 1px solid var(--border); }
+:root[data-theme="console"] .page-title { font-size: clamp(26px, 2vw, 32px); font-weight: 650; line-height: 1.25; overflow-wrap: anywhere; }
+:root[data-theme="console"] .page-subtitle { margin-top: 6px; font-size: 14px; line-height: 1.6; }
+:root[data-theme="console"] :is(.page-actions, .toolbar-row) { gap: 8px; }
+:root[data-theme="console"] .card { min-width: 0; }
+:root[data-theme="console"] .section-note {
+  display: block;
+  margin-top: 4px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.6;
+  font-weight: 400;
+}
+
+/* Both rows share column edges, including the three-part QoS value. */
+:root[data-theme="console"] :is(.dashboard-summary, .dashboard-activity) {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 1px;
+  overflow: hidden;
+  background: var(--border);
+  border: 1px solid var(--border);
+}
+:root[data-theme="console"] .dashboard-summary { margin-bottom: 0; border-bottom: 0; border-radius: var(--radius) var(--radius) 0 0; }
+:root[data-theme="console"] .dashboard-activity { border-radius: 0 0 var(--radius) var(--radius); }
+:root[data-theme="console"] .stat-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+:root[data-theme="console"] .dashboard-summary .stat-card:first-child { background: var(--surface-muted); }
+:root[data-theme="console"] .stat-card-wide { grid-column: span 2; }
+:root[data-theme="console"] .stat-label { order: -1; margin-top: 0; }
+:root[data-theme="console"] .stat-value { font-weight: 600; letter-spacing: -.035em; overflow-wrap: anywhere; }
+:root[data-theme="console"] .stat-total { margin-left: 6px; font-size: .55em; font-weight: 500; letter-spacing: 0; }
+:root[data-theme="console"] .stat-separator { font-size: .55em; font-weight: 500; }
+:root[data-theme="console"] .todo-row { padding-block: 12px; }
+:root[data-theme="console"] .dashboard-count { background: var(--accent-soft); color: var(--accent); }
+:root[data-theme="console"] .dashboard-count::before { display: none; }
+
+/* Forms, tables, dialogs and portalled dropdowns */
+:root[data-theme="console"] .btn {
+  min-height: 40px;
+  padding: 8px 16px;
+  border: 1px solid transparent;
+  line-height: 1.35;
+  transition: background-color .15s, border-color .15s, color .15s;
+}
+:root[data-theme="console"] .btn-sm { min-height: 32px; padding: 5px 12px; }
+:root[data-theme="console"] .btn-secondary { background: var(--bg-secondary); border-color: var(--control-border); }
+:root[data-theme="console"] .btn-secondary:hover:not(:disabled) { background: var(--surface-muted); border-color: var(--text-tertiary); }
+:root[data-theme="console"] .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+:root[data-theme="console"] .btn:disabled { opacity: .55; cursor: not-allowed; }
+:root[data-theme="console"] .form-label { margin-bottom: 8px; color: var(--text); }
+:root[data-theme="console"] :is(.form-input, .apple-select-trigger) {
+  min-height: 40px;
+  padding: 8px 12px;
+  border-color: var(--control-border);
+  line-height: 1.5;
+}
+:root[data-theme="console"] select.form-input { padding-right: 36px; }
+:root[data-theme="console"] .apple-select-sm .apple-select-trigger { min-height: 32px; padding: 5px 10px; }
+:root[data-theme="console"] .form-input::placeholder { color: var(--text-tertiary); }
+:root[data-theme="console"] :is(.form-input:focus, .apple-select-trigger:focus-visible, .apple-select-open) {
+  border-color: var(--accent);
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  box-shadow: none;
+}
+:root[data-theme="console"] .apple-select-menu {
+  padding: 4px;
+  background: var(--bg-secondary);
+  border-color: var(--control-border);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+:root[data-theme="console"] .apple-select-option { min-height: 36px; padding: 6px 10px; }
+:root[data-theme="console"] .apple-select-option-active { background: var(--accent-soft); }
+:root[data-theme="console"] .apple-select-option-label { white-space: normal; overflow-wrap: anywhere; line-height: 1.45; }
+:root[data-theme="console"] .apple-select-option-desc { font-size: 12px; line-height: 1.5; }
+:root[data-theme="console"] .badge { gap: 5px; padding: 3px 8px; border-radius: 6px; letter-spacing: normal; line-height: 1.5; }
+:root[data-theme="console"] .badge::before { width: 5px; height: 5px; flex: none; }
+:root[data-theme="console"] th { background: var(--surface-muted); letter-spacing: normal; text-transform: none; }
+:root[data-theme="console"] .numeric { text-align: right; }
+:root[data-theme="console"] .host-name { color: var(--accent); overflow-wrap: anywhere; }
+:root[data-theme="console"] .host-name:hover { text-decoration: underline; }
+:root[data-theme="console"] .tab-bar { gap: 4px; margin-bottom: 20px; padding: 2px 2px 0; border-bottom: 1px solid var(--border); }
+:root[data-theme="console"] :is(.tab-bar .btn, .ai-tabs .ai-tab) {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 6px 6px 0 0;
+  background: transparent;
+  color: var(--text-secondary);
+  box-shadow: none;
+}
+:root[data-theme="console"] :is(.tab-bar .btn-primary, .ai-tabs .ai-tab.active) { border-bottom-color: var(--accent); color: var(--accent); }
+:root[data-theme="console"] .tab-bar .btn:hover:not(:disabled) { background: var(--surface-muted); color: var(--accent); }
+:root[data-theme="console"] .page-btn.active { background: var(--accent-soft); color: var(--accent); }
+:root[data-theme="console"] .empty-state { padding: 40px 20px; }
+:root[data-theme="console"] .empty-state p { font-size: 14px; line-height: 1.6; }
+:root[data-theme="console"] .modal-overlay { background: rgb(18 37 52 / 36%); }
+:root[data-theme="console"] .modal-footer { flex-wrap: wrap; gap: 8px; }
+
+/* Account routes and settings */
+:root[data-theme="console"] :is(.login-card, .setup-card, .invite-card) {
+  max-width: 440px;
+  padding: 32px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: none;
+}
+:root[data-theme="console"] :is(.login-logo, .setup-logo, .invite-logo) { margin-bottom: 12px; line-height: 0; }
+:root[data-theme="console"] :is(.login-subtitle, .setup-subtitle, .invite-subtitle) { margin-bottom: 24px; }
+:root[data-theme="console"] :is(.login-card, .setup-card, .invite-card) .form-group { margin-bottom: 16px; }
+:root[data-theme="console"] :is(.login-card, .setup-card, .invite-card) :is(.form-input, .btn) { min-height: 44px; }
+:root[data-theme="console"] .settings-grid { gap: 0; }
+:root[data-theme="console"] .settings-item { gap: 12px; padding: 14px 8px; border: 0; border-top: 1px solid var(--border); border-radius: 0; }
+:root[data-theme="console"] .settings-item:hover { background: var(--surface-muted); }
+:root[data-theme="console"] .settings-item-icon {
+  --settings-icon-bg: transparent;
+  --settings-icon-ink: var(--text-secondary);
+  width: 24px;
+  height: 24px;
+}
+:root[data-theme="console"] .settings-item-danger .settings-item-icon { --settings-icon-ink: var(--red); }
+:root[data-theme="console"] .settings-item-desc { margin-top: 4px; font-size: 13px; }
+:root[data-theme="console"] .card-header > h3 { font-size: 16px; font-weight: 650; }
+:root[data-theme="console"] .settings-grid .settings-item-danger { border-color: var(--border); }
+
+/* Assistant workspace */
+:root[data-theme="console"] .ai-tabs { padding: 2px 2px 0; border-radius: 0; border-bottom: 1px solid var(--border); background: transparent; }
+:root[data-theme="console"] .ai-tab { min-height: 36px; }
+:root[data-theme="console"] .ai-page .card { padding: 24px; }
+:root[data-theme="console"] :is(.ai-session-pane, .ai-chat-main) { border-radius: var(--radius); box-shadow: var(--shadow); }
+:root[data-theme="console"] .ai-context-bar { background: var(--surface-muted); }
+:root[data-theme="console"] .ai-quick-card { padding: 16px; border-radius: var(--radius-sm); background: var(--surface-muted); }
+:root[data-theme="console"] .ai-quick-card:hover { background: var(--accent-soft); box-shadow: none; transform: none; }
+:root[data-theme="console"] :is(.ai-page .input, .ai-mini-select, .ai-mini-input, .ai-composer textarea) { border-color: var(--control-border); }
+:root[data-theme="console"] :is(.ai-page .input, .ai-mini-select, .ai-mini-input, .ai-composer textarea):focus {
+  border-color: var(--accent);
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  box-shadow: none;
+}
+
+@media (min-width: 769px) {
+  :root[data-theme="console"] .sidebar { padding: 24px 12px 16px; }
+  :root[data-theme="console"] .sidebar-logo { padding: 4px 8px 24px; }
+  :root[data-theme="console"] .nav-item { min-height: 38px; padding: 8px 12px; }
+  :root[data-theme="console"] .main-content {
+    margin: 8px 8px 8px var(--sidebar-width);
+    min-height: calc(100vh - 16px);
+    padding: clamp(24px, 2.5vw, 40px);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+  }
+  :root[data-theme="console"] th { padding: 10px 12px; }
+  :root[data-theme="console"] td { padding: 12px; }
+}
+
+@media (max-width: 1100px) {
+  :root[data-theme="console"] :is(.dashboard-summary, .dashboard-activity) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (min-width: 769px) and (max-width: 1100px) {
+  :root[data-theme="console"] { --sidebar-width: 224px; }
+  :root[data-theme="console"] .sidebar-logo { padding-inline: 4px; font-size: 15px; }
+  :root[data-theme="console"] .sidebar-logo > svg { width: 22px; height: 22px; }
+  :root[data-theme="console"] .ai-chat-shell { grid-template-columns: minmax(144px, 24%) minmax(0, 1fr); }
+}
+
+@media (max-width: 768px) {
+  :root[data-theme="console"] .main-content {
+    padding-inline: max(16px, env(safe-area-inset-left, 0px)) max(16px, env(safe-area-inset-right, 0px));
+  }
+  :root[data-theme="console"] .page-header { margin-bottom: 16px; padding-bottom: 16px; }
+  :root[data-theme="console"] .page-title { font-size: 22px; }
+  :root[data-theme="console"] .page-subtitle { font-size: 13.5px; }
+  :root[data-theme="console"] .stat-card { padding: 16px; }
+  :root[data-theme="console"] .nav-subitem { padding: 8px 12px; }
+  :root[data-theme="console"] :is(.form-input, .btn, .apple-select-trigger, .apple-select-option) { min-height: 44px; }
+  :root[data-theme="console"] .btn-sm { min-height: 34px; padding: 6px 12px; }
+  :root[data-theme="console"] .apple-select-sm .apple-select-trigger { min-height: 36px; }
+  :root[data-theme="console"] textarea.form-input { min-height: 88px; }
+  :root[data-theme="console"] table.m-card-table tr { border-radius: var(--radius); box-shadow: var(--shadow); }
+  :root[data-theme="console"] .card:not(.card-list-shell) table.m-card-table tr { background: var(--surface-muted); box-shadow: none; }
+  :root[data-theme="console"] :is(.login-card, .setup-card, .invite-card) { padding: 24px 16px; }
+  :root[data-theme="console"] :is(.login-title, .setup-title, .invite-title) { font-size: 21px; }
+  :root[data-theme="console"] .ai-page .card { padding: 16px; }
+  :root[data-theme="console"] :is(.ai-page, .ai-section-stack) { padding-bottom: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root[data-theme="console"] *,
+  :root[data-theme="console"] *::before,
+  :root[data-theme="console"] *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}

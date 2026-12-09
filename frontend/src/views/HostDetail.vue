@@ -106,7 +106,7 @@ const jobStatusLabel: Record<string, string> = {
         style="text-decoration: none;"
         :to="{ path: '/ai', query: { tab: 'chat', host_id: String(hostId), title: `AI 诊断：${host.name}`, prompt: `请对宿主机「${host.name}」执行全面只读体检，检查负载、IO PSI、LVM-thin、PVE 核心服务与近期告警/任务，给出诊断结论。` } }"
       >
-        ✨ AI 诊断
+        AI 诊断
       </router-link>
     </div>
 

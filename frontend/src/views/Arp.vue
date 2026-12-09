@@ -257,7 +257,7 @@ async function loadStats() {
 
     <!-- 效果统计 -->
     <div class="card" v-if="tab === 'stats'" id="stats" style="margin-top: 16px;">
-      <h3 style="margin: 0 0 12px; font-size: 16px;">效果统计（广播包丢弃计数，节点最近一次应用以来）</h3>
+      <h3 style="margin: 0 0 12px; font-size: 16px;">效果统计<span class="section-note">（广播包丢弃计数，节点最近一次应用以来）</span></h3>
       <div class="toolbar-row" style="margin-bottom: 12px;">
         <AppleSelect
           v-model="statsHost"

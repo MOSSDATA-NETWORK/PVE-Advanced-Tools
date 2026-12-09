@@ -112,7 +112,7 @@ function changePage(p: number) {
     <!-- 巡检设置 -->
 
     <div class="card" v-if="tab === 'inspect'" id="inspect" style="margin-bottom: 16px;">
-      <h3 style="margin: 0 0 12px; font-size: 16px;">定时巡检（检测组件存活 + 资源水位）</h3>
+      <h3 style="margin: 0 0 12px; font-size: 16px;">定时巡检<span class="section-note">（检测组件存活 + 资源水位）</span></h3>
       <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
         <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 14px;">
           <input type="checkbox" v-model="inspectEnabled" /> 启用定时巡检

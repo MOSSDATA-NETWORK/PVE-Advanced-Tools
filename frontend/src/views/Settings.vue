@@ -8,6 +8,12 @@ import { generateQrDataUrl } from '../qr'
 import { formatTime } from '../time'
 import { hasMinRole, clearCurrentUser } from '../auth'
 import AppleSelect from '../components/AppleSelect.vue'
+import { currentTheme, setTheme } from '../theme'
+
+const themeOptions = [
+  { value: 'original', label: '经典（默认）' },
+  { value: 'console', label: '控制台' },
+]
 
 const notifyLevelOptions = [
   { value: 'all', label: '全部通知' },
@@ -412,7 +418,7 @@ async function deletePasskey() {
       </div>
       <div class="settings-grid">
         <div class="settings-item" @click="openChangePassword">
-          <div class="settings-item-icon" style="background: rgba(0,122,255,0.1); color: var(--accent);">
+          <div class="settings-item-icon" style="background: var(--settings-icon-bg, rgba(0,122,255,0.1)); color: var(--settings-icon-ink, var(--accent));">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0110 0v4"/></svg>
           </div>
           <div>
@@ -423,7 +429,7 @@ async function deletePasskey() {
         </div>
 
         <div class="settings-item" @click="openResetTotp">
-          <div class="settings-item-icon" style="background: rgba(175,82,222,0.1); color: var(--purple);">
+          <div class="settings-item-icon" style="background: var(--settings-icon-bg, rgba(175,82,222,0.1)); color: var(--settings-icon-ink, var(--purple));">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
           </div>
           <div>
@@ -434,7 +440,7 @@ async function deletePasskey() {
         </div>
 
         <div v-if="passkeySupported" class="settings-item" @click="passkeyRegistered ? deletePasskey() : registerPasskeyAction()">
-          <div class="settings-item-icon" style="background: rgba(52,199,89,0.1); color: var(--green);">
+          <div class="settings-item-icon" style="background: var(--settings-icon-bg, rgba(52,199,89,0.1)); color: var(--settings-icon-ink, var(--green));">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20"><path d="M15 3h4a2 2 0 012 2v14a2 2 0 01-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>
           </div>
           <div style="flex: 1;">
@@ -446,7 +452,7 @@ async function deletePasskey() {
           <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16" style="color:var(--text-tertiary)"><polyline points="9 18 15 12 9 6"/></svg>
         </div>
         <div v-else class="settings-item" style="opacity:0.5;cursor:default;">
-          <div class="settings-item-icon" style="background: rgba(52,199,89,0.1); color: var(--green);">
+          <div class="settings-item-icon" style="background: var(--settings-icon-bg, rgba(52,199,89,0.1)); color: var(--settings-icon-ink, var(--green));">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20"><path d="M15 3h4a2 2 0 012 2v14a2 2 0 01-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>
           </div>
           <div>
@@ -455,8 +461,8 @@ async function deletePasskey() {
           </div>
         </div>
 
-        <div class="settings-item" @click="logout" style="border: 1px solid rgba(255,59,48,0.2);">
-          <div class="settings-item-icon" style="background: rgba(255,59,48,0.1); color: var(--red);">
+        <div class="settings-item settings-item-danger" @click="logout">
+          <div class="settings-item-icon" style="background: var(--settings-icon-bg, rgba(255,59,48,0.1)); color: var(--settings-icon-ink, var(--red));">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20"><path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
           </div>
           <div>
@@ -465,6 +471,15 @@ async function deletePasskey() {
           </div>
         </div>
       </div>
+    </div>
+
+    <div v-if="tab === 'account'" class="card appearance-setting" style="margin-bottom: 16px;">
+      <div>
+        <label class="settings-item-title" for="ui-theme">界面主题</label>
+        <p class="settings-item-desc">仅影响当前浏览器的显示。</p>
+      </div>
+      <AppleSelect id="ui-theme" :model-value="currentTheme" :options="themeOptions"
+        @update:model-value="setTheme" />
     </div>
 
     <!-- Version Card -->
@@ -736,6 +751,18 @@ async function deletePasskey() {
 </template>
 
 <style scoped>
+.appearance-setting {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 16px;
+}
+.appearance-setting .apple-select-wrap { width: 168px; max-width: 100%; }
+@media (max-width: 420px) {
+  .appearance-setting .apple-select-wrap { width: 100%; }
+}
+
 .changelog-entry { padding: 16px 0; border-bottom: 1px solid var(--border); }
 .changelog-entry:last-child { border-bottom: none; }
 .changelog-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
@@ -771,6 +798,7 @@ async function deletePasskey() {
   transition: background 0.15s;
   border: 1px solid var(--border);
 }
+.settings-item-danger { border: 1px solid rgba(255,59,48,0.2); }
 .settings-item:hover { background: rgba(0,0,0,0.03); }
 .settings-item-icon {
   width: 40px;

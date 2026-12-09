@@ -471,7 +471,7 @@ function getPageNumbers() {
             :to="{ path: '/ai', query: { tab: 'chat', host_id: String(detailRow.host_id), vmid: String(detailRow.vmid), title: `排查可疑 VM ${detailRow.vmid}`, prompt: `滥用检测发现 VM ${detailRow.vmid} 状态为「${statusLabel(detailRow.status)}」，请从宿主机侧只读核查该 VM 的配置、磁盘 IO 与网络情况，并给出处置建议。` } }"
             @click="closeDetail"
           >
-            ✨ AI 诊断此 VM
+            AI 诊断此 VM
           </router-link>
           <button class="btn btn-secondary" @click="closeDetail">关闭</button>
         </div>

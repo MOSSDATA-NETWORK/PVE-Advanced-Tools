@@ -144,7 +144,7 @@ const purposeLabel: Record<string, string> = { snapshot: '快照', report: '上�
 
     <!-- 节点状态 -->
     <div v-if="tab === 'nodes'" class="card">
-      <h3 style="margin-bottom: 12px; font-size: 16px;">节点状态（快照拉取推断，非 vmqos 主动心跳）</h3>
+      <h3 style="margin-bottom: 12px; font-size: 16px;">节点状态<span class="section-note">（快照拉取推断，非 vmqos 主动心跳）</span></h3>
       <div class="table-container m-card-wrap">
         <table class="m-card-table">
           <thead><tr><th>节点</th><th>地址</th><th>状态</th><th>档位模板</th><th>最近快照</th><th>最近事件</th><th>操作</th></tr></thead>
@@ -182,7 +182,7 @@ const purposeLabel: Record<string, string> = { snapshot: '快照', report: '上�
 
     <!-- 带宽策略 -->
     <div v-if="tab === 'policies'" class="card">
-      <h3 style="margin-bottom: 12px; font-size: 16px;">VM 带宽策略（initial_mbps 为基础速率，0 = 保留记录但跳过限速；国内/国际为双数据来源，国内优先合并）</h3>
+      <h3 style="margin-bottom: 12px; font-size: 16px;">VM 带宽策略<span class="section-note">（initial_mbps 为基础速率，0 = 保留记录但跳过限速；国内/国际为双数据来源，国内优先合并）</span></h3>
       <div class="toolbar-row" style="margin-bottom: 12px;">
         <AppleSelect
           v-model="newPolicy.host_id"
@@ -225,7 +225,7 @@ const purposeLabel: Record<string, string> = { snapshot: '快照', report: '上�
 
     <!-- 档位模板 -->
     <div v-if="tab === 'templates'" class="card">
-      <h3 style="margin-bottom: 8px; font-size: 16px;">阶梯档位模板（节点级生效：vmqos 档位配置为节点全局，切换模板后需「下发配置」）</h3>
+      <h3 style="margin-bottom: 8px; font-size: 16px;">阶梯档位模板<span class="section-note">（节点级生效：vmqos 档位配置为节点全局，切换模板后需「下发配置」）</span></h3>
       <p style="color: #888; font-size: 13px; margin-bottom: 12px;">使用率持续超阈值 → 升档压缩速率；limits 为各档位相对基础速率的比例。</p>
       <button class="btn btn-primary" style="margin-bottom: 12px;" @click="showTemplateForm = !showTemplateForm">新建模板</button>
       <div v-if="showTemplateForm" style="margin-bottom: 12px;">
@@ -252,7 +252,7 @@ const purposeLabel: Record<string, string> = { snapshot: '快照', report: '上�
 
     <!-- 限速事件流 -->
     <div v-if="tab === 'events'" class="card">
-      <h3 style="margin-bottom: 12px; font-size: 16px;">限速事件流（vmqos 上报；同内容 2 分钟内去重）</h3>
+      <h3 style="margin-bottom: 12px; font-size: 16px;">限速事件流<span class="section-note">（vmqos 上报；同内容 2 分钟内去重）</span></h3>
       <div class="toolbar-row" style="margin-bottom: 12px;">
         <AppleSelect
           v-model="eventFilter.host_id"
@@ -282,7 +282,7 @@ const purposeLabel: Record<string, string> = { snapshot: '快照', report: '上�
 
     <!-- 快照 API 接入 -->
     <div v-if="tab === 'access'" class="card">
-      <h3 style="margin-bottom: 8px; font-size: 16px;">快照 API 接入（vmqos 节点凭据签发与轮换）</h3>
+      <h3 style="margin-bottom: 8px; font-size: 16px;">快照 API 接入<span class="section-note">（vmqos 节点凭据签发与轮换）</span></h3>
       <p style="color: #888; font-size: 13px; margin-bottom: 12px; word-break: break-word;">
         节点 vmqos 配置中的接入地址：<code>平台地址/api/v1/vmqos/snapshot</code>（快照）、<code>平台地址/api/v1/vmqos/qos</code>（上报）。
         轮换采用重叠期：新 token 签发后旧 token 仍可用，「下发配置」成功后旧 token 自动撤销。

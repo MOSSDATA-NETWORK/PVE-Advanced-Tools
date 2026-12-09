@@ -42,9 +42,9 @@ function shortErr(e: string | null | undefined) {
 
     <template v-else>
       <!-- 集群概览 -->
-      <div class="card-grid" style="margin-bottom: 16px;">
+      <div class="card-grid dashboard-summary">
         <div class="stat-card">
-          <div class="stat-value">{{ d.online_hosts }}<span style="font-size: 16px; color: var(--text-tertiary);">/{{ d.total_hosts }}</span></div>
+          <div class="stat-value">{{ d.online_hosts }}<span class="stat-total">/{{ d.total_hosts }}</span></div>
           <div class="stat-label">在线主机 / 总数</div>
         </div>
         <div class="stat-card">
@@ -61,7 +61,7 @@ function shortErr(e: string | null | undefined) {
         </div>
       </div>
 
-      <div class="card-grid" style="margin-bottom: 24px;">
+      <div class="card-grid dashboard-activity">
         <div class="stat-card">
           <div class="stat-value">{{ d.running_jobs }}</div>
           <div class="stat-label">进行中任务</div>
@@ -72,8 +72,8 @@ function shortErr(e: string | null | undefined) {
         </div>
         <div class="stat-card stat-card-wide">
           <div class="stat-value">
-            <span style="color: var(--green)">{{ d.qos.fresh }}</span><span style="color: var(--text-tertiary);"> / </span>
-            <span style="color: var(--orange, #d97706)">{{ d.qos.degraded }}</span><span style="color: var(--text-tertiary);"> / </span>
+            <span style="color: var(--green)">{{ d.qos.fresh }}</span><span class="stat-separator" style="color: var(--text-tertiary);"> / </span>
+            <span style="color: var(--orange, #d97706)">{{ d.qos.degraded }}</span><span class="stat-separator" style="color: var(--text-tertiary);"> / </span>
             <span style="color: var(--red)">{{ d.qos.stale }}</span>
           </div>
           <div class="stat-label">QoS 节点 正常/降级/停滞</div>
@@ -84,11 +84,11 @@ function shortErr(e: string | null | undefined) {
       <div class="card">
         <h3 style="font-size: 16px; font-weight: 600; margin-bottom: 16px;">
           待办事项
-          <span v-if="todoCount() > 0" class="badge badge-detected" style="margin-left: 8px;">{{ todoCount() }}</span>
+          <span v-if="todoCount() > 0" class="badge badge-detected dashboard-count" style="margin-left: 8px;">{{ todoCount() }}</span>
         </h3>
 
         <div v-if="todoCount() === 0" class="empty-state" style="padding: 30px;">
-          <p>一切正常，没有待办 🎉</p>
+          <p>一切正常，没有待办</p>
         </div>
 
         <div v-else>
@@ -128,6 +128,9 @@ function shortErr(e: string | null | undefined) {
 </template>
 
 <style scoped>
+.dashboard-summary { margin-bottom: 16px; }
+.dashboard-activity { margin-bottom: 24px; }
+.stat-total { font-size: 16px; color: var(--text-tertiary); }
 .todo-row {
   display: flex;
   align-items: center;

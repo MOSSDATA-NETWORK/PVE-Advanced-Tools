@@ -449,7 +449,7 @@ async function commitOrder(next: any[]) {
                 </span>
               </td>
               <td class="m-card-title" style="font-weight: 600;">
-                <router-link :to="'/hosts/' + h.id" style="color: inherit; text-decoration: none; min-width: 0; overflow: hidden; text-overflow: ellipsis;">{{ h.name }}</router-link>
+                <router-link :to="'/hosts/' + h.id" class="host-name">{{ h.name }}</router-link>
                 <div style="display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0;">
                   <span :class="['badge', `badge-${h.status}`]" class="m-only-badge">{{ h.status }}</span>
                   <div v-if="hosts.length > 1" class="mobile-sort-btns">
@@ -621,6 +621,14 @@ async function commitOrder(next: any[]) {
 </template>
 
 <style scoped>
+.host-name {
+  color: inherit;
+  text-decoration: none;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .key-dropzone {
   border: 2px dashed var(--border);
   border-radius: 12px;

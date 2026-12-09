@@ -225,7 +225,7 @@ async function fetchLogs() {
     <!-- 页签 -->
     <!-- 管控总览 -->
     <div class="card card-list-shell" v-if="tab === 'overview'" id="overview" style="margin-bottom: 16px;">
-      <h3 style="margin: 0 0 12px; font-size: 16px;">管控总览（各节点组件状态）</h3>
+      <h3 style="margin: 0 0 12px; font-size: 16px;">管控总览<span class="section-note">（各节点组件状态）</span></h3>
       <div class="table-container m-card-wrap">
         <table class="m-card-table">
           <thead><tr><th>节点</th><th>组件状态</th><th>明细</th><th style="text-align: right;">操作</th></tr></thead>
@@ -263,7 +263,7 @@ async function fetchLogs() {
 
     <!-- 拦截日志 -->
     <div class="card" v-if="tab === 'logs'" id="logs" style="margin-bottom: 16px;">
-      <h3 style="margin: 0 0 12px; font-size: 16px;">拦截日志（近 2 小时内核日志）</h3>
+      <h3 style="margin: 0 0 12px; font-size: 16px;">拦截日志<span class="section-note">（近 2 小时内核日志）</span></h3>
       <div class="toolbar-row" style="margin-bottom: 12px;">
         <AppleSelect
           v-model="logHost"
@@ -279,7 +279,7 @@ async function fetchLogs() {
     <template v-else>
       <!-- 生效范围 -->
       <div class="card card-list-shell" v-if="tab === 'scope'" id="scope" style="margin-bottom: 16px;">
-        <h3 style="margin: 0 0 12px; font-size: 16px;">生效范围（按宿主机）</h3>
+        <h3 style="margin: 0 0 12px; font-size: 16px;">生效范围<span class="section-note">（按宿主机）</span></h3>
         <div class="table-container m-card-wrap">
           <table class="m-card-table">
             <thead><tr><th>主机</th><th>组件状态</th><th>明细</th><th>纳入管控</th><th style="text-align: right;">操作</th></tr></thead>
@@ -390,7 +390,7 @@ async function fetchLogs() {
 
       <!-- VM 白名单 -->
       <div class="card" v-if="tab === 'scope'" id="whitelist">
-        <h3 style="margin: 0 0 12px; font-size: 16px;">VM 白名单豁免（按 VMID，guest 无法伪造）</h3>
+        <h3 style="margin: 0 0 12px; font-size: 16px;">VM 白名单豁免<span class="section-note">（按 VMID，guest 无法伪造）</span></h3>
         <div class="table-container m-card-wrap">
           <table class="m-card-table">
             <thead><tr><th>主机</th><th>VMID</th><th>备注</th><th>操作</th></tr></thead>

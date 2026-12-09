@@ -166,7 +166,7 @@ function kindLabel(kind: string) {
               <th>ID</th>
               <th>主机</th>
               <th>类型</th>
-              <th>序号</th>
+              <th class="numeric">序号</th>
               <th>状态</th>
               <th>失败策略</th>
               <th>创建者</th>
@@ -187,7 +187,7 @@ function kindLabel(kind: string) {
                   <code v-if="kindLabel(j.kind) !== j.kind" style="font-size: 11px; color: var(--text-tertiary);">{{ j.kind }}</code>
                 </div>
               </td>
-              <td data-label="序号">{{ j.seq }}</td>
+              <td class="numeric" data-label="序号">{{ j.seq }}</td>
               <td class="m-card-hide" data-label="状态"><span :class="['badge', statusBadge(j.status)]">{{ statusLabel(j.status) }}</span></td>
               <td data-label="失败策略" style="font-size: 12px;">{{ policyLabel(j.failure_policy) }}</td>
               <td data-label="创建者" style="font-size: 13px;">{{ j.created_by || '-' }}</td>
@@ -236,7 +236,7 @@ function kindLabel(kind: string) {
             :to="{ path: '/ai', query: { tab: 'chat', host_id: String(detail.job.host_id), title: `分析任务 #${detail.job.id}`, prompt: `请结合宿主机上下文和日志，帮我分析任务 #${detail.job.id}（${detail.job.kind}，状态 ${detail.job.status}）的报错原因并给出安全处理建议：${(detail.job.error || '').slice(0, 300)}` } }"
             @click="detail = null"
           >
-            ✨ AI 分析原因
+            AI 分析原因
           </router-link>
           <button class="btn btn-secondary" @click="detail = null">关闭</button>
         </div>

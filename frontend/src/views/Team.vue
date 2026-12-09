@@ -193,7 +193,7 @@ function inviteStatusClass(st: string) {
 
     <!-- 邀请成员 -->
     <div class="card" style="margin-bottom: 16px;">
-      <h3 style="margin: 0 0 12px; font-size: 16px;">邀请新成员（一次性链接）</h3>
+      <h3 style="margin: 0 0 12px; font-size: 16px;">邀请新成员<span class="section-note">（一次性链接）</span></h3>
       <div class="toolbar-row">
         <AppleSelect
           v-model="inviteForm.role"
@@ -236,7 +236,7 @@ function inviteStatusClass(st: string) {
 
     <!-- 成员列表 -->
     <div class="card card-list-shell" style="margin-bottom: 16px;">
-      <h3 style="margin: 0 0 12px; font-size: 16px;">团队成员（{{ users.length }}）</h3>
+      <h3 style="margin: 0 0 12px; font-size: 16px;">团队成员<span class="section-note">（{{ users.length }}）</span></h3>
       <div v-if="loading" style="text-align: center; padding: 32px;"><div class="spinner" style="margin: 0 auto;"></div></div>
       <div v-else class="table-container m-card-wrap">
         <table class="m-card-table">
@@ -246,7 +246,7 @@ function inviteStatusClass(st: string) {
               <th>角色</th>
               <th>二次验证</th>
               <th>状态</th>
-              <th>活跃会话</th>
+              <th class="numeric">活跃会话</th>
               <th>加入时间</th>
               <th style="text-align: right;">操作</th>
             </tr>
@@ -280,7 +280,7 @@ function inviteStatusClass(st: string) {
                   {{ u.enabled ? '正常' : '已停用' }}
                 </span>
               </td>
-              <td data-label="活跃会话" style="font-size: 13px; color: var(--text-secondary);">{{ u.active_sessions }}</td>
+              <td class="numeric" data-label="活跃会话" style="font-size: 13px; color: var(--text-secondary);">{{ u.active_sessions }}</td>
               <td data-label="加入时间" style="font-size: 13px; color: var(--text-secondary); white-space: nowrap;">{{ formatTime(u.created_at) }}</td>
               <td class="m-card-actions" style="text-align: right;">
                 <div v-if="u.manageable" style="display: inline-flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end;">

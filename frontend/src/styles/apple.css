@@ -71,13 +71,14 @@ button, a, .nav-item, .nav-subitem, .settings-item {
 }
 
 .sidebar-logo {
-  font-size: 20px;
+  font-size: 18px;
   font-weight: 700;
-  padding: 0 12px 24px;
+  letter-spacing: -.02em;
+  padding: 0 8px 24px;
   color: var(--text);
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
 }
 
 .sidebar-logo svg {
@@ -176,6 +177,7 @@ button, a, .nav-item, .nav-subitem, .settings-item {
 }
 
 .stat-value {
+  font-variant-numeric: tabular-nums;
   font-size: 36px;
   font-weight: 700;
   color: var(--text);
@@ -305,6 +307,7 @@ button, a, .nav-item, .nav-subitem, .settings-item {
 }
 
 table {
+  font-variant-numeric: tabular-nums;
   width: 100%;
   border-collapse: separate;
   border-spacing: 0;
@@ -457,6 +460,10 @@ select.form-input {
 .empty-state p {
   font-size: 15px;
   margin-bottom: 20px;
+}
+
+.empty-state p:last-child {
+  margin-bottom: 0;
 }
 
 /* Loading */
@@ -949,7 +956,7 @@ select.form-input {
     display: flex !important;
     flex-wrap: wrap;
     justify-content: flex-start !important;
-    gap: 7px !important;
+    gap: 8px !important;
     width: 100%;
   }
 
