@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { appConfirm } from '../dialog'
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { teamApi } from '../api'
 import { currentUser, hasMinRole } from '../auth'
@@ -109,7 +110,7 @@ async function copyInviteUrl() {
 }
 
 async function revokeInvite(id: number) {
-  if (!confirm('确定撤销这条未使用的邀请链接？')) return
+  if (!(await appConfirm('确定撤销这条未使用的邀请链接？'))) return
   const res = await teamApi.revokeInvite(id)
   showNotice(res.ok, res.ok ? '邀请链接已撤销' : (res.error || '撤销失败'))
   if (res.ok) loadAll()
@@ -124,21 +125,21 @@ async function changeRole(u: any, newRole: string) {
 
 async function toggleEnabled(u: any) {
   const next = !u.enabled
-  if (!next && !confirm(`确定停用成员「${u.username}」？停用后将立即强制下线。`)) return
+  if (!next && !(await appConfirm(`确定停用成员「${u.username}」？停用后将立即强制下线。`))) return
   const res = await teamApi.setEnabled(u.id, next)
   showNotice(res.ok, res.message || res.error || '操作完成')
   if (res.ok) loadAll()
 }
 
 async function resetMfa(u: any) {
-  if (!confirm(`确定重置「${u.username}」的 TOTP 和 Passkey？该成员会被强制下线，下次登录需重新绑定二次验证。`)) return
+  if (!(await appConfirm(`确定重置「${u.username}」的 TOTP 和 Passkey？该成员会被强制下线，下次登录需重新绑定二次验证。`))) return
   const res = await teamApi.resetMfa(u.id)
   showNotice(res.ok, res.message || res.error || '重置完成')
   if (res.ok) loadAll()
 }
 
 async function removeUser(u: any) {
-  if (!confirm(`确定永久删除成员「${u.username}」？历史审计记录将保留。`)) return
+  if (!(await appConfirm(`确定永久删除成员「${u.username}」？历史审计记录将保留。`))) return
   const res = await teamApi.deleteUser(u.id)
   showNotice(res.ok, res.message || res.error || '已删除')
   if (res.ok) loadAll()

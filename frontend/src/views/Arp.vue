@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { appConfirm } from '../dialog'
 import LoadError from '../components/LoadError.vue'
 import { ref, onMounted, computed, watch } from 'vue'
 import { useRoute } from 'vue-router'
@@ -70,7 +71,7 @@ async function setMode(hostId: number, mode: string) {
 }
 
 async function uninstall(hostId: number) {
-  if (!confirm('确定停用该主机的 ARP 降噪？VM 网络不受影响（fail-open）。')) return
+  if (!(await appConfirm('确定停用该主机的 ARP 降噪？VM 网络不受影响（fail-open）。'))) return
   const res = await arpApi.uninstall(hostId)
   showNotice(res.ok, res.ok ? `卸载任务已下发（#${res.job_id}）` : res.error)
   loadAll()
@@ -322,7 +323,7 @@ async function loadStats() {
     </div>
 
     <!-- 白名单与映射管理弹窗 -->
-    <div v-if="detailHost" class="modal-overlay" @click.self="detailHost = null">
+    <div v-if="detailHost" class="modal-overlay">
       <div class="modal" style="max-width: 640px;">
         <div class="modal-header">{{ hostMap[detailHost] }} · 白名单与映射</div>
         <div class="modal-body">

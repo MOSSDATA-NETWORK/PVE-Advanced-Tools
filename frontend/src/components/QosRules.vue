@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { appConfirm } from '../dialog'
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppleSelect from './AppleSelect.vue'
@@ -303,7 +304,7 @@ async function restore() {
   if (!mounted || !props.canControl || saving.value || current?.kind !== 'node' || current.source !== 'node') return
   const host = current.host
   const endpoint = current.endpoint
-  if (!window.confirm(`删除 ${host.name} 的自定义规则，让该节点恢复使用全局规则？`)) return
+  if (!(await appConfirm(`删除 ${host.name} 的自定义规则，让该节点恢复使用全局规则？`))) return
   const ticket = loadGen
   if (!writeCurrent(ticket) || view.value?.kind !== 'node' || view.value.host.host_id !== host.host_id) return
   confirmed.value = ''

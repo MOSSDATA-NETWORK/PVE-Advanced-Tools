@@ -35,6 +35,19 @@ pub async fn get_settings(
     }))
 }
 
+/// 思考强度：空 = 自动；其余为 Claude 的 effort 档位
+fn normalize_effort(v: &str) -> Option<&'static str> {
+    match v.trim() {
+        "" | "auto" => Some(""),
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" => Some("max"),
+        _ => None,
+    }
+}
+
 #[derive(Deserialize)]
 pub struct UpdateSettingsReq {
     pub byok_policy: String,
@@ -49,6 +62,8 @@ pub struct UpdateSettingsReq {
     pub max_steps_per_turn: i64,
     pub max_ssh_per_session: i64,
     pub session_retention_days: i64,
+    #[serde(default)]
+    pub default_model_key: String,
 }
 
 fn default_approval_mode() -> String {
@@ -78,7 +93,7 @@ pub async fn put_settings(
         "UPDATE ai_settings SET byok_policy = ?, default_ip_mode = ?, default_approval_mode = ?, \
          allow_auto_approve = ?, tenant_tools_local_only = ?, \
          operator_can_approve = ?, default_daily_token_limit = ?, max_steps_per_turn = ?, \
-         max_ssh_per_session = ?, session_retention_days = ?, updated_at = CURRENT_TIMESTAMP WHERE id = 1"
+         max_ssh_per_session = ?, session_retention_days = ?, default_model_key = ?, updated_at = CURRENT_TIMESTAMP WHERE id = 1"
     )
     .bind(&body.byok_policy)
     .bind(&body.default_ip_mode)
@@ -90,6 +105,7 @@ pub async fn put_settings(
     .bind(body.max_steps_per_turn.clamp(1, 30))
     .bind(body.max_ssh_per_session.clamp(5, 300))
     .bind(body.session_retention_days.max(0))
+    .bind(body.default_model_key.trim())
     .execute(&state.db)
     .await;
 
@@ -673,6 +689,7 @@ pub async fn test_provider(
             supports_vision: body.supports_vision.unwrap_or(false),
             supports_tools: true,
             max_context_tokens: 128000,
+            effort: None,
         }
     };
 
@@ -787,6 +804,7 @@ pub async fn fetch_provider_models(
             supports_vision: false,
             supports_tools: true,
             max_context_tokens: 128000,
+            effort: None,
         }
     };
 
@@ -1034,6 +1052,7 @@ struct SessionListRow {
     bound_vmid: Option<String>,
     ip_mode: String,
     approval_mode: String,
+    thinking_effort: String,
     status: String,
     total_input_tokens: i64,
     total_output_tokens: i64,
@@ -1048,11 +1067,11 @@ pub async fn list_sessions(
     Query(q): Query<ListSessionsQuery>,
 ) -> Json<Value> {
     let sql = if q.include_archived {
-        "SELECT id, title, provider_id, model_name, scope_mode, bound_host_ids_json, bound_vmid, ip_mode, approval_mode, \
+        "SELECT id, title, provider_id, model_name, scope_mode, bound_host_ids_json, bound_vmid, ip_mode, approval_mode, thinking_effort, \
          status, total_input_tokens, total_output_tokens, last_error, created_at, updated_at \
          FROM ai_sessions WHERE user_id = ? ORDER BY updated_at DESC LIMIT 100"
     } else {
-        "SELECT id, title, provider_id, model_name, scope_mode, bound_host_ids_json, bound_vmid, ip_mode, approval_mode, \
+        "SELECT id, title, provider_id, model_name, scope_mode, bound_host_ids_json, bound_vmid, ip_mode, approval_mode, thinking_effort, \
          status, total_input_tokens, total_output_tokens, last_error, created_at, updated_at \
          FROM ai_sessions WHERE user_id = ? AND status != 'archived' ORDER BY updated_at DESC LIMIT 100"
     };
@@ -1076,6 +1095,7 @@ pub async fn list_sessions(
                 "bound_vmid": r.bound_vmid,
                 "ip_mode": r.ip_mode,
                 "approval_mode": r.approval_mode,
+                "thinking_effort": r.thinking_effort,
                 "status": r.status,
                 "total_input_tokens": r.total_input_tokens,
                 "total_output_tokens": r.total_output_tokens,
@@ -1101,6 +1121,7 @@ pub struct CreateSessionReq {
     pub bound_vmid: Option<String>,
     pub ip_mode: Option<String>,
     pub approval_mode: Option<String>,
+    pub thinking_effort: Option<String>,
     pub initial_prompt: Option<String>,
 }
 fn default_scope() -> String {
@@ -1169,9 +1190,17 @@ pub async fn create_session(
     let host_ids_json = serde_json::to_string(&body.bound_host_ids).unwrap_or_else(|_| "[]".into());
     let resolved_model_name = resolve_valid_model_for_provider(&state.db, provider_id, body.model_name.as_deref()).await;
 
+    let thinking_effort = match body.thinking_effort.as_deref() {
+        None => "",
+        Some(v) => match normalize_effort(v) {
+            Some(x) => x,
+            None => return Json(json!({"ok": false, "error": "thinking_effort 参数无效"})),
+        },
+    };
+
     let sid = match sqlx::query(
-        "INSERT INTO ai_sessions (user_id, title, provider_id, model_name, scope_mode, bound_host_ids_json, bound_vmid, ip_mode, approval_mode, status) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle')"
+        "INSERT INTO ai_sessions (user_id, title, provider_id, model_name, scope_mode, bound_host_ids_json, bound_vmid, ip_mode, approval_mode, thinking_effort, status) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle')"
     )
     .bind(me.id)
     .bind(&title)
@@ -1182,6 +1211,7 @@ pub async fn create_session(
     .bind(&bound_vmid)
     .bind(&ip_mode)
     .bind(&approval_mode)
+    .bind(thinking_effort)
     .execute(&state.db)
     .await
     {
@@ -1256,6 +1286,7 @@ struct SessionDetailRow {
     bound_vmid: Option<String>,
     ip_mode: String,
     approval_mode: String,
+    thinking_effort: String,
     qga_auth_json: Option<String>,
     status: String,
     ssh_call_count: i64,
@@ -1273,7 +1304,7 @@ pub async fn get_session(
     Query(q): Query<SessionDetailQuery>,
 ) -> Json<Value> {
     let row: Option<SessionDetailRow> = sqlx::query_as(
-        "SELECT id, user_id, title, provider_id, model_name, scope_mode, bound_host_ids_json, bound_vmid, ip_mode, approval_mode, \
+        "SELECT id, user_id, title, provider_id, model_name, scope_mode, bound_host_ids_json, bound_vmid, ip_mode, approval_mode, thinking_effort, \
          qga_auth_json, status, ssh_call_count, total_input_tokens, total_output_tokens, last_error, created_at, updated_at \
          FROM ai_sessions WHERE id = ?"
     )
@@ -1355,6 +1386,7 @@ pub async fn get_session(
                 "bound_vmid": r.bound_vmid,
                 "ip_mode": r.ip_mode,
                 "approval_mode": r.approval_mode,
+                "thinking_effort": r.thinking_effort,
                 "qga_auth": qga_auth,
                 "status": r.status,
                 "ssh_call_count": r.ssh_call_count,
@@ -1381,6 +1413,7 @@ pub struct UpdateSessionReq {
     pub bound_vmid: Option<String>,
     pub ip_mode: Option<String>,
     pub approval_mode: Option<String>,
+    pub thinking_effort: Option<String>,
     pub archived: Option<bool>,
     pub revoke_qga_auth: Option<bool>,
 }
@@ -1495,6 +1528,18 @@ pub async fn update_session(
                 .bind(id)
                 .execute(&state.db)
                 .await;
+        }
+    }
+    if let Some(ref eff) = body.thinking_effort {
+        match normalize_effort(eff) {
+            Some(v) => {
+                let _ = sqlx::query("UPDATE ai_sessions SET thinking_effort = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+                    .bind(v)
+                    .bind(id)
+                    .execute(&state.db)
+                    .await;
+            }
+            None => return Json(json!({"ok": false, "error": "thinking_effort 参数无效"})),
         }
     }
     if let Some(ref apm) = body.approval_mode {

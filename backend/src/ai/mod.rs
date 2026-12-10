@@ -124,6 +124,7 @@ pub struct AiSettings {
     pub max_steps_per_turn: i64,
     pub max_ssh_per_session: i64,
     pub session_retention_days: i64,
+    pub default_model_key: String,
 }
 
 impl Default for AiSettings {
@@ -139,15 +140,16 @@ impl Default for AiSettings {
             max_steps_per_turn: 12,
             max_ssh_per_session: 60,
             session_retention_days: 0,
+            default_model_key: String::new(),
         }
     }
 }
 
 pub async fn load_settings(pool: &SqlitePool) -> AiSettings {
-    let row: Option<(String, String, String, i64, i64, i64, i64, i64, i64, i64)> = sqlx::query_as(
+    let row: Option<(String, String, String, i64, i64, i64, i64, i64, i64, i64, String)> = sqlx::query_as(
         "SELECT byok_policy, default_ip_mode, default_approval_mode, allow_auto_approve, \
          tenant_tools_local_only, operator_can_approve, \
-         default_daily_token_limit, max_steps_per_turn, max_ssh_per_session, session_retention_days \
+         default_daily_token_limit, max_steps_per_turn, max_ssh_per_session, session_retention_days, default_model_key \
          FROM ai_settings WHERE id = 1"
     )
     .fetch_optional(pool)
@@ -156,7 +158,7 @@ pub async fn load_settings(pool: &SqlitePool) -> AiSettings {
     .flatten();
 
     match row {
-        Some((bp, ip, apm, allow_auto, local_only, op_app, tok, steps, ssh, ret)) => AiSettings {
+        Some((bp, ip, apm, allow_auto, local_only, op_app, tok, steps, ssh, ret, dmk)) => AiSettings {
             byok_policy: bp,
             default_ip_mode: ip,
             default_approval_mode: if apm == "auto" { "auto".to_string() } else { "ask".to_string() },
@@ -167,6 +169,7 @@ pub async fn load_settings(pool: &SqlitePool) -> AiSettings {
             max_steps_per_turn: steps.clamp(1, 30),
             max_ssh_per_session: ssh.clamp(5, 300),
             session_retention_days: ret.max(0),
+            default_model_key: dmk,
         },
         None => AiSettings::default(),
     }
@@ -266,6 +269,7 @@ pub async fn load_provider_for_user(
         supports_vision: row.8 != 0,
         supports_tools: row.9 != 0,
         max_context_tokens: row.10.max(8192),
+        effort: None,
     })
 }
 

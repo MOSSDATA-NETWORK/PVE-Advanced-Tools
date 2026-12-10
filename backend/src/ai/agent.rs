@@ -272,8 +272,17 @@ async fn run_agent_loop(
             system_prompt.as_str().chars().count(),
         )
         .await?;
+        // 思考强度随会话设置，每次调用前取最新值（切换后下一步即生效）
+        let mut provider_for_call = provider.clone();
+        provider_for_call.effort = sqlx::query_scalar::<_, String>("SELECT thinking_effort FROM ai_sessions WHERE id = ?")
+            .bind(session_id)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty());
         let resp = tokio::select! {
-            r = chat_completion(&provider, &system_prompt, &messages, &tools, 4096, &vault) => r?,
+            r = chat_completion(&provider_for_call, &system_prompt, &messages, &tools, 4096, &vault) => r?,
             _ = wait_cancel(cancel_rx.clone()) => {
                 return Err(anyhow::anyhow!("操作已由用户取消"));
             }
@@ -568,6 +577,11 @@ async fn build_llm_messages(
             "tool" => {
                 let call_id = tc_id.unwrap_or_default();
                 let name = tname.unwrap_or_else(|| "tool".to_string());
+                // 只接收仍在等结果的调用：孤儿或重复结果（占位已补发后迟到的真实结果、ID 缺失）
+                // 会让 Anthropic 报 tool_result 找不到对应 tool_use 的 400，直接丢弃
+                if !awaiting_calls.iter().any(|(id, _)| id == &call_id) {
+                    continue;
+                }
                 awaiting_calls.retain(|(id, _)| id != &call_id);
                 let body = if is_old && redacted.chars().count() > 800 {
                     if let Some(oid) = output_id {
@@ -764,4 +778,52 @@ async fn record_usage(pool: &SqlitePool, user_id: i64, session_id: i64, in_tok: 
     .bind(session_id)
     .execute(pool)
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    /// 占位结果已补发后迟到的真实结果、以及没有对应调用的孤儿结果，都不能出现在发给模型的历史里
+    #[tokio::test]
+    async fn orphan_and_duplicate_tool_results_are_dropped() {
+        let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        crate::run_migrations(&pool).await.unwrap();
+        let uid = sqlx::query("INSERT INTO users (username, password_hash, role, enabled) VALUES ('t1', 'h', 'operator', 1)")
+            .execute(&pool).await.unwrap().last_insert_rowid();
+        sqlx::query("INSERT INTO ai_sessions (id, user_id) VALUES (1, ?)").bind(uid).execute(&pool).await.unwrap();
+        let calls = r#"[{"id":"toolu_a","name":"ssh_exec","arguments":{}}]"#;
+        let rows: [(&str, &str, Option<&str>, Option<&str>); 5] = [
+            ("user", "q", None, None),
+            ("assistant", "", Some(calls), None),
+            ("system_event", "审批中断", None, None),   // 触发 toolu_a 的占位结果
+            ("tool", "迟到的真实结果", None, Some("toolu_a")), // 重复结果
+            ("tool", "孤儿", None, Some("toolu_zzz")),
+        ];
+        for (i, (role, text, tc, tid)) in rows.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO ai_messages (session_id, seq, role, content, redacted_content, tool_calls_json, tool_call_id) \
+                 VALUES (1, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(i as i64).bind(role).bind(text).bind(text).bind(tc).bind(tid)
+            .execute(&pool).await.unwrap();
+        }
+        let vault = SecretVault::default();
+        let mut mapper = IpMapper::default();
+        let msgs = build_llm_messages(
+            &pool, 1, &vault, &mut mapper, IpMode::Pseudonym,
+            &std::collections::HashMap::new(), 100_000, 0,
+        )
+        .await
+        .unwrap();
+        let ids: Vec<&str> = msgs
+            .iter()
+            .filter_map(|m| match m {
+                ChatMessage::ToolResult { tool_call_id, .. } => Some(tool_call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec!["toolu_a"]);
+    }
 }

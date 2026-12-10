@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import { appAlert, appConfirm, appPrompt } from '../dialog'
 import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { aiSection } from '../router'
 import { aiApi, hostsApi } from '../api'
 import { hasMinRole } from '../auth'
+import AppleSelect from '../components/AppleSelect.vue'
 import { formatTime } from '../time'
 import { renderSafeMarkdown } from '../utils/safeMarkdown'
 
@@ -25,6 +27,7 @@ const settings = ref<any>({
   tenant_tools_local_only: false,
   operator_can_approve: true,
   default_daily_token_limit: 0,
+  default_model_key: '',
   max_steps_per_turn: 12,
   max_ssh_per_session: 60,
   session_retention_days: 0,
@@ -78,6 +81,7 @@ const draftConfig = ref<{
   bound_vmid: string
   ip_mode: 'pseudonym' | 'redact' | 'preserve'
   approval_mode: 'ask' | 'auto'
+  thinking_effort: string
 }>({
   provider_id: null,
   model_name: '',
@@ -86,6 +90,7 @@ const draftConfig = ref<{
   bound_vmid: '',
   ip_mode: 'pseudonym',
   approval_mode: 'ask',
+  thinking_effort: '',
 })
 const draftTouched = ref({
   ip_mode: false,
@@ -198,8 +203,15 @@ function syncDraftDefaults() {
   // 1. 同步默认模型（当前选中的 Key 不存在或未选时自动选第一个可用 Key 的首个模型）
   const curProv = usableProviders.value.find(p => p.id === draftConfig.value.provider_id)
   if (!curProv) {
+    const dk = String(settings.value?.default_model_key || '')
+    const sep = dk.indexOf('::')
+    const dProv = sep > 0 ? usableProviders.value.find(p => p.id === Number(dk.slice(0, sep))) : null
+    const dModel = sep > 0 ? dk.slice(sep + 2) : ''
     const first = usableProviders.value[0]
-    if (first) {
+    if (dProv && providerModelsList(dProv).includes(dModel)) {
+      draftConfig.value.provider_id = dProv.id
+      draftConfig.value.model_name = dModel
+    } else if (first) {
       draftConfig.value.provider_id = first.id
       draftConfig.value.model_name = providerModelsList(first)[0] || first.model || ''
     } else {
@@ -228,8 +240,42 @@ function syncDraftDefaults() {
   }
 }
 
-async function onSessionModelChange(ev: Event) {
-  const val = (ev.target as HTMLSelectElement).value
+// 模型下拉选项：按 Key 分组
+const modelOptions = computed(() =>
+  usableProviders.value.flatMap(p =>
+    providerModelsList(p).map(m => ({
+      value: `${p.id}::${m}`,
+      label: m,
+      group: `${p.name}（${p.scope === 'personal' ? '个人 Key' : '共享 Key'}）`,
+    }))
+  )
+)
+
+// 思考强度：自动 = 不向模型传参（使用模型默认）；各档对应 Claude 的 effort，OpenAI 兼容接口按 low / medium / high 传（超高、最高按 high）
+const effortOptions = [
+  { value: '', label: '思考强度：自动', desc: '不指定，使用模型默认' },
+  { value: 'low', label: '思考强度：低', desc: '最快最省，适合简单排查' },
+  { value: 'medium', label: '思考强度：中', desc: '速度与深度平衡' },
+  { value: 'high', label: '思考强度：高', desc: '更深入，适合复杂故障' },
+  { value: 'xhigh', label: '思考强度：超高', desc: '部分新模型支持，不支持会报错' },
+  { value: 'max', label: '思考强度：最高', desc: '部分新模型支持，不支持会报错' },
+]
+
+const scopeOptions = [
+  { value: 'single', label: '单主机' },
+  { value: 'multi', label: '指定多机' },
+  { value: 'all', label: '全部宿主机' },
+]
+
+const hostOptions = computed(() => hosts.value.map((h: any) => ({ value: h.id, label: h.name })))
+
+const ipModeOptions = computed(() => [
+  { value: 'pseudonym', label: 'IP 可逆假名（推荐）' },
+  { value: 'redact', label: 'IP 全打码' },
+  { value: 'preserve', label: `IP 原样保留${isCurrentByok.value ? '（个人 Key 禁用）' : ''}`, disabled: isCurrentByok.value },
+])
+
+async function onSessionModelChange(val: string) {
   const sep = val.indexOf('::')
   if (sep <= 0) return
   const pid = Number(val.slice(0, sep))
@@ -498,6 +544,7 @@ async function createNewSession(opts?: {
     bound_vmid: opts?.vmid ?? draftConfig.value.bound_vmid ?? '',
     ip_mode: chosenIpMode,
     approval_mode: chosenApprovalMode,
+    thinking_effort: draftConfig.value.thinking_effort || undefined,
     initial_prompt: opts?.initialPrompt,
   })
   if (!res.ok) {
@@ -528,6 +575,7 @@ async function updateCurrentSessionField(patch: Record<string, any>) {
       draftTouched.value.approval_mode = true
       draftConfig.value.approval_mode = patch.approval_mode
     }
+    if ('thinking_effort' in patch) draftConfig.value.thinking_effort = patch.thinking_effort || ''
     return
   }
   const res = await aiApi.updateSession(activeSessionId.value, patch)
@@ -548,7 +596,7 @@ function toggleMultiHost(hostId: number) {
 }
 
 async function renameSession(s: any) {
-  const next = window.prompt('输入新的会话标题：', s.title)
+  const next = await appPrompt('输入新的会话标题：', s.title)
   if (!next || !next.trim()) return
   await aiApi.updateSession(s.id, { title: next.trim() })
   await loadSessions(false)
@@ -566,7 +614,7 @@ async function archiveSession(s: any, archived: boolean) {
 }
 
 async function removeSession(s: any) {
-  if (!window.confirm(`确定永久删除会话「${s.title}」及其全部记录？`)) return
+  if (!(await appConfirm(`确定永久删除会话「${s.title}」及其全部记录？`))) return
   await aiApi.deleteSession(s.id)
   if (activeSessionId.value === s.id) {
     activeSessionId.value = null
@@ -641,7 +689,7 @@ async function handleApprovalDecision(approvalId: number, approve: boolean) {
     const note = approvalNotes.value[approvalId] || ''
     const res = await aiApi.decideApproval(approvalId, approve, note)
     if (!res.ok) {
-      window.alert(res.error || '审批处理失败')
+      appAlert(res.error || '审批处理失败')
     } else {
       showToast(approve ? '已批准并开始执行' : '已拒绝该提议')
       if (activeSessionId.value) await fetchSessionDetail(activeSessionId.value, false)
@@ -653,14 +701,14 @@ async function handleApprovalDecision(approvalId: number, approve: boolean) {
 }
 
 async function handleAbortRollout(rolloutId: number) {
-  if (!window.confirm(`确定中止多机金丝雀灰度 #${rolloutId}？已跳过的剩余主机将不再执行。`)) return
+  if (!(await appConfirm(`确定中止多机金丝雀灰度 #${rolloutId}？已跳过的剩余主机将不再执行。`))) return
   const res = await aiApi.abortRollout(rolloutId)
   if (res.ok) {
     showToast('已中止滚动发布')
     if (activeSessionId.value) await fetchSessionDetail(activeSessionId.value, false)
     await loadGlobalApprovalsAndRollouts()
   } else {
-    window.alert(res.error || '中止失败')
+    appAlert(res.error || '中止失败')
   }
 }
 
@@ -871,7 +919,7 @@ async function saveProvider() {
       : (m.editId ? await aiApi.updatePersonalProvider(m.editId, payload) : await aiApi.createPersonalProvider(payload))
 
     if (!res.ok) {
-      window.alert(res.error || '保存失败')
+      appAlert(res.error || '保存失败')
       return
     }
     closeProviderModal()
@@ -922,12 +970,12 @@ async function testExistingProvider(item: any) {
     showToast(`${item.name}：${res.data?.message || '连接成功'} (${res.data?.latency_ms || 0}ms)`)
     await loadProvidersAndSettings()
   } else {
-    window.alert(`${item.name} 连接失败：${res.error || res.data?.message || '未知错误'}`)
+    appAlert(`${item.name} 连接失败：${res.error || res.data?.message || '未知错误'}`)
   }
 }
 
 async function deleteProvider(scope: 'global' | 'personal', item: any) {
-  if (!window.confirm(`确定删除模型「${item.name}」？`)) return
+  if (!(await appConfirm(`确定删除模型「${item.name}」？`))) return
   const res = scope === 'global'
     ? await aiApi.deleteGlobalProvider(item.id)
     : await aiApi.deletePersonalProvider(item.id)
@@ -935,14 +983,14 @@ async function deleteProvider(scope: 'global' | 'personal', item: any) {
     showToast('模型已删除')
     await loadProvidersAndSettings()
   } else {
-    window.alert(res.error || '删除失败')
+    appAlert(res.error || '删除失败')
   }
 }
 
 async function saveGlobalSettings() {
   const res = await aiApi.putSettings(settings.value)
   if (res.ok) showToast('AI 全局安全策略已保存')
-  else window.alert(res.error || '保存失败')
+  else appAlert(res.error || '保存失败')
 }
 
 // Skill ZIP Import & Classification
@@ -992,7 +1040,7 @@ async function saveScriptClassification(sc: any) {
     showToast(`脚本 ${sc.rel_path} 已保存定级并锁定 SHA-256`)
     await loadSkills()
   } else {
-    window.alert(res.error || '保存失败')
+    appAlert(res.error || '保存失败')
   }
 }
 
@@ -1002,7 +1050,7 @@ async function toggleSkillEnabled(sk: any) {
 }
 
 async function removeSkill(sk: any) {
-  if (!window.confirm(`确定删除 Skill「${sk.name}」？`)) return
+  if (!(await appConfirm(`确定删除 Skill「${sk.name}」？`))) return
   const res = await aiApi.deleteSkill(sk.id)
   if (res.ok) {
     showToast('Skill 已删除')
@@ -1011,7 +1059,7 @@ async function removeSkill(sk: any) {
 }
 
 async function restoreBuiltinSkills() {
-  if (!window.confirm('将恢复内置的 pve-high-density-ops 与 pve-api-timeout-opt 两个脱敏 Skill 及其默认只读安全定级，继续吗？')) return
+  if (!(await appConfirm('将恢复内置的 pve-high-density-ops 与 pve-api-timeout-opt 两个脱敏 Skill 及其默认只读安全定级，继续吗？'))) return
   const res = await aiApi.seedBuiltinSkills()
   if (res.ok) {
     skillMsg.value = res.message || '已恢复内置 Skill'
@@ -1122,14 +1170,16 @@ onMounted(async () => {
 
   // 支持从主机详情 / 告警 / 任务 / 扫描结果页一键跳入并自动开诊断会话
   const qHost = route.query.host_id ? Number(route.query.host_id) : null
+  const qHostIds = String(route.query.host_ids || '').split(',').map(s => Number(s.trim())).filter(n => Number.isInteger(n) && n > 0)
   const qVmid = (route.query.vmid as string) || ''
   const qPrompt = (route.query.prompt as string) || ''
   const qTitle = (route.query.title as string) || ''
-  if (qPrompt || qHost) {
+  if (qPrompt || qHost || qHostIds.length) {
+    const hostIds = qHostIds.length ? qHostIds : (qHost ? [qHost] : undefined)
     await loadSessions(false)
     await createNewSession({
-      hostIds: qHost ? [qHost] : undefined,
-      scopeMode: qHost ? 'single' : 'all',
+      hostIds,
+      scopeMode: hostIds ? (hostIds.length > 1 ? 'multi' : 'single') : 'all',
       vmid: qVmid,
       title: qTitle || (qVmid ? `诊断 VM ${qVmid}` : '一键 AI 诊断'),
       initialPrompt: qPrompt || undefined,
@@ -1216,51 +1266,23 @@ onBeforeUnmount(() => {
             会话列表 ({{ sessions.length }})
           </button>
 
-          <select
-            v-if="usableProviders.length > 0"
-            class="ai-mini-select ai-model-select"
-            :value="selectedSessionModelKey"
-            aria-label="选择 AI 模型"
-            @change="onSessionModelChange"
-          >
-            <option value="" disabled>选择 AI 模型</option>
-            <optgroup
-              v-for="p in usableProviders"
-              :key="p.id"
-              :label="`${p.name}（${p.scope === 'personal' ? '个人 Key' : '共享 Key'}）`"
-            >
-              <option
-                v-for="m in providerModelsList(p)"
-                :key="`${p.id}::${m}`"
-                :value="`${p.id}::${m}`"
-              >
-                {{ m }}
-              </option>
-            </optgroup>
-          </select>
-          <button v-else class="btn btn-primary btn-sm" @click="switchTab('models')">
-            + 先配置 AI 模型
-          </button>
+          <AppleSelect
+            size="sm"
+            class="ai-bar-select"
+            :model-value="currentChatConfig.scope_mode"
+            :options="scopeOptions"
+            @update:model-value="(v: any) => updateCurrentSessionField({ scope_mode: v })"
+          />
 
-          <select
-            class="ai-mini-select"
-            :value="currentChatConfig.scope_mode"
-            @change="updateCurrentSessionField({ scope_mode: ($event.target as HTMLSelectElement).value })"
-          >
-            <option value="single">单主机</option>
-            <option value="multi">指定多机</option>
-            <option value="all">全部宿主机</option>
-          </select>
-
-          <select
+          <AppleSelect
             v-if="currentChatConfig.scope_mode === 'single'"
-            class="ai-mini-select"
-            :value="(currentChatConfig.bound_host_ids || [])[0] || ''"
-            @change="updateCurrentSessionField({ bound_host_ids: [Number(($event.target as HTMLSelectElement).value)] })"
-          >
-            <option value="" disabled>绑定宿主机</option>
-            <option v-for="h in hosts" :key="h.id" :value="h.id">{{ h.name }}</option>
-          </select>
+            size="sm"
+            class="ai-bar-select"
+            :model-value="(currentChatConfig.bound_host_ids || [])[0] ?? null"
+            :options="hostOptions"
+            placeholder="绑定宿主机"
+            @update:model-value="(v: any) => updateCurrentSessionField({ bound_host_ids: [Number(v)] })"
+          />
 
           <input
             class="ai-mini-input"
@@ -1269,15 +1291,13 @@ onBeforeUnmount(() => {
             @change="updateCurrentSessionField({ bound_vmid: ($event.target as HTMLInputElement).value })"
           />
 
-          <select
-            class="ai-mini-select"
-            :value="isCurrentByok && currentChatConfig.ip_mode === 'preserve' ? 'pseudonym' : currentChatConfig.ip_mode"
-            @change="updateCurrentSessionField({ ip_mode: ($event.target as HTMLSelectElement).value })"
-          >
-            <option value="pseudonym">IP 可逆假名（推荐）</option>
-            <option value="redact">IP 全打码</option>
-            <option value="preserve" :disabled="isCurrentByok">IP 原样保留{{ isCurrentByok ? ' (BYOK禁用)' : '' }}</option>
-          </select>
+          <AppleSelect
+            size="sm"
+            class="ai-bar-select"
+            :model-value="isCurrentByok && currentChatConfig.ip_mode === 'preserve' ? 'pseudonym' : currentChatConfig.ip_mode"
+            :options="ipModeOptions"
+            @update:model-value="(v: any) => updateCurrentSessionField({ ip_mode: v })"
+          />
         </div>
 
         <!-- 多机模式主机多选条 -->
@@ -1503,6 +1523,30 @@ onBeforeUnmount(() => {
             <span class="ai-perm-hint" :class="{ warn: currentChatConfig.approval_mode === 'auto' }">
               {{ currentChatConfig.approval_mode === 'auto' ? '写操作/QGA 自动审计放行（安全红线仍生效）' : '所有写操作将在对话内弹出确认' }}
             </span>
+            <div class="ai-perm-models">
+              <AppleSelect
+                v-if="usableProviders.length > 0"
+                size="sm"
+                class="ai-bar-select ai-model-select"
+                :model-value="selectedSessionModelKey"
+                :options="modelOptions"
+                placeholder="选择 AI 模型"
+                :menu-min-width="300"
+                @update:model-value="onSessionModelChange"
+              />
+              <AppleSelect
+                v-if="usableProviders.length > 0"
+                size="sm"
+                class="ai-bar-select"
+                :model-value="currentChatConfig.thinking_effort || ''"
+                :options="effortOptions"
+                :menu-min-width="220"
+                @update:model-value="(v: any) => updateCurrentSessionField({ thinking_effort: v })"
+              />
+              <button v-else class="btn btn-primary btn-sm" @click="switchTab('models')">
+                + 先配置 AI 模型
+              </button>
+            </div>
           </div>
           <div class="ai-composer">
             <textarea
@@ -1626,26 +1670,31 @@ onBeforeUnmount(() => {
         <div class="ai-settings-grid">
           <label class="ai-field">
             <span>运维员/成员自带 Key（BYOK）策略</span>
-            <select v-model="settings.byok_policy" class="input">
-              <option value="allow_any_public">允许任意公网 HTTPS 第三方 API 网站（默认，带 SSRF 防护）</option>
-              <option value="official_only">仅允许主流官方 API 域名</option>
-              <option value="disabled">禁止个人自带 Key（仅用超级管理员授权模型）</option>
-            </select>
+            <AppleSelect v-model="settings.byok_policy" :options="[
+              { value: 'allow_any_public', label: '允许任意公网 HTTPS 第三方 API 网站', desc: '默认，带 SSRF 防护' },
+              { value: 'official_only', label: '仅允许主流官方 API 域名' },
+              { value: 'disabled', label: '禁止个人自带 Key', desc: '仅用超级管理员授权模型' },
+            ]" />
+          </label>
+          <label class="ai-field">
+            <span>默认 AI 模型</span>
+            <AppleSelect v-model="settings.default_model_key" :options="[{ value: '', label: '自动（第一个可用 Key 的首个模型）' }, ...modelOptions]" :menu-min-width="300" />
+            <small class="ai-field-hint">新会话、滥用检测「AI 诊断」使用；不可用时回退到第一个模型</small>
           </label>
           <label class="ai-field">
             <span>默认 IP 脱敏模式</span>
-            <select v-model="settings.default_ip_mode" class="input">
-              <option value="pseudonym">可逆网段保形假名化（198.18.x.y，推荐）</option>
-              <option value="redact">不可逆全打码 [REDACTED_IP]</option>
-              <option value="preserve">原样保留（仅推荐内网自建模型）</option>
-            </select>
+            <AppleSelect v-model="settings.default_ip_mode" :options="[
+              { value: 'pseudonym', label: '可逆网段保形假名化（推荐）', desc: '198.18.x.y' },
+              { value: 'redact', label: '不可逆全打码', desc: '[REDACTED_IP]' },
+              { value: 'preserve', label: '原样保留', desc: '仅推荐内网自建模型' },
+            ]" />
           </label>
           <label class="ai-field">
             <span>新会话默认执行权限</span>
-            <select v-model="settings.default_approval_mode" class="input">
-              <option value="ask">🔒 请求授权（默认，在对话内弹确认卡）</option>
-              <option value="auto" :disabled="!settings.allow_auto_approve">⚡ 无需审批（写操作自动审计放行）</option>
-            </select>
+            <AppleSelect v-model="settings.default_approval_mode" :options="[
+              { value: 'ask', label: '🔒 请求授权', desc: '默认，在对话内弹确认卡' },
+              { value: 'auto', label: '⚡ 无需审批', desc: '写操作自动审计放行', disabled: !settings.allow_auto_approve },
+            ]" />
           </label>
           <label class="ai-field">
             <span>每用户每日 Token 上限（0 = 不限）</span>
@@ -1747,11 +1796,11 @@ onBeforeUnmount(() => {
               <div v-if="isAdmin && scriptEdits[sc.id]" class="ai-script-form">
                 <label class="ai-field ai-script-field-risk">
                   <span>执行权限级别</span>
-                  <select v-model="scriptEdits[sc.id].risk_level" class="input">
-                    <option value="unclassified">未定级（不可执行）</option>
-                    <option value="readonly">只读诊断脚本（白名单放行）</option>
-                    <option value="blocked">写操作/高危（禁止 AI 执行）</option>
-                  </select>
+                  <AppleSelect v-model="scriptEdits[sc.id].risk_level" :options="[
+                    { value: 'unclassified', label: '未定级（不可执行）' },
+                    { value: 'readonly', label: '只读诊断脚本（白名单放行）' },
+                    { value: 'blocked', label: '写操作/高危（禁止 AI 执行）' },
+                  ]" />
                 </label>
                 <label class="ai-field ai-script-field-sub">
                   <span>允许子命令（逗号分隔，无参留空）</span>
@@ -1863,7 +1912,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- ==================== 从 GitHub 导入 Skill 弹层 ==================== -->
-    <div v-if="ghModal.open" class="modal-overlay" @click.self="closeGithubModal">
+    <div v-if="ghModal.open" class="modal-overlay">
       <div class="modal" style="max-width: 520px;">
         <div class="modal-header">
           <h3>从 GitHub 导入 Skill</h3>
@@ -1931,7 +1980,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- ==================== 添加/编辑 AI Key 与模型导入弹层 ==================== -->
-    <div v-if="providerModal.open" class="modal-overlay ai-modal-overlay" @click.self="closeProviderModal">
+    <div v-if="providerModal.open" class="modal-overlay ai-modal-overlay">
       <div class="modal ai-provider-modal">
         <div class="modal-header ai-pm-header">
           <div>
@@ -2098,12 +2147,12 @@ onBeforeUnmount(() => {
             <template v-if="providerModal.scope === 'global'">
               <label class="ai-field" style="margin-top: 4px;">
                 <span>授权给谁使用</span>
-                <select v-model="providerModal.form.grantMode" class="input">
-                  <option value="all">全体成员（含运维员与管理员）</option>
-                  <option value="roles">指定角色</option>
-                  <option value="users">指定具体成员</option>
-                  <option value="super_only">仅超级管理员自己使用</option>
-                </select>
+                <AppleSelect v-model="providerModal.form.grantMode" :options="[
+                  { value: 'all', label: '全体成员（含运维员与管理员）' },
+                  { value: 'roles', label: '指定角色' },
+                  { value: 'users', label: '指定具体成员' },
+                  { value: 'super_only', label: '仅超级管理员自己使用' },
+                ]" />
               </label>
               <div v-if="providerModal.form.grantMode === 'roles'" style="display: flex; gap: 14px;">
                 <label class="ai-check"><input v-model="providerModal.form.grantRoles" type="checkbox" value="admin" /><span>普通管理员</span></label>
@@ -2309,7 +2358,7 @@ onBeforeUnmount(() => {
 
 .ai-chat-shell { display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 16px; height: calc(100dvh - 122px); min-height: 560px; position: relative; }
 .ai-session-pane { background: var(--surface, #fff); border: 1px solid var(--border, rgba(0,0,0,0.08)); border-radius: 16px; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 2px 10px rgba(0,0,0,0.03); }
-.ai-session-head { padding: 12px 14px; border-bottom: 1px solid var(--border, rgba(0,0,0,0.06)); display: flex; gap: 8px; }
+.ai-session-head { padding: 11px 14px; border-bottom: 1px solid var(--border, rgba(0,0,0,0.06)); display: flex; gap: 8px; }
 .ai-session-list { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
 .ai-session-item { padding: 10px 12px; border-radius: 11px; cursor: pointer; border: 1px solid transparent; transition: background 0.15s, border-color 0.15s; }
 .ai-session-item:hover { background: rgba(0, 122, 255, 0.05); }
@@ -2323,8 +2372,20 @@ onBeforeUnmount(() => {
 .ai-icon-btn.danger:hover { color: var(--red); }
 
 .ai-chat-main { background: var(--surface, #fff); border: 1px solid var(--border, rgba(0,0,0,0.08)); border-radius: 16px; display: flex; flex-direction: column; overflow: hidden; min-width: 0; box-shadow: 0 2px 10px rgba(0,0,0,0.03); }
+/* 页面内普通下拉与 .input 输入框同高 */
+.ai-page :deep(.apple-select-trigger) { box-sizing: border-box; height: 40px; min-height: 40px; padding-top: 0; padding-bottom: 0; }
+/* 顶栏下拉与「限定 VMID」输入框保持同一高度、圆角和底色 */
+.ai-page .ai-bar-select { width: auto; flex: 0 0 auto; min-width: 132px; max-width: 220px; }
+.ai-page .ai-bar-select.ai-model-select { min-width: 200px; max-width: 280px; }
+.ai-page .ai-bar-select :deep(.apple-select-trigger) { box-sizing: border-box; height: 34px; min-height: 34px; padding: 0 10px 0 12px; border: 1px solid rgba(0,0,0,0.13); border-radius: 9px; background: #fff; font-size: 13px; font-weight: 500; line-height: 1; }
+.ai-page .ai-bar-select :deep(.apple-select-trigger:hover:not(:disabled)) { border-color: rgba(0,0,0,0.24); }
+.ai-page .ai-bar-select :deep(.apple-select-trigger.apple-select-open),
+.ai-page .ai-bar-select :deep(.apple-select-trigger:focus-visible) { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(0, 122, 255, 0.14); }
+.ai-context-bar .ai-mini-input { box-sizing: border-box; }
+.ai-perm-models { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .ai-context-bar { padding: 11px 16px; border-bottom: 1px solid var(--border, rgba(0,0,0,0.06)); display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; background: rgba(245, 245, 247, 0.65); }
 .ai-mobile-sessions-btn { display: none; }
+.ai-session-head .btn, .ai-context-bar .ai-mobile-sessions-btn { box-sizing: border-box; height: 34px; min-height: 34px; padding-top: 0; padding-bottom: 0; align-items: center; justify-content: center; }
 .ai-mini-select, .ai-mini-input { height: 34px; border: 1px solid rgba(0,0,0,0.13); border-radius: 9px; padding: 0 10px; font-size: 13px; background: #fff; color: var(--text-primary); outline: none; transition: border-color 0.15s, box-shadow 0.15s; }
 .ai-mini-select:hover, .ai-mini-input:hover { border-color: rgba(0,0,0,0.24); }
 .ai-mini-select:focus, .ai-mini-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(0, 122, 255, 0.14); }
@@ -2401,8 +2462,8 @@ onBeforeUnmount(() => {
 /* 权限模式切换（请求授权 / 无需审批）+ 输入栏容器 */
 .ai-composer-wrap { border-top: 1px solid var(--border, rgba(0,0,0,0.06)); background: #fff; display: flex; flex-direction: column; }
 .ai-perm-bar { padding: 9px 16px 0; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.ai-perm-segment { display: inline-flex; background: rgba(142, 142, 147, 0.14); padding: 3px; border-radius: 9px; gap: 3px; }
-.ai-perm-btn { border: none; background: transparent; padding: 4px 11px; border-radius: 7px; font-size: 12px; font-weight: 500; color: var(--text-secondary); cursor: pointer; white-space: nowrap; transition: all 0.15s; }
+.ai-perm-segment { display: inline-flex; align-items: stretch; box-sizing: border-box; height: 34px; background: rgba(142, 142, 147, 0.14); padding: 3px; border-radius: 9px; gap: 3px; }
+.ai-perm-btn { display: inline-flex; align-items: center; border: none; background: transparent; padding: 0 11px; border-radius: 7px; font-size: 12px; font-weight: 500; color: var(--text-secondary); cursor: pointer; white-space: nowrap; transition: all 0.15s; }
 .ai-perm-btn.active { background: #fff; color: var(--text-primary); box-shadow: 0 1px 2px rgba(0,0,0,0.08); }
 .ai-perm-btn.auto.active { background: #fff4e0; color: #9a5700; box-shadow: 0 1px 2px rgba(255,149,0,0.2); }
 .ai-perm-btn:disabled { opacity: 0.45; cursor: not-allowed; }
@@ -2444,6 +2505,7 @@ onBeforeUnmount(() => {
 
 .ai-settings-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px 20px; }
 .ai-field { display: flex; flex-direction: column; gap: 7px; font-size: 13px; min-width: 0; }
+.ai-field-hint { font-size: 12px; color: var(--text-tertiary, var(--text-secondary)); line-height: 1.5; }
 .ai-field > span { font-weight: 500; color: var(--text-secondary); line-height: 1.4; }
 .ai-check { display: inline-flex; align-items: flex-start; gap: 8px; font-size: 13px; line-height: 1.5; cursor: pointer; color: var(--text-primary); }
 .ai-check input[type="checkbox"] { margin-top: 3px; width: 16px; height: 16px; accent-color: var(--accent); flex-shrink: 0; }
@@ -2623,7 +2685,8 @@ onBeforeUnmount(() => {
 .ai-model-empty-box { padding: 14px; border: 1px dashed rgba(0,0,0,0.16); border-radius: 10px; text-align: center; font-size: 12.5px; color: var(--text-secondary); background: #fbfbfd; }
 
 .ai-manual-model-row { display: flex; gap: 8px; align-items: center; }
-.ai-manual-model-row .input { flex: 1; min-height: 36px; }
+.ai-manual-model-row .input { flex: 1; box-sizing: border-box; height: 38px; min-height: 38px; }
+.ai-manual-model-row .btn { box-sizing: border-box; height: 38px; min-height: 38px; padding-top: 0; padding-bottom: 0; flex: 0 0 auto; }
 .ai-pm-checks { display: flex; flex-direction: column; gap: 8px; }
 
 /* 宽屏桌面优化（1440px+） */
@@ -2682,7 +2745,15 @@ onBeforeUnmount(() => {
   .ai-bubble { max-width: 94%; }
   .ai-composer textarea, .ai-mini-select, .ai-mini-input, .ai-page .input { font-size: 16px; }
   .ai-mini-select, .ai-mini-input { height: 38px; }
+  .ai-page .ai-bar-select :deep(.apple-select-trigger) { height: 38px; min-height: 38px; font-size: 16px; }
+  .ai-page .ai-bar-select { flex: 1 1 140px; max-width: none; }
   .ai-perm-bar { padding: 8px 12px 0; }
+  .ai-perm-segment { height: 38px; }
+  .ai-context-bar { padding-left: 12px; padding-right: 12px; }
+  .ai-session-head .btn, .ai-context-bar .ai-mobile-sessions-btn { height: 38px; min-height: 38px; }
+  .ai-context-bar .ai-mini-input { flex: 1 1 140px; width: auto; min-width: 0; }
+  .ai-perm-models { width: 100%; margin-left: 0; flex-wrap: nowrap; }
+  .ai-perm-models .ai-bar-select, .ai-perm-models .ai-bar-select.ai-model-select { flex: 1 1 0; min-width: 0; max-width: none; }
   .ai-dock-list { max-height: 42dvh; }
 }
 </style>

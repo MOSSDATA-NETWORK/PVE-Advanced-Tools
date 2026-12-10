@@ -280,47 +280,51 @@ pub async fn scan_vm(State(state): State<Arc<AppState>>, jar: CookieJar, Path(id
         Ok(h) => h,
         Err(e) => return Json(json!({"ok": false, "error": e.to_string()})),
     };
-    if host.host_key_status.as_deref() != Some("confirmed") {
-        return Json(json!({"ok": false, "error": "请先确认 SSH 主机指纹"}));
+    match scan_one_vm(&state, &host, &body.vmid, body.allow_running.unwrap_or(true), Some(&actor)).await {
+        Ok(message) => Json(json!({"ok": true, "message": message})),
+        Err(error) => Json(json!({"ok": false, "error": error})),
     }
+}
 
-    let auth = match make_ssh_auth(&host, &state.master_key) {
-        Ok(a) => a,
-        Err(e) => return Json(json!({"ok": false, "error": e.to_string()})),
-    };
+/// 扫描一台 VM 的磁盘并更新结果（单台与批量共用）。Ok = 说明，Err = 失败原因。
+/// 同一台主机一次只扫一块盘；audit_actor 为 None 时不逐台写审计（批量只记开始和结束）
+pub(crate) async fn scan_one_vm(state: &AppState, host: &db::Host, vmid: &str, allow_running: bool, audit_actor: Option<&str>) -> Result<String, String> {
+    crate::deploy::validate_vmid(vmid).map_err(|e| e.to_string())?;
+    if host.host_key_status.as_deref() != Some("confirmed") {
+        return Err("请先确认 SSH 主机指纹".to_string());
+    }
+    let auth = make_ssh_auth(host, &state.master_key).map_err(|e| e.to_string())?;
 
-    // 同一台主机一次只扫一块盘
-    let lock = state.job_locks.get(id);
+    let lock = state.job_locks.get(host.id);
     let _guard = lock.lock().await;
-    let allow_running = body.allow_running.unwrap_or(true);
-    let output = match crate::deploy::run_disk_scan_opts(
+    let output = crate::deploy::run_disk_scan_opts(
         &host.host,
         host.port as u16,
         &host.username,
         &auth,
-        &body.vmid,
+        vmid,
         Some(&state.known_hosts_path),
         allow_running,
         true,
-    ).await {
-        Ok(o) => o,
-        Err(e) => return Json(json!({"ok": false, "error": format!("扫描失败: {}", e)})),
-    };
-    crate::audit::log(&state.db, &actor, "host.scan_vm", Some("host"), Some(id),
-        Some(&format!("vmid={}", body.vmid)), None).await;
+    )
+    .await
+    .map_err(|e| format!("扫描失败: {}", e))?;
+    if let Some(actor) = audit_actor {
+        crate::audit::log(&state.db, actor, "host.scan_vm", Some("host"), Some(host.id), Some(&format!("vmid={}", vmid)), None).await;
+    }
     let result = crate::detect::parse_output(&output).ok()
-        .and_then(|o| o.results.into_iter().find(|r| r.vmid == body.vmid));
+        .and_then(|o| o.results.into_iter().find(|r| r.vmid == vmid));
     let Some(result) = result else {
-        return Json(json!({"ok": false, "error": "扫描超时或中断，没有得到结果"}));
+        return Err("扫描超时或中断，没有得到结果".to_string());
     };
     // 没查成时不改动已保存的结果
     if result.status == "error" {
-        return Json(json!({"ok": false, "error": disk_error(&result.evidence)}));
+        return Err(disk_error(&result.evidence).to_string());
     }
-    match crate::detect::apply_result(&state.db, 0, id, &result).await {
-        Ok((Some(_), _)) => Json(json!({"ok": true, "message": format!("VM {} 磁盘扫描完成，结果已更新", body.vmid)})),
-        Ok((None, _)) => Json(json!({"ok": true, "message": format!("VM {} 的磁盘里没有发现。原来的结果是在运行中的 VM 里查到的，开机后重新扫描才会更新", body.vmid)})),
-        Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
+    match crate::detect::apply_result(&state.db, 0, host.id, &result).await {
+        Ok((Some(_), _)) => Ok(format!("VM {} 磁盘扫描完成，结果已更新", vmid)),
+        Ok((None, _)) => Ok(format!("VM {} 的磁盘里没有发现。原来的结果是在运行中的 VM 里查到的，开机后重新扫描才会更新", vmid)),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -332,9 +336,12 @@ fn disk_error(code: &str) -> &'static str {
         "vm_locked" => "VM 正在备份、迁移或处于其他锁定状态，请稍后再试",
         "vm_started" => "扫描期间 VM 开机了，结果已作废",
         "host_busy" => "主机负载高或可用内存不足 2 GB，请稍后再试",
+        "io_pressure" => "主机磁盘 IO 正处于高峰窗口，为避免加重 IO 风暴已跳过，请稍后再扫",
         "no_disk" => "VM 没有磁盘",
         "disk_unavailable" => "读不到 VM 的磁盘：LVM 卷在关机后未激活，或不支持这种存储",
         "no_linux_root" => "没有找到 Linux 系统：可能是 Windows、加密磁盘或不支持的文件系统",
+        "encrypted_disk" => "磁盘已加密（LUKS / BitLocker），无法只读检查：需引导客户安装 Guest Agent，或人工确认客户系统",
+        "routeros_vm" => "RouterOS / MikroTik 网络设备系统，不能按 Linux 检查：请人工确认客户用途（常见于代理 / 流量转发）",
         "check_incomplete" => "没有发现，但有目录没查完或没能挂载，不能确认没有问题",
         _ => "扫描失败：主机上无法启动用于检查的临时虚拟机",
     }

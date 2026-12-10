@@ -41,6 +41,8 @@ pub struct ProviderConfig {
     pub supports_vision: bool,
     pub supports_tools: bool,
     pub max_context_tokens: i64,
+    /// 本次请求的思考强度（来自会话设置）；None = 自动，不向模型传参
+    pub effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -313,6 +315,10 @@ async fn call_anthropic(
         "system": system_val,
         "messages": api_msgs,
     });
+    // 思考强度：output_config.effort（GA，无需 beta 头）；仅用户在会话里设置了才传，不传即模型默认
+    if let Some(e) = cfg.effort.as_deref() {
+        body["output_config"] = json!({"effort": e});
+    }
 
     if !tools.is_empty() {
         let tool_defs: Vec<Value> = tools
@@ -472,6 +478,10 @@ async fn call_openai(
         "messages": api_msgs,
         "max_tokens": max_tokens,
     });
+    // OpenAI 兼容协议只有 low / medium / high 三档通用，xhigh、max 按 high 传
+    if let Some(e) = cfg.effort.as_deref() {
+        body["reasoning_effort"] = json!(if matches!(e, "xhigh" | "max") { "high" } else { e });
+    }
 
     if !tools.is_empty() {
         let tool_defs: Vec<Value> = tools

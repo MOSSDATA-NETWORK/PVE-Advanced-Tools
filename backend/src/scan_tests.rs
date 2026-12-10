@@ -150,6 +150,26 @@ fn history_tokens_are_masked() {
 }
 
 #[test]
+fn windows_disk_rules() {
+    // 对一组 Windows 文件跑磁盘检查规则
+    fn check_win(files: &[(&str, &str)]) -> String {
+        let dir = Dir::new(files);
+        let out = Command::new("bash").args([SCRIPT, "--winroot"]).arg(&dir.0).output().unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+    // 按文件名命中：Honeygain 安装目录 + Traffmonetizer 主程序
+    assert_eq!(
+        check_win(&[("Program Files/Honeygain/Honeygain.exe", ""), ("Users/u/AppData/Roaming/Traffmonetizer/x.exe", "")]),
+        "FOUND:farm:2 ##farm=honeygain files,traffmonetizer files"
+    );
+    // 大小写不敏感
+    assert_eq!(check_win(&[("ProgramData/Bitping/x", "")]), "FOUND:farm:1 ##farm=bitping files");
+    // 正常软件不算；只有系统目录的盘也是干净
+    assert_eq!(check_win(&[("Program Files/Notepad++/notepad++.exe", "")]), "CLEAN");
+    assert_eq!(check_win(&[("Windows/System32/x", "")]), "CLEAN");
+}
+
+#[test]
 fn unfinished_check_is_not_clean() {
     let files = [("etc/a.conf", "x")];
     assert_eq!(check(&files, &[]), "CLEAN");
@@ -163,7 +183,12 @@ d=$(dirname "$0")
 case "$1 $2" in
   "list ") [ -e "$d/list" ] && cat "$d/list" ;;
   "guest cmd") [ "$3" != 104 ] ;;
-  "guest exec") cat "$d/out-$3"; [ "$3" != 108 ] || sed -i s/AAAAAAAA/BBBBBBBB/ "$CHICKEN_ROOT/etc/pve/qemu-server/108.conf" ;;
+  "guest exec") case "$5" in
+      cmd.exe) cat "$d/out-$3-cmd" 2>/dev/null ;;
+      powershell.exe) cat "$d/out-$3-ps" 2>/dev/null ;;
+      *) cat "$d/out-$3" ;;
+    esac
+    [ "$3" != 108 ] || sed -i s/AAAAAAAA/BBBBBBBB/ "$CHICKEN_ROOT/etc/pve/qemu-server/108.conf" ;;
 esac
 "#;
 
@@ -180,7 +205,7 @@ fn batch(dir: &Dir, threads: &str) -> ScriptOutput {
 fn fake_host() -> Dir {
     let mut list = String::from("      VMID NAME                 STATUS     MEM(MB)    BOOTDISK(GB) PID\n");
     let dir = Dir::new(&[("bin/qm", FAKE_QM), ("run/x", "")]);
-    for (id, status) in [(101, "running"), (102, "running"), (103, "stopped"), (104, "running"), (105, "running"), (106, "running"), (107, "running"), (108, "running")] {
+    for (id, status) in [(101, "running"), (102, "running"), (103, "stopped"), (104, "running"), (105, "running"), (106, "running"), (107, "running"), (108, "running"), (110, "running")] {
         list.push_str(&format!("{id:>10} vm{id:<18} {status:<10} 1024 10.00 123\n"));
         if id != 107 {
             dir.write(&format!("etc/pve/qemu-server/{id}.conf"), &format!("smbios1: uuid=AAAAAAAA-0000-0000-0000-000000000{id},base64=1\n\n[snap]\nsmbios1: uuid=ffffffff-0000-0000-0000-000000000000\n"));
@@ -194,6 +219,10 @@ fn fake_host() -> Dir {
     dir.write("bin/out-105", "{\n   \"exitcode\" : 124,\n   \"exited\" : 1\n}\n");
     dir.write("bin/out-106", "");
     dir.write("bin/out-108", &json("CLEAN\n")); // 检查期间 VMID 换了 VM
+    // Windows VM：没有 bash（bash 执行无输出），cmd.exe 可用，PowerShell 检查命中卖流量程序
+    dir.write("bin/out-110", "");
+    dir.write("bin/out-110-cmd", &json("Microsoft Windows [Version 10.0.20348.2400]\r\n"));
+    dir.write("bin/out-110-ps", &json("FOUND:farm:2 ##farm=honeygain process,traffmonetizer installed\r\n"));
     dir
 }
 
@@ -213,12 +242,23 @@ fn batch_scan_with_fake_qm() {
         ("106", "needs_disk_scan", "ga", "ga_exec_disabled"),
         ("107", "skipped", "none", "no_config"),
         ("108", "error", "ga", "no_config"),
+        ("110", "detected", "ga", "farm:2 ##farm=honeygain process,traffmonetizer installed"),
     ]);
     assert!(out.results.iter().all(|r| r.evidence == "no_config" || r.uuid == format!("aaaaaaaa-0000-0000-0000-000000000{}", r.vmid)));
 
     // 主机繁忙：运行中的 VM 都跳过
     let busy = batch(&dir, "0");
-    assert_eq!(busy.results.iter().filter(|r| r.evidence == "host_busy").count(), 6);
+    assert_eq!(busy.results.iter().filter(|r| r.evidence == "host_busy").count(), 7);
+
+    // IO 风暴：运行中的 VM 都跳过并标记 io_pressure；平静后恢复正常
+    dir.write("proc/pressure/io", "some avg10=2.86 avg60=2.92 avg300=2.92 total 100\nfull avg10=10.26 avg60=9.0 avg300=10.26 total 200\n");
+    let storm = batch(&dir, "100000");
+    assert_eq!(storm.results.iter().filter(|r| r.evidence == "io_pressure").count(), 7);
+    assert_eq!(storm.results.iter().filter(|r| r.evidence == "vm_stopped").count(), 1);
+    dir.write("proc/pressure/io", "some avg10=2.86 avg60=2.92 avg300=2.92 total 100\nfull avg10=1.47 avg60=1.68 avg300=1.58 total 200\n");
+    let calm = batch(&dir, "100000");
+    assert_eq!(calm.results.iter().filter(|r| r.evidence == "io_pressure").count(), 0);
+    fs::remove_file(dir.0.join("proc/pressure/io")).unwrap();
 
     // 已有扫描在运行
     let lock = dir.0.join("run/chicken-check.lock");
@@ -368,4 +408,39 @@ async fn honeypot_event_summary() {
             text: "VM 100：蜜罐程序 tpot/cowrie".into()
         }]
     );
+}
+
+/// 继续：结果文件里已查完且仍在的 VM 直接并入输出、不再重查；「主机繁忙」、被截断的半行、已不在的 VM 不算；正常结束后文件被删除
+#[test]
+fn resume_merges_finished_vms_from_results_file() {
+    let dir = fake_host();
+    dir.write("bin/nproc", "#!/bin/sh\necho 100000\n");
+    let file = dir.0.join("results.jsonl");
+    let line = |id: &str, st: &str, ev: &str| format!("{{\"vmid\":\"{id}\",\"uuid\":\"from-file\",\"method\":\"ga\",\"status\":\"{st}\",\"evidence\":\"{ev}\"}}\n");
+    let seed = format!("{}{}{}{}{{\"vmid\":\"104\",\"uuid\":\"u\",\"meth",
+        line("101", "clean", ""), line("102", "skipped", "host_busy"), line("103", "clean", ""), line("999", "detected", "incus_dir"));
+    std::fs::write(&file, seed).unwrap();
+    let path = format!("{}:{}", dir.0.join("bin").display(), std::env::var("PATH").unwrap());
+    let run = |resume: bool| {
+        let mut c = Command::new("bash");
+        c.args([SCRIPT, "--all"]).env("PATH", &path).env("CHICKEN_ROOT", &dir.0).env("CHICKEN_WAIT_UNTIL", "0")
+            .env("CHICKEN_RESULTS", &file);
+        if resume { c.env("CHICKEN_RESUME", "1"); }
+        parse_output(&String::from_utf8_lossy(&c.output().unwrap().stdout)).unwrap()
+    };
+    let out = run(true);
+    assert_eq!(out.error, None);
+    let mut ids: Vec<_> = out.results.iter().map(|r| r.vmid.as_str()).collect();
+    ids.sort();
+    // 999 已不在 qm list 里，不并入；101、103 来自文件；其余重新检查
+    assert_eq!(ids, ["101", "102", "103", "104", "105", "106", "107", "108", "110"]);
+    let from_file: Vec<_> = out.results.iter().filter(|r| r.uuid == "from-file").map(|r| r.vmid.as_str()).collect();
+    assert_eq!(from_file.len(), 2);
+    assert!(from_file.contains(&"101") && from_file.contains(&"103"));
+    assert!(!file.exists());
+    // 不带 CHICKEN_RESUME：旧内容清空，全部重查
+    std::fs::write(&file, line("101", "clean", "")).unwrap();
+    let fresh = run(false);
+    assert_eq!(fresh.results.len(), 9);
+    assert!(fresh.results.iter().all(|r| r.uuid != "from-file"));
 }

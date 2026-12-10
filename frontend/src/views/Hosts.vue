@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { appAlert, appConfirm } from '../dialog'
 import { ref, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute } from 'vue-router'
 import { hostsApi, scansApi, hostkeyApi, vmsApi } from '../api'
@@ -120,7 +121,7 @@ async function saveHost() {
 }
 
 async function deleteHost(id: number) {
-  if (!confirm('确定删除此主机？')) return
+  if (!(await appConfirm('确定删除此主机？'))) return
   await hostsApi.delete(id)
   loadHosts()
 }
@@ -129,7 +130,7 @@ async function testHost(id: number) {
   testing.value = id
   try {
     const res = await hostsApi.test(id)
-    alert(res.message || res.error || '测试完成')
+    appAlert(res.message || res.error || '测试完成')
     loadHosts()
   } finally {
     testing.value = null
@@ -140,7 +141,7 @@ async function deployAgent(id: number) {
   deploying.value = id
   try {
     const res = await hostsApi.deploy(id)
-    alert(res.message || res.error)
+    appAlert(res.message || res.error)
     loadHosts()
   } finally {
     deploying.value = null
@@ -156,10 +157,10 @@ async function scanHostkey(id: number) {
   try {
     const res = await hostkeyApi.scan(id)
     if (res.ok) {
-      if (res.warning) alert(res.warning)
+      if (res.warning) appAlert(res.warning)
       confirmFingerprint.value = { id, fingerprint: res.data.fingerprint, changed: !!res.data.changed }
     } else {
-      alert(res.error || '指纹抓取失败')
+      appAlert(res.error || '指纹抓取失败')
     }
   } finally {
     confirming.value = null
@@ -259,7 +260,7 @@ function readKeyFile(file: File) {
     if (content.includes('PRIVATE KEY') || content.includes('OPENSSH')) {
       form.value.ssh_key_content = content.trim()
     } else {
-      alert('文件内容不是有效的 SSH 私钥')
+      appAlert('文件内容不是有效的 SSH 私钥')
     }
   }
   reader.readAsText(file)
@@ -524,7 +525,7 @@ async function commitOrder(next: any[]) {
     </div>
 
     <!-- Add/Edit Modal -->
-    <div v-if="showModal" class="modal-overlay" @click.self="showModal = false">
+    <div v-if="showModal" class="modal-overlay">
       <div class="modal">
         <div class="modal-header">{{ editHost ? '编辑主机' : '添加主机' }}</div>
         <div class="modal-body">

@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, computed, nextTick } from 'vue'
+import { useRouter } from 'vue-router'
 import { resultsApi, hostsApi } from '../api'
 import { formatTime } from '../time'
+import { hasMinRole } from '../auth'
 import axios from 'axios'
 import AppleSelect from '../components/AppleSelect.vue'
 
@@ -41,9 +43,11 @@ onMounted(async () => {
   } catch {}
   await loadResults()
   loadNeedsDiskCount()
+  refreshBatch()
 })
 
 onUnmounted(() => {
+  if (batchTimer !== null) window.clearTimeout(batchTimer)
   window.removeEventListener('keydown', onEscape)
 })
 
@@ -127,13 +131,16 @@ const EVIDENCE_FIXED: Record<string, { label: string; desc: string }> = {
   narwhal_agent: { label: 'NarwhalCloud 分销程序', desc: '发现 NarwhalCloud（fuckip.me）旧版节点程序 narwhal-agent 的专有痕迹（程序目录、数据目录、系统服务、进程、narwhal-net 网桥，或它留下的 podman / Incus / KVM 配置与镜像）——把本机切开出售' },
   no_guest_agent: { label: '没有可用的 Guest Agent', desc: 'VM 正在运行，但没有安装或启用 qemu-guest-agent，无法进入 VM 检查' },
   check_incomplete: { label: '没有查完', desc: 'VM 内的检查超时（文件太多或系统太忙），已查的部分没有发现，不能确认没有问题' },
-  ga_exec_disabled: { label: '无法在 VM 内执行检查', desc: 'Guest Agent 在线，但执行命令被禁用、超时，或 VM 内没有 bash（如 Windows）' },
+  ga_exec_disabled: { label: '无法在 VM 内执行检查', desc: 'Guest Agent 在线，但 bash 与 cmd.exe 都执行失败：命令执行被禁用、超时或系统不支持' },
+  io_pressure: { label: '主机 IO 高峰', desc: '扫描时主机磁盘 IO 正处于高峰窗口，为避免加重 IO 风暴已跳过，稍后重扫即可' },
+  encrypted_disk: { label: '磁盘已加密', desc: '检测到 LUKS / BitLocker 加密盘，没有口令无法只读检查。唯一现实的通道是客户安装 Guest Agent（系统运行时内容已解密）' },
+  routeros_vm: { label: 'RouterOS 网络设备', desc: 'RouterOS / MikroTik 系统，不能按 Linux 检查。常用于代理 / 流量转发，请人工确认客户用途' },
 }
 
 interface EvidenceItem { raw: string; label: string; desc: string; items?: string[] }
 
 const FARM_PLACE: Record<string, string> = {
-  container: '容器', process: '进程', compose: '编排文件', files: '程序文件', service: '系统服务',
+  container: '容器', process: '进程', compose: '编排文件', files: '程序文件', service: '系统服务', installed: '已安装程序',
 }
 
 function farmItem(raw: string): string {
@@ -245,6 +252,65 @@ async function openDetail(row: any) {
 }
 
 const diskResult = ref<{ ok: boolean; text: string } | null>(null)
+
+// ---- 误报白名单（管理员）----
+const canMarkFalsePositive = computed(() => hasMinRole('admin'))
+const markingFp = ref(false)
+
+// 与后端 ignore.rs 的 NON_FINDING 保持一致：这些只说明检查没做完整，不是发现
+const NON_FINDING = ['vm_stopped', 'no_guest_agent', 'check_incomplete', 'ga_exec_disabled', 'io_pressure', 'encrypted_disk', 'routeros_vm']
+function markableItems(r: any) {
+  return evidenceItems(r?.evidence).filter(t => !NON_FINDING.includes(t.raw))
+}
+function canMarkRow(r: any) {
+  return canMarkFalsePositive.value && ['detected', 'confirmed'].includes(r?.status) && markableItems(r).length > 0
+}
+
+function askMarkFalsePositive(row: any, tokens: string[]) {
+  const labels = markableItems(row).filter(t => !tokens.length || tokens.includes(t.raw)).map(t => t.label)
+  askConfirm('标记为误报',
+    `确定把 VM ${row.vmid} 的以下规则标记为误报？\n${labels.join('、')}\n\n只忽略「这台 VM、这批命中」：同一规则后续出现新文件或命中数量变化，会重新告警。可在「误报规则」里撤销。`,
+    '标记误报',
+    async () => {
+      markingFp.value = true
+      try {
+        const res = await resultsApi.markFalsePositive(row.id, tokens)
+        diskResult.value = { ok: !!res.ok, text: res.ok ? (res.message || '已标记误报') : (res.error || '标记失败') }
+        if (res.ok) closeDetail()
+      } catch (e: any) {
+        diskResult.value = { ok: false, text: e.response?.data?.error || '标记失败' }
+      } finally {
+        markingFp.value = false
+        await loadResults()
+        loadNeedsDiskCount()
+      }
+    })
+}
+
+const ignoreModal = ref(false)
+const ignoreRows = ref<any[]>([])
+const ignoreLoading = ref(false)
+
+async function openIgnores() {
+  ignoreModal.value = true
+  ignoreLoading.value = true
+  try {
+    const res = await resultsApi.listIgnores()
+    ignoreRows.value = res.ok ? res.data : []
+  } finally {
+    ignoreLoading.value = false
+  }
+}
+
+async function revokeIgnore(row: any) {
+  const res = await resultsApi.deleteIgnore(row.id)
+  if (res.ok) ignoreRows.value = ignoreRows.value.filter(x => x.id !== row.id)
+  else diskResult.value = { ok: false, text: res.error || '撤销失败' }
+}
+
+function ignoreLabel(token: string) {
+  return evidenceItems(token)[0]?.label || token
+}
 const confirmBox = ref<{ title: string; message: string; confirmText: string; action: () => void } | null>(null)
 
 function askConfirm(title: string, message: string, confirmText: string, action: () => void) {
@@ -258,8 +324,137 @@ function runConfirm() {
   action?.()
 }
 
+// 只在还需要磁盘扫描时显示：待检测 / 检测失败（含磁盘扫描失败，可重试）；
+// 在运行中查出问题的（新发现 / 持续存在）且还没做过磁盘扫描的，可以用磁盘再核对一次。
+// 已经磁盘扫描完成的（正常、已清除、或已核对过的发现）不再显示
 function canDiskScan(r: any) {
-  return r.method === 'disk' || ['needs_disk_scan', 'detected', 'confirmed', 'error', 'unknown'].includes(r.status)
+  if (['needs_disk_scan', 'error', 'unknown'].includes(r.status)) return true
+  return ['detected', 'confirmed'].includes(r.status) && !String(r.method || '').includes('disk')
+}
+
+// ---- 批量磁盘扫描：在服务器后台执行（不同主机并行、同一主机逐台），关闭页面不中断；这里只负责发起、看进度、停止 ----
+const batch = ref<any | null>(null)
+const batchRunning = computed(() => !!batch.value?.running)
+const batchStopping = computed(() => !!batch.value?.stopping)
+const batchPercent = computed(() => (batch.value?.total ? Math.min(100, Math.round((batch.value.done / batch.value.total) * 100)) : 0))
+let batchTimer: number | null = null
+
+async function refreshBatch() {
+  const wasRunning = batchRunning.value
+  try {
+    const res = await resultsApi.diskBatchStatus()
+    if (res.ok) batch.value = res.data
+  } catch {}
+  if (batchRunning.value) {
+    if (batchTimer === null) batchTimer = window.setTimeout(() => { batchTimer = null; refreshBatch() }, 3000)
+    return
+  }
+  if (wasRunning && batch.value) {
+    const b = batch.value
+    const reasons = (b.reasons || []).map((r: any) => `${r[0]} ×${r[1]}`).join('；')
+    diskResult.value = {
+      ok: b.fail === 0,
+      text: `批量磁盘扫描${b.stopping ? '已停止' : '完成'}：成功 ${b.ok} 台` + (b.fail ? `，失败 ${b.fail} 台（${reasons}）` : '') + (b.stopping && b.done < b.total ? `，未扫描 ${b.total - b.done} 台` : ''),
+    }
+    await loadResults()
+    loadNeedsDiskCount()
+  }
+}
+
+function batchDiskScan() {
+  const hostName = filterHost.value ? (hostMap.value[filterHost.value] || `#${filterHost.value}`) : ''
+  askConfirm('批量磁盘扫描',
+    `将在服务器后台对${hostName ? `主机「${hostName}」上` : '所有主机上'}的待检测 VM 逐台执行只读磁盘扫描：不同主机同时进行，同一台主机一次只扫一台。\n每台约几秒到几分钟，会占用母机一定磁盘 IO。关闭或离开本页不会中断，可随时回来查看进度或停止。`,
+    '开始扫描',
+    async () => {
+      diskResult.value = null
+      try {
+        const res = await resultsApi.startDiskBatch(filterHost.value ?? undefined)
+        if (!res.ok) {
+          diskResult.value = { ok: false, text: res.error || '启动失败' }
+          return
+        }
+      } catch (e: any) {
+        diskResult.value = { ok: false, text: e.response?.data?.error || '启动失败' }
+        return
+      }
+      if (batchTimer !== null) { window.clearTimeout(batchTimer); batchTimer = null }
+      // 先标记为运行中再刷新，避免刷新时把「刚结束」误判成完成
+      batch.value = { ...(batch.value || {}), running: true }
+      await refreshBatch()
+    })
+}
+
+async function stopBatch() {
+  try {
+    const res = await resultsApi.stopDiskBatch()
+    if (!res.ok) diskResult.value = { ok: false, text: res.error || '停止失败' }
+  } catch {}
+  await refreshBatch()
+}
+
+const router = useRouter()
+
+// 状态还没查清（待检测 / 检测失败）的行
+function isUncertain(r: any) {
+  return ['needs_disk_scan', 'error', 'unknown'].includes(r?.status)
+}
+
+// 把检测证据整理成人可读清单，交给 AI 逐条核实
+function aiEvidenceText(r: any): string {
+  return evidenceItems(r?.evidence).map((t, i) => {
+    let s = `${i + 1}. ${t.label}`
+    if (t.desc) s += `（${t.desc}）`
+    if (t.items && t.items.length) s += `；明细：${t.items.join('、')}`
+    return s
+  }).join('\n')
+}
+
+// 单台 VM 的「AI 分析」跳转：查清不了的给排查提示词，已发现的带上证据明细让 AI 逐条核实
+function aiVmQuery(r: any) {
+  const hostName = hostMap.value[r.host_id] || `#${r.host_id}`
+  const uncertain = isUncertain(r)
+  const prompt = uncertain
+    ? `请分析 VM ${r.vmid}（主机「${hostName}」）滥用检测无法完成的原因。当前状态：${statusLabel(r.status)}，证据：${evidenceItems(r.evidence).map(t => t.label).join('、') || '-'}。\n请在宿主机上执行只读命令核查：qm config ${r.vmid} 的 ostype（判断是否为 Windows）、磁盘格式与存储类型、agent 配置，然后给出：1. 最可能的原因（Windows / 加密磁盘 / 文件系统不支持 / 活盘挂载不稳定 / 检查超时）；2. 下一步建议（关机后重扫磁盘、引导客户安装 qemu-guest-agent、人工确认系统类型）；3. 判断依据。只做只读操作，不要修改任何配置。`
+    : `滥用检测在 VM ${r.vmid}（主机「${hostName}」）发现可疑迹象，当前状态「${statusLabel(r.status)}」，检测方式：${methodLabel(r.method)}。证据如下：\n${aiEvidenceText(r) || '（无明细）'}\n\n请逐条核实以上每一项证据，不要直接采信检测结论：\n1. 从宿主机侧只读核查该 VM 的配置、磁盘、网络与进程痕迹，确认每条证据是否真实存在、现在是否仍然有效（例如程序文件、容器镜像、系统服务、目录、网络连接）；\n2. 逐项排除误报可能（通用软件重名、正常业务用途）；\n3. 给出总结论（确认滥用 / 疑似 / 误报）与处置建议（限制网络、通知客户、关机等），并说明判断依据。\n只做只读操作，不要修改任何配置。`
+  return {
+    path: '/ai',
+    query: {
+      tab: 'chat',
+      host_id: String(r.host_id),
+      vmid: String(r.vmid),
+      title: uncertain ? `AI 分析 VM ${r.vmid}` : `排查可疑 VM ${r.vmid}`,
+      prompt,
+    },
+  }
+}
+
+// 批量 AI 分析：把所有「待检测」的 VM 按主机分组交给一个 AI 会话逐台分析
+const batchAiLoading = ref(false)
+async function batchAiAnalyze() {
+  batchAiLoading.value = true
+  try {
+    const res = await resultsApi.list({ status: 'needs_disk_scan', limit: 100 })
+    const rows: any[] = res.ok ? (res.data || []).filter((r: any) => r.host_id) : []
+    if (!rows.length) {
+      diskResult.value = { ok: false, text: '没有待检测的 VM' }
+      return
+    }
+    const groups: Record<number, any[]> = {}
+    rows.forEach(r => { (groups[r.host_id] ||= []).push(r) })
+    const lines = Object.entries(groups).map(([hid, rs]) => {
+      const name = hostMap.value[Number(hid)] || `#${hid}`
+      const vms = rs.map(r => `VM ${r.vmid}（${evidenceItems(r.evidence).map(t => t.label).join('、') || '-'}）`).join('、')
+      return `主机「${name}」：${vms}`
+    })
+    const hostIds = Object.keys(groups).map(Number)
+    const prompt = `以下是滥用检测中 ${rows.length} 台「待检测」的 VM（运行中但没能完成检测，也没得出「正常 / 发现」的结论）：\n${lines.join('\n')}\n\n请批量分析：\n1. 逐台判断最可能的原因（可在各宿主机上执行只读命令核查，如 qm config <vmid> 看 ostype 判断是否为 Windows、磁盘格式与存储类型、agent 配置；VM 较多时分批核查，先给整体结论）；\n2. 按原因分组汇总（如：Windows 无 Guest Agent / Linux 未装 Guest Agent / GA 禁止执行命令 / 活盘扫描不稳定 / 疑似加密盘）；\n3. 逐台给出下一步建议（关机后重扫磁盘、安装 qemu-guest-agent 后重新扫描、人工确认客户系统类型等）；\n4. 最后输出一张清单：VMID | 主机 | 判断 | 建议。\n只做只读操作，不要修改任何配置。`
+    router.push({ path: '/ai', query: { tab: 'chat', host_ids: hostIds.join(','), title: `批量 AI 分析：${rows.length} 台待检测 VM`, prompt } })
+  } catch {
+    diskResult.value = { ok: false, text: '读取待检测列表失败' }
+  } finally {
+    batchAiLoading.value = false
+  }
 }
 
 async function triggerDiskScan(row: any) {
@@ -316,6 +511,7 @@ function getPageNumbers() {
         <p class="page-subtitle">查看所有 VM 的检测状态</p>
       </div>
       <div class="page-actions">
+        <button class="btn btn-secondary" @click="openIgnores">误报规则</button>
         <AppleSelect
           style="width: 170px;"
           v-model="filterHost"
@@ -332,10 +528,27 @@ function getPageNumbers() {
     </div>
 
     <!-- 无法进入 VM 检查时的提示 -->
-    <div v-if="needsDiskTotal > 0" class="card" style="margin-bottom: 16px; background: rgba(255,149,0,0.04); border: 1px solid rgba(255,149,0,0.15);">
-      <div style="font-weight: 600;">{{ needsDiskTotal }} 台 VM 没能查清</div>
-      <div style="font-size: 13px; color: var(--text-secondary); margin-top: 2px;">
-        VM 正在运行，但没有启用 Guest Agent、禁止执行命令、系统不支持（如 Windows），或检查超时。可启用 Guest Agent 后重新扫描、在下方逐台执行只读磁盘扫描，或在「定时扫描」中开启「QA 无法使用时进行磁盘检测」。
+    <div v-if="needsDiskTotal > 0 || batchRunning" class="card" style="margin-bottom: 16px; background: rgba(255,149,0,0.04); border: 1px solid rgba(255,149,0,0.15);">
+      <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+        <div style="flex: 1; min-width: 240px;">
+          <div style="font-weight: 600;">{{ batchRunning ? `批量磁盘扫描中：${batch.done}/${batch.total}` : `${needsDiskTotal} 台 VM 没能查清` }}</div>
+          <div v-if="batchRunning" style="margin-top: 8px;">
+            <div style="background: var(--border); border-radius: 4px; height: 6px; overflow: hidden;">
+              <div :style="{ width: batchPercent + '%', height: '100%', background: 'var(--accent)', borderRadius: '4px', transition: 'width 0.3s' }"></div>
+            </div>
+            <div style="font-size: 13px; color: var(--text-secondary); margin-top: 6px; line-height: 1.6;">
+              成功 {{ batch.ok }} 台<template v-if="batch.fail">，失败 {{ batch.fail }} 台</template>
+              <template v-if="batch.current && batch.current.length">　正在扫描：{{ batch.current.slice(0, 3).join('、') }}<template v-if="batch.current.length > 3"> 等 {{ batch.current.length }} 台</template></template>
+              <template v-if="batchStopping">　正在停止，当前这几台扫完后结束</template>
+            </div>
+          </div>
+          <div v-else style="font-size: 13px; color: var(--text-secondary); margin-top: 2px;">
+            VM 正在运行，但没有启用 Guest Agent、禁止执行命令、系统不支持（如 Windows），或检查超时。可启用 Guest Agent 后重新扫描、逐台或批量执行只读磁盘扫描，或在「定时扫描」中开启「QA 无法使用时进行磁盘检测」。
+          </div>
+        </div>
+        <button v-if="!batchRunning" class="btn btn-primary" :disabled="scanningId !== null" @click="batchDiskScan">批量磁盘扫描</button>
+        <button v-if="!batchRunning && needsDiskTotal > 0" class="btn btn-secondary" :disabled="batchAiLoading" @click="batchAiAnalyze">{{ batchAiLoading ? '准备中...' : '批量 AI 分析' }}</button>
+        <button v-else-if="batchRunning" class="btn btn-secondary" :disabled="batchStopping" @click="stopBatch">{{ batchStopping ? '正在停止...' : '停止' }}</button>
       </div>
     </div>
 
@@ -390,14 +603,20 @@ function getPageNumbers() {
                 </td>
                 <td data-label="首次发现" style="font-size: 13px; color: var(--text-secondary);">{{ formatTime(r.first_seen) }}</td>
                 <td data-label="最后检测" style="font-size: 13px; color: var(--text-secondary);">{{ formatTime(r.last_seen) }}</td>
-                <td class="m-card-actions" :class="{ 'm-card-hide': !canDiskScan(r) }">
-                  <div>
+                <td class="m-card-actions" :class="{ 'm-card-hide': !canDiskScan(r) && !isUncertain(r) }">
+                  <div style="display: flex; gap: 6px; flex-wrap: wrap;">
                     <button v-if="canDiskScan(r)"
                       class="btn btn-sm btn-secondary"
                       @click="triggerDiskScan(r)"
-                      :disabled="scanningId === r.id">
+                      :disabled="scanningId === r.id || batchRunning">
                       {{ scanningId === r.id ? '扫描中...' : '磁盘扫描' }}
                     </button>
+                    <router-link
+                      v-if="isUncertain(r) && r.host_id"
+                      class="btn btn-sm btn-secondary"
+                      style="text-decoration: none;"
+                      :to="aiVmQuery(r)"
+                    >AI 分析</router-link>
                   </div>
                 </td>
               </tr>
@@ -457,6 +676,35 @@ function getPageNumbers() {
       </div>
     </div>
 
+    <!-- 误报规则弹窗 -->
+    <div v-if="ignoreModal" class="modal-overlay" @click.self="ignoreModal = false">
+      <div class="modal" style="max-width: 640px;">
+        <div class="modal-header">误报规则</div>
+        <div class="modal-body">
+          <p style="font-size: 13px; color: var(--text-secondary); margin: 0 0 12px; line-height: 1.7;">
+            已标记为误报的规则只对「这台 VM、这批命中」生效；同一规则出现新文件或命中数量变化会重新告警。撤销后，下次扫描起恢复检测。
+          </p>
+          <div v-if="ignoreLoading" style="text-align: center; padding: 20px;"><div class="spinner" style="margin: 0 auto;"></div></div>
+          <p v-else-if="ignoreRows.length === 0" style="color: var(--text-secondary); font-size: 14px; margin: 0;">暂无误报规则</p>
+          <div v-else>
+            <div v-for="g in ignoreRows" :key="g.id"
+              style="display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 10px 0; border-top: 1px solid var(--border);">
+              <div style="min-width: 0;">
+                <div style="font-weight: 600; font-size: 14px;">VM {{ g.vmid }} · {{ g.host_name || `#${g.host_id}` }}</div>
+                <div style="font-size: 13px; margin-top: 2px;">{{ ignoreLabel(g.token) }}</div>
+                <div v-if="g.detail" style="font-size: 12px; color: var(--text-secondary); margin-top: 2px; word-break: break-all; max-height: 3.2em; overflow: hidden;">{{ g.detail }}</div>
+                <div style="font-size: 12px; color: var(--text-tertiary); margin-top: 2px;">{{ g.created_by || '-' }} · {{ formatTime(g.created_at) }}</div>
+              </div>
+              <button v-if="canMarkFalsePositive" class="btn btn-sm btn-danger" @click="revokeIgnore(g)">撤销</button>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-secondary" @click="ignoreModal = false">关闭</button>
+        </div>
+      </div>
+    </div>
+
     <!-- 检测详情弹窗 -->
     <div v-if="detailRow" class="modal-overlay" @click.self="closeDetail">
       <div ref="detailEl" class="modal" role="dialog" aria-modal="true" aria-labelledby="result-detail-title" tabindex="-1" style="max-width: 560px;">
@@ -470,7 +718,11 @@ function getPageNumbers() {
           <div v-if="evidenceItems(detailRow.evidence).length">
             <div v-for="t in evidenceItems(detailRow.evidence)" :key="t.raw"
               style="padding: 10px 14px; border: 1px solid var(--border); border-radius: 10px; margin-bottom: 8px;">
-              <div style="font-weight: 600; font-size: 14px;">{{ t.label }}</div>
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+                <div style="font-weight: 600; font-size: 14px;">{{ t.label }}</div>
+                <button v-if="canMarkRow(detailRow) && !NON_FINDING.includes(t.raw)" class="btn btn-sm btn-secondary" :disabled="markingFp"
+                  @click="askMarkFalsePositive(detailRow, [t.raw])">标记误报</button>
+              </div>
               <div style="font-size: 13px; color: var(--text-secondary); margin-top: 3px; line-height: 1.6;">
                 {{ t.desc || ('原始证据：' + t.raw) }}
               </div>
@@ -499,11 +751,13 @@ function getPageNumbers() {
             v-if="detailRow.host_id"
             class="btn btn-primary"
             style="text-decoration: none;"
-            :to="{ path: '/ai', query: { tab: 'chat', host_id: String(detailRow.host_id), vmid: String(detailRow.vmid), title: `排查可疑 VM ${detailRow.vmid}`, prompt: `滥用检测发现 VM ${detailRow.vmid} 状态为「${statusLabel(detailRow.status)}」，请从宿主机侧只读核查该 VM 的配置、磁盘 IO 与网络情况，并给出处置建议。` } }"
+            :to="aiVmQuery(detailRow)"
             @click="closeDetail"
           >
-            AI 诊断此 VM
+            {{ isUncertain(detailRow) ? 'AI 分析此 VM' : 'AI 诊断此 VM' }}
           </router-link>
+          <button v-if="canMarkRow(detailRow) && markableItems(detailRow).length > 1" class="btn btn-secondary"
+            :disabled="markingFp" @click="askMarkFalsePositive(detailRow, [])">全部标记为误报</button>
           <button class="btn btn-secondary" @click="closeDetail">关闭</button>
         </div>
       </div>

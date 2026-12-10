@@ -4,6 +4,7 @@
 #   chicken-check --all                                批量扫描：经 guest agent 进入运行中的 VM 检查
 #   chicken-check --vmid <id> [--disk] [--allow-running] 单台检查；--disk 只读检查磁盘（默认仅已关机，加 --allow-running 支持 QA 不可用的运行中 VM）
 #   chicken-check --root <目录>                        对一个目录做同样的文件检查（测试用）
+#   chicken-check --winroot <目录>                     对一个 Windows 目录做磁盘检查（测试用）
 #   chicken-check --check-agent | --version
 # 输出：JSON
 #
@@ -12,8 +13,11 @@
 #   卖流量程序：Honeygain、Pawns、URnetwork 等，命中任意一种即报告；只记录程序名和发现位置
 #   VPS 蜜罐程序：T-Pot、Cowrie、HFish、Dionaea、Endlessh、OpenCanary、DDoSPot 等常见蜜罐套件
 #   自定义特征：/etc/chicken-signatures.conf（平台下发）
+#   Windows VM：Guest Agent 在线但没有 bash 时，改用 PowerShell 只读检查进程、服务、已安装程序里的卖流量程序
+#   Windows 磁盘（无 GA）：临时小虚拟机用 ntfs3 只读挂载，按文件名查卖流量程序的安装目录
 # 对宿主机的约束：
 #   同时最多进入 4 台 VM（小机器更少）；1 分钟负载达到线程数时等待，开始 20 分钟后仍繁忙则跳过
+#   磁盘 IO 高峰（/proc/pressure/io 的 full avg10 ≥ 5）时跳过，不撞进 IO 风暴窗口
 #   磁盘只读接入一台临时小虚拟机，宿主机内核不解析客户的分区和文件系统，也不挂载它们；运行中 VM 优先走 LVM-thin 只读快照
 #   VM 内的检查最长 10 秒，到时间自己结束
 # 没查完时不会报告 clean
@@ -21,7 +25,7 @@
 
 set -uo pipefail
 
-CC_VERSION="18" # 须与后端 SCRIPT_VERSION 一致
+CC_VERSION="21" # 须与后端 SCRIPT_VERSION 一致
 SELF="$0"
 MODE="all"
 TARGET_VMID=""
@@ -42,6 +46,7 @@ while [[ $# -gt 0 ]]; do
         --disk) FORCE_DISK=true; shift ;;
         --allow-running) ALLOW_RUNNING=true; shift ;;
         --root) MODE="root"; TARGET_ROOT="${2:-}"; shift 2 ;;
+        --winroot) MODE="winroot"; TARGET_ROOT="${2:-}"; shift 2 ;;
         # 批量扫描的单台子进程：--oneline <vmid> <状态>
         --oneline) MODE="oneline"; TARGET_VMID="${2:-}"; VM_STATUS="${3:-}"; shift 3 ;;
         --check-agent) echo '{"ok":true,"agent":"installed"}'; exit 0 ;;
@@ -317,6 +322,26 @@ wait_idle() {
     done
 }
 
+# IO 风暴门控：/proc/pressure/io 的 full avg10 持续偏高说明磁盘正处于高峰窗口（实测平静期约 1.5、风暴期 10+）。
+# 此时磁盘扫描（挂载整盘 find+grep）又慢又会加重风暴，直接跳过
+IO_STORM_AVG10="${CHICKEN_IO_STORM_AVG10:-5}"
+io_storm() {
+    local line avg
+    line=$(grep '^full ' "$HOST_ROOT/proc/pressure/io" 2>/dev/null) || return 1
+    avg=${line#*avg10=}; avg=${avg%% *}
+    awk -v a="$avg" -v t="$IO_STORM_AVG10" 'BEGIN { exit !(a+0 >= t) }'
+}
+
+# 风暴期等待，到 CHICKEN_WAIT_UNTIL 仍不平静才放弃；返回 0 = 仍在风暴
+io_storm_wait() {
+    while io_storm; do
+        [ "$(date +%s)" -lt "${CHICKEN_WAIT_UNTIL:-0}" ] || return 0
+        echo
+        sleep 10
+    done
+    return 1
+}
+
 # 读取 VM 配置的当前段（快照段之前）和 UUID。读不到就不知道是哪台 VM，不能记录结果
 load_conf() {
     CONF=$(sed '/^\[/,$d' "$CONF_DIR/$TARGET_VMID.conf" 2>/dev/null) && [ -n "$CONF" ] || { ev="no_config"; return 1; }
@@ -334,6 +359,46 @@ set_result() { # 检查的输出 → 结果；$2=没有有效输出或没查完�
     esac
 }
 
+# Windows 检查（PowerShell）：与 Linux 版同一批卖流量程序名单，只读进程、服务、已安装程序
+# 以 UTF-16LE base64 传给 powershell -EncodedCommand，避免多层引号转义
+WIN_PS=$(cat <<'PSEOF'
+$ErrorActionPreference = 'SilentlyContinue'
+$kw = 'honeygain','traffmonetizer','repocket','earnapp','urnetwork','bitping','packetstream','proxyrack','peer2profit','packetshare','earnfm','mysterium','pawns'
+$hits = @()
+$procs = Get-Process | ForEach-Object { $_.Name }
+$svcs = Get-CimInstance Win32_Service | ForEach-Object { $_.Name + ' ' + $_.PathName }
+$apps = Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*','HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' | ForEach-Object { $_.DisplayName }
+foreach ($k in $kw) {
+  if ($procs -match $k) { $hits += "$k process" }
+  if ($svcs -match $k) { $hits += "$k service" }
+  if ($apps -match $k) { $hits += "$k installed" }
+}
+if ($hits.Count -gt 0) { Write-Output ("FOUND:farm:" + $hits.Count + " ##farm=" + ($hits -join ',')) } else { Write-Output 'CLEAN' }
+PSEOF
+)
+
+# Windows 磁盘检查：在临时小虚拟机里跑，R=只读挂载点。按文件名/目录名找卖流量程序，注册表不解析
+WIN_DISK_CHECK=$(cat <<'WINEOF'
+R="${R:-/sysroot}"
+dirs=()
+for p in "$R/Program Files" "$R/Program Files (x86)" "$R/ProgramData" "$R"/Users/*/AppData; do [ -d "$p" ] && dirs+=("$p"); done
+x=""; part="${P:-}"
+if [ ${#dirs[@]} -gt 0 ]; then
+  raw=$(timeout "${T:-60}" find "${dirs[@]}" -maxdepth 4 2>/dev/null </dev/null)
+  [ $? -eq 124 ] && part=1
+  x=$(echo "$raw" | grep -iE 'honeygain|traffmonetizer|repocket|earnapp|urnetwork|bitping|packetstream|proxyrack|peer2profit|packetshare|earnfm|mysterium|pawns([^a-z]|$)' | sed "s#^$R##" | sort -u | head -60)
+fi
+n=0; det=""
+for k in honeygain traffmonetizer repocket earnapp urnetwork bitping packetstream proxyrack peer2profit packetshare earnfm mysterium pawns; do
+  echo "$x" | grep -qiE "$k([^a-z]|\$|/)" || continue
+  n=$((n + 1)); det="$det$k files,"
+done
+if [ -n "$det" ]; then echo "FOUND:farm:$n ##farm=${det%,}"
+elif [ -n "$part" ]; then echo PARTIAL
+else echo CLEAN; fi
+WINEOF
+)
+
 check_vm_ga() {
     local b64 out
     b64=$(check_script | base64 | tr -d '\n')
@@ -345,7 +410,17 @@ check_vm_ga() {
     else
         out=$(grep -o '"out-data"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$out" | sed 's/^[^:]*:[[:space:]]*"//; s/"$//; s/\\n//g')
     fi
-    # 没有有效输出：执行被禁用、超时，或 VM 内没有 bash
+    if [ -z "$out" ]; then
+        # bash 不存在：Windows 的 Guest Agent 一样能执行命令。先用 cmd.exe 确认是 Windows 且 GA 可用，再跑 PowerShell 检查
+        local win b64ps
+        win=$(timeout "$GA_TIMEOUT" qm guest exec "$1" -- cmd.exe /c ver 2>/dev/null)
+        if grep -q '"out-data"' <<<"$win"; then
+            b64ps=$(printf '%s' "$WIN_PS" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')
+            out=$(timeout 45 qm guest exec "$1" -- powershell.exe -NoProfile -NonInteractive -EncodedCommand "$b64ps" 2>/dev/null)
+            out=$(grep -o '"out-data"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$out" | sed 's/^[^:]*:[[:space:]]*"//; s/"$//; s/\\n//g; s/\\r//g')
+        fi
+    fi
+    # 没有有效输出：执行被禁用或超时，bash 与 cmd.exe 都拿不到结果
     set_result "$out" needs_disk_scan ga_exec_disabled
 }
 
@@ -376,35 +451,60 @@ export PATH=/bin
 mkdir -p /proc /sys /dev /run/lock /sysroot
 mount -t proc p /proc; mount -t sysfs s /sys; mount -t devtmpfs d /dev
 rmdir /root # 内核自带的空目录
-modprobe -a virtio_pci virtio_blk dm_mod
-# 依次是 ext4、xfs、btrfs 的选项：都不回放日志
-mnt() { local o; for o in noload norecovery,nouuid rescue=nologreplay; do mount -o "ro,$o${3:+,$3}" "$1" "$2" && return 0; done; return 1; }
+modprobe -a virtio_pci virtio_blk dm_mod ntfs3
+# 依次是 ext4、xfs、btrfs 的选项：都不回放日志；NTFS 用 ntfs3 直接只读挂
+mnt() { local o; for o in noload norecovery,nouuid rescue=nologreplay; do mount -o "ro,$o${3:+,$3}" "$1" "$2" && return 0; done; [ -z "${3:-}" ] && mount -t ntfs3 -o ro "$1" "$2" && return 0; return 1; }
 other_mounts() {
   while read -r dev mp type opts _; do
     case "$dev" in "#"*|"") continue ;; /dev/sd*) dev="/dev/vd${dev#/dev/sd}" ;; /dev/disk/by-uuid/*) dev="UUID=${dev##*/}" ;; esac
     case "$mp:$type" in /:*|[!/]*|*:swap|*:tmpfs|*:proc|*:sysfs|*:devpts) continue ;; esac
     sub=""; case "$opts" in *subvol*=*) sub="subvol${opts#*subvol}"; sub="${sub%%,*}" ;; esac
-    case ",$opts," in *,bind,*|*,rbind,*) mount --bind "/sysroot$dev" "/sysroot$mp" ;; *) mnt "$dev" "/sysroot$mp" "$sub" ;; esac && continue
-    # 没挂上的地方可能有要检查的内容；启动分区、系统目录和光驱软驱除外
-    case "$mp/:$type:$dev" in /boot/*|/efi/*|/proc/*|/sys/*|/dev/*|/run/*|*iso9660*|*:/dev/sr*|*:/dev/cdrom*|*:/dev/fd*) ;; *) P=1 ;; esac
-  done < /sysroot/etc/fstab
+    case ",$opts," in *,bind,*|*,rbind,*) mount --bind "$SR$dev" "$SR$mp" ;; *) mnt "$dev" "$SR$mp" "$sub" ;; esac && continue
+    # 没挂上的地方可能有要检查的内容；启动分区、系统目录、光驱软驱和 /media /mnt 的可移动介质占位挂载点除外
+    case "$mp/:$type:$dev" in /boot/*|/efi/*|/proc/*|/sys/*|/dev/*|/run/*|/media/*|/mnt/*|*iso9660*|*:/dev/sr*|*:/dev/cdrom*|*:/dev/fd*|*:/dev/usbdisk*) ;; *) P=1 ;; esac
+  done < "$SR/etc/fstab"
   # 用 systemd 挂载的目录没有挂
-  grep -hs '^Where=' /sysroot/etc/systemd/system/*.mount | grep -qvE '=/(snap|var/snap|var/lib/snapd|tmp|boot|efi|run|sys|proc|dev)(/|$)' && P=1
+  grep -hs '^Where=' "$SR"/etc/systemd/system/*.mount | grep -qvE '=/(snap|var/snap|var/lib/snapd|tmp|boot|efi|run|sys|proc|dev|media|mnt)(/|$)' && P=1
   # 指向别处、这里打不开的软链
-  for dev in opt root home var usr/local var/lib opt/stacks var/lib/{docker,containers,incus,lxd}; do [ -L "/sysroot/$dev" ] && [ ! -e "/sysroot/$dev" ] && P=1; done
+  for dev in opt root home var usr/local var/lib opt/stacks var/lib/{docker,containers,incus,lxd}; do [ -L "$SR/$dev" ] && [ ! -e "$SR/$dev" ] && P=1; done
 }
 {
   echo READY
   lvm vgchange -ay --noudevsync --config 'activation{udev_sync=0 udev_rules=0} devices{use_devicesfile=0 obtain_device_list_from_udev=0}' >/dev/null
   for d in /dev/vd* /dev/mapper/*; do
+    # 只读头部 magic 识别加密盘（LUKS 前 4 字节；BitLocker 偏移 3 的 "-FVE-FS-"），不尝试解密、不做无谓挂载
+    if head -c 4 "$d" 2>/dev/null | grep -q LUKS || head -c 11 "$d" 2>/dev/null | grep -q FVE-FS; then
+      echo ENCRYPTED
+      continue
+    fi
+    # RouterOS / MikroTik：头部 512K 内有厂商标记；它有 ext4 分区但不是 Linux 发行版，挂上也查不了
+    if head -c 524288 "$d" 2>/dev/null | grep -qam1 -e RouterOS -e MikroTik; then
+      echo ROUTEROS
+      continue
+    fi
     for s in "" subvol=@ subvol=root; do
       mnt "$d" /sysroot "$s" || continue
-      if [ -f /sysroot/etc/passwd ]; then
+      # RouterOS 的第二特征：milo 引导器 / rw/rosmode.msg（厂商字符串不一定在头部 512K）
+      if [ -e /sysroot/bin/milo ] || [ -e /sysroot/rw/rosmode.msg ]; then
+        echo ROUTEROS
+        umount -R /sysroot
+        continue 2
+      fi
+      # 找不到系统根时，把下一层目录当 btrfs 子卷扫一遍（@、@rootfs、root 等名字都可能），谁有 etc/passwd 谁就是根
+      SR=/sysroot
+      if [ ! -f "$SR/etc/passwd" ] && [ ! -d "$SR/Windows/System32" ] && [ ! -d "$SR/windows/system32" ]; then
+        for sub in /sysroot/*/; do
+          if [ -f "${sub}etc/passwd" ] || [ -d "${sub}Windows/System32" ] || [ -d "${sub}windows/system32" ]; then SR="${sub%/}"; break; fi
+        done
+      fi
+      if [ -f "$SR/etc/passwd" ]; then
         # 绝对软链（如 /var/lib/docker → /data/docker）从这台小虚拟机的根目录解析：把客户系统的顶层目录链接过来。
         # /etc 和 /usr 除外：里面的 ld.so.preload、modprobe.d 会让这里的程序执行客户的代码
-        for e in /sysroot/*; do case "$e" in */etc|*/usr) ;; *) [ -e "/${e##*/}" ] || ln -s "$e" / ;; esac; done
+        for e in "$SR"/*; do case "$e" in */etc|*/usr) ;; *) [ -e "/${e##*/}" ] || ln -s "$e" / ;; esac; done
         P=""; other_mounts
-        P=$P R=/sysroot T=60 bash /check
+        P=$P R="$SR" T=60 bash /check
+      elif [ -d "$SR/Windows/System32" ] || [ -d "$SR/Windows/system32" ] || [ -d "$SR/windows/System32" ] || [ -d "$SR/windows/system32" ]; then
+        R="$SR" T=60 bash /wincheck
       fi
       umount -R /sysroot
     done
@@ -425,8 +525,8 @@ build_helper() {
         ldd "$p" | grep -oE '/[^ ]+'
     done | sort -u | xargs cp -L --parents -t "$r" || return 1
     ln -s ../bin/modprobe "$r/sbin/modprobe" # 内核按这个路径自动加载模块
-    (cd / && cp -R --parents "lib/modules/$KVER"/modules.* "lib/modules/$KVER"/kernel/{crypto,lib,arch/x86/{crypto,lib},fs/{ext4,jbd2,mbcache*,xfs,btrfs},drivers/{md,virtio,block/virtio*}} "$r")
-    printf '%s\n' "$HELPER_INIT" > "$r/init" && chmod +x "$r/init" && check_script > "$r/check" &&
+    (cd / && cp -R --parents "lib/modules/$KVER"/modules.* "lib/modules/$KVER"/kernel/{crypto,lib,arch/x86/{crypto,lib},fs/{ext4,jbd2,mbcache*,xfs,btrfs,ntfs3},drivers/{md,virtio,block/virtio*}} "$r")
+    printf '%s\n' "$HELPER_INIT" > "$r/init" && chmod +x "$r/init" && check_script > "$r/check" && printf '%s\n' "$WIN_DISK_CHECK" > "$r/wincheck" &&
         (cd "$r" && find . | cpio -o -H newc --quiet) > "$WORK/initrd"
 } 2>/dev/null
 
@@ -448,6 +548,7 @@ check_vm_disk() {
     fi
     grep -q '^lock:' <<<"$CONF" && { ev="vm_locked"; return; }
     { host_busy || awk '$1 == "MemAvailable:" { exit !($2 < 2097152) }' /proc/meminfo; } && { ev="host_busy"; return; }
+    io_storm && { ev="io_pressure"; return; }
     while IFS= read -r vol; do
         path=$(pvesm path "$vol" 2>/dev/null </dev/null)
         case "$path" in rbd:*) ;; *) [ -e "$path" ] || { ev="disk_unavailable"; return; } ;; esac
@@ -489,7 +590,14 @@ check_vm_disk() {
         sleep 1
     done
     wait "$HELPER_PID"; [ $? -eq 124 ] && echo PARTIAL >> "$WORK/out" # 到时限还没查完
-    grep -qs READY "$WORK/out" && set_result "$(cat "$WORK/out")" error no_linux_root
+    # 有加密盘且没读到任何可用系统：明确报告加密，而不是笼统的「没有找到 Linux 系统」
+    if grep -qs ENCRYPTED "$WORK/out" && ! grep -qsE 'FOUND:|CLEAN|PARTIAL' "$WORK/out"; then
+        st="error"; ev="encrypted_disk"
+    elif grep -qs ROUTEROS "$WORK/out" && ! grep -qsE 'FOUND:|CLEAN|PARTIAL' "$WORK/out"; then
+        st="error"; ev="routeros_vm"
+    else
+        grep -qs READY "$WORK/out" && set_result "$(cat "$WORK/out")" error no_linux_root
+    fi
     disk_cleanup
     if [ "$is_running" = false ] && [ "$(qm status "$vmid" 2>/dev/null)" != "status: stopped" ]; then
         st="error"; ev="vm_started"
@@ -511,11 +619,17 @@ case "$MODE" in
         R=$(readlink -f "$TARGET_ROOT") && [ -n "$R" ] && [ "$R" != / ] && R="$R" bash -c "$(check_script)" </dev/null
         exit
         ;;
+    winroot)
+        R=$(readlink -f "$TARGET_ROOT") && [ -n "$R" ] && [ "$R" != / ] && R="$R" bash -c "$WIN_DISK_CHECK" </dev/null
+        exit
+        ;;
     oneline)
         if ! load_conf; then
             st="skipped"
         elif [ "$VM_STATUS" != "running" ]; then
             st="skipped"; ev="vm_stopped"
+        elif io_storm_wait; then
+            st="skipped"; ev="io_pressure"
         elif ! wait_idle; then
             st="skipped"; ev="host_busy"
         elif timeout 3 qm guest cmd "$TARGET_VMID" ping &>/dev/null; then
@@ -549,23 +663,55 @@ export CHICKEN_WAIT_UNTIL="${CHICKEN_WAIT_UNTIL:-$(($(date +%s) + 1200))}"
 parallel=$((THREADS / 4)); [ "$parallel" -gt 4 ] && parallel=4; [ "$parallel" -lt 1 ] && parallel=1
 # 进度文件：每处理完一台写入「已处理数 已发现数」，供平台轮询
 PROGRESS_FILE="${CHICKEN_PROGRESS:-/dev/null}"
+# 结果文件：每查完一台就追加一行完整结果，平台重启或断线后能接着查（此时已持有锁，上次的脚本一定已退出）。
+# CHICKEN_RESUME=1 且文件在 24 小时内：保留其中「完整、非主机繁忙、这台 VM 现在仍在」的行，跳过这些 VM，并把它们并入本次输出；
+# 否则清空重来
+RESULTS_FILE="${CHICKEN_RESULTS:-}"
+skip=""
+if [ -n "$RESULTS_FILE" ]; then
+    if [ "${CHICKEN_RESUME:-}" = 1 ] && [ -n "$(find "$RESULTS_FILE" -mmin -1440 2>/dev/null)" ]; then
+        cur=$(awk 'NR>1 && $1 ~ /^[0-9]+$/ {print $1}' <<<"$list")
+        { grep '}$' "$RESULTS_FILE" | grep -v host_busy | CUR="$cur" awk 'BEGIN { n = split(ENVIRON["CUR"], a, "\n"); for (i = 1; i <= n; i++) c[a[i]] = 1 } match($0, /"vmid":"[0-9]+"/) { if (substr($0, RSTART + 8, RLENGTH - 9) in c) print }'; } 2>/dev/null > "$RESULTS_FILE.tmp"
+        # 写不出过滤后的文件（如 /run 已满）就不能信任旧文件：整台重扫
+        if mv -f "$RESULTS_FILE.tmp" "$RESULTS_FILE" 2>/dev/null; then
+            skip=$(grep -oE '"vmid":"[0-9]+"' "$RESULTS_FILE" | grep -oE '[0-9]+' | sort -u)
+        else
+            rm -f "$RESULTS_FILE.tmp" 2>/dev/null
+            : > "$RESULTS_FILE" 2>/dev/null || RESULTS_FILE=""
+        fi
+    else
+        : > "$RESULTS_FILE" 2>/dev/null || RESULTS_FILE=""
+    fi
+fi
 
 echo '{"results":['
-awk 'NR>1 && $1 ~ /^[0-9]+$/ {print $1, $(NF-3)}' <<<"$list" \
+SKIP="$skip" awk 'BEGIN { n = split(ENVIRON["SKIP"], a, "\n"); for (i = 1; i <= n; i++) s[a[i]] = 1 } NR>1 && $1 ~ /^[0-9]+$/ && !($1 in s) {print $1, $(NF-3)}' <<<"$list" \
     | xargs -r -P "${CHICKEN_PARALLEL:-$parallel}" -n 2 bash "$SELF" --oneline \
     | {
         sep=""; n=0; found=0
+        # 上次已查完的结果：直接并入本次输出，进度从它们之后算起
+        if [ -n "$skip" ]; then
+            while IFS= read -r line; do
+                printf '%s%s\n' "$sep" "$line"
+                sep=","
+                n=$((n + 1))
+                case "$line" in *'"detected"'*) found=$((found + 1)) ;; esac
+            done < "$RESULTS_FILE"
+            echo "$n $found" 2>/dev/null > "$PROGRESS_FILE" || true
+        fi
         while IFS= read -r line; do
             [ -z "$line" ] && { echo; continue; }
             n=$((n + 1))
             case "$line" in *'"detected"'*) found=$((found + 1)) ;; esac
             printf '%s%s\n' "$sep" "$line"
+            [ -n "$RESULTS_FILE" ] && printf '%s\n' "$line" >> "$RESULTS_FILE" 2>/dev/null
             sep=","
             echo "$n $found" 2>/dev/null > "$PROGRESS_FILE" || true
         done
     }
 rc=$?
 [ "$PROGRESS_FILE" = /dev/null ] || rm -f "$PROGRESS_FILE" # 先清理：连接已断开时下面的输出会让脚本退出
+[ $rc -eq 0 ] && [ -n "$RESULTS_FILE" ] && rm -f "$RESULTS_FILE" # 正常结束才删；中断时留给「继续」
 # 有子进程被杀时列表不完整：平台不能据此认为没出现的 VM 已删除
 [ $rc -eq 0 ] && echo ']}' || echo '],"error":"incomplete"}'
 exit 0

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { appConfirm } from '../dialog'
 import LoadError from '../components/LoadError.vue'
 import { ref, onMounted , watch } from 'vue'
 import { useRoute } from 'vue-router'
@@ -64,7 +65,7 @@ async function run(hostId: number, action: string, label: string) {
 }
 
 async function batchRun(action: string, label: string) {
-  if (!confirm(`将对所有已确认指纹的主机执行「${label}」，继续？`)) return
+  if (!(await appConfirm(`将对所有已确认指纹的主机执行「${label}」，继续？`))) return
   busy.value = 'batch'
   try {
     const res = await axios.post('/api/optimize/batch', { action })
@@ -75,7 +76,7 @@ async function batchRun(action: string, label: string) {
 }
 
 async function runUpgrade(hostId: number) {
-  if (!confirm('系统更新（dist-upgrade）不可回滚，确认执行？')) return
+  if (!(await appConfirm('系统更新（dist-upgrade）不可回滚，确认执行？'))) return
   run(hostId, 'upgrade', '系统更新')
 }
 
@@ -135,7 +136,7 @@ async function confirmTune() {
 }
 
 async function rollback(hostId: number, component: string) {
-  if (!confirm(`确定回滚 ${component === 'nosub' ? '一键初始化' : '参数优化'}？将恢复到上次备份。`)) return
+  if (!(await appConfirm(`确定回滚 ${component === 'nosub' ? '一键初始化' : '参数优化'}？将恢复到上次备份。`))) return
   busy.value = `${hostId}:rollback`
   try {
     const res = await axios.post(`/api/optimize/rollback/${hostId}`, { component })
@@ -233,7 +234,7 @@ function parseStatus(hostId: number) {
     </div>
 
     <!-- 参数优化：选择优化项 -->
-    <div v-if="tuneHost" class="modal-overlay" @click.self="tuneHost = null">
+    <div v-if="tuneHost" class="modal-overlay">
       <div class="modal" style="max-width: 480px;">
         <div class="modal-header">{{ tuneHost.name }} · 选择优化项{{ tuneBatch ? '（对每台主机生效）' : '' }}</div>
         <div class="modal-body">

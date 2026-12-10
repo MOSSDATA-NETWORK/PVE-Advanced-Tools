@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { appConfirm } from '../dialog'
 import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue'
 import { schedulesApi, hostsApi } from '../api'
 import { formatTime } from '../time'
@@ -184,7 +185,7 @@ async function toggleDiskFallback(row: any) {
 }
 
 async function remove(row: any) {
-  if (!confirm('确定删除这条定时扫描？')) return
+  if (!(await appConfirm('确定删除这条定时扫描？'))) return
   message.value = ''
   try {
     const res = await schedulesApi.delete(row.id)
@@ -269,7 +270,7 @@ async function remove(row: any) {
       </div>
     </div>
 
-    <div v-if="show" class="modal-overlay" @click.self="show = false">
+    <div v-if="show" class="modal-overlay">
       <div class="modal" role="dialog" aria-modal="true" aria-labelledby="schedule-dialog-title">
         <div class="modal-header" id="schedule-dialog-title">添加定时扫描</div>
         <div class="modal-body">

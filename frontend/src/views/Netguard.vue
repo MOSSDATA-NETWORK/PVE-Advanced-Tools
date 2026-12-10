@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { appConfirm } from '../dialog'
 import LoadError from '../components/LoadError.vue'
 import { ref, onMounted, computed, watch } from 'vue'
 import { useRoute } from 'vue-router'
@@ -115,7 +116,7 @@ async function delWhitelistRow(id: number) {
 }
 
 async function deployAll() {
-  if (!confirm('将把当前管控配置下发到所有生效主机，继续？')) return
+  if (!(await appConfirm('将把当前管控配置下发到所有生效主机，继续？'))) return
   const res = await netguardApi.deploy()
   if (res.ok) {
     showNotice(true, `已创建 ${res.jobs.length} 个下发任务，详见「任务中心」`)

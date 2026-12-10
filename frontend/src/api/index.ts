@@ -33,6 +33,7 @@ export const scansApi = {
   create: (hostId?: number, diskFallback = false) =>
     api.post('/scans', { host_id: hostId, disk_fallback: diskFallback }).then(r => r.data),
   stop: (id: number) => api.post(`/scans/${id}/stop`).then(r => r.data),
+  resume: (id: number) => api.post(`/scans/${id}/resume`).then(r => r.data),
 }
 
 export const schedulesApi = {
@@ -49,6 +50,13 @@ export const resultsApi = {
     api.get('/results', { params }).then(r => r.data),
   stats: () => api.get('/results/stats').then(r => r.data),
   history: (id: number) => api.get(`/results/${id}/history`).then(r => r.data),
+  diskBatchStatus: () => api.get('/results/disk-scan-batch').then(r => r.data),
+  startDiskBatch: (hostId?: number) => api.post('/results/disk-scan-batch', { host_id: hostId ?? null }).then(r => r.data),
+  stopDiskBatch: () => api.post('/results/disk-scan-batch/stop').then(r => r.data),
+  markFalsePositive: (id: number, tokens: string[] = []) =>
+    api.post(`/results/${id}/false-positive`, { tokens }).then(r => r.data),
+  listIgnores: () => api.get('/result-ignores').then(r => r.data),
+  deleteIgnore: (id: number) => api.delete(`/result-ignores/${id}`).then(r => r.data),
 }
 
 export const notificationsApi = {

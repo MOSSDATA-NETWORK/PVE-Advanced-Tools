@@ -78,6 +78,32 @@ pub async fn create(State(state): State<Arc<AppState>>, jar: CookieJar, Json(bod
     Json(json!({"ok": true, "data": scan, "message": "扫描已启动"}))
 }
 
+/// 继续中断（失败）的扫描：已扫完的主机跳过，其余主机接着扫
+pub async fn resume(State(state): State<Arc<AppState>>, jar: CookieJar, Path(id): Path<i64>) -> Json<Value> {
+    let actor = crate::audit::actor_from_cookie(&state.db, &jar).await;
+    let row: Option<(Option<i64>, i64)> = sqlx::query_as("SELECT host_id, disk_fallback FROM scans WHERE id = ? AND status = 'failed'")
+        .bind(id).fetch_optional(&state.db).await.ok().flatten();
+    let Some((host_id, disk_fallback)) = row else {
+        return Json(json!({"ok": false, "error": "只有失败（中断）的扫描可以继续"}));
+    };
+    // 条件更新防止并发重复继续
+    match sqlx::query("UPDATE scans SET status='running', error=NULL, completed_at=NULL WHERE id=? AND status='failed'")
+        .bind(id).execute(&state.db).await
+    {
+        Ok(r) if r.rows_affected() > 0 => {}
+        Ok(_) => return Json(json!({"ok": false, "error": "扫描状态已变化，请刷新后重试"})),
+        Err(e) => return Json(json!({"ok": false, "error": e.to_string()})),
+    }
+    crate::audit::log(&state.db, &actor, "scan.resume", Some("scan"), Some(id), None, None).await;
+    let state_clone = state.clone();
+    tokio::spawn(async move {
+        if let Err(e) = crate::detect::run_scan_with_options(state_clone, id, host_id, disk_fallback != 0).await {
+            tracing::error!("Scan {} resume failed: {}", id, e);
+        }
+    });
+    Json(json!({"ok": true, "message": "扫描已继续"}))
+}
+
 pub async fn stop(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> Json<Value> {
     // 将扫描状态标记为 stopped，检测循环会检查此状态并退出
     match sqlx::query("UPDATE scans SET status='stopped', completed_at=CURRENT_TIMESTAMP WHERE id=? AND status='running'")

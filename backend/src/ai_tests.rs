@@ -463,6 +463,7 @@ async fn test_kimi_r2_review_fixes_all_p0_p1_p2() {
         supports_vision: false,
         supports_tools: true,
         max_context_tokens: 128000,
+        effort: None,
     };
     let b401 = extract_error_brief(
         reqwest::StatusCode::UNAUTHORIZED,

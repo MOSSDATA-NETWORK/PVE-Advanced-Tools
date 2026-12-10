@@ -7,6 +7,7 @@ mod crypto;
 mod db;
 mod deploy;
 mod detect;
+mod disk_batch;
 mod hostkey;
 mod jobs;
 mod qos_policy;
@@ -60,7 +61,7 @@ async fn run_migrations(pool: &sqlx::SqlitePool) -> anyhow::Result<()> {
         .execute(pool)
         .await?;
 
-    let migrations: [(&str, &str); 20] = [
+    let migrations: [(&str, &str); 23] = [
         ("001_init", include_str!("../migrations/001_init.sql")),
         ("002_p0", include_str!("../migrations/002_p0.sql")),
         ("003_p1", include_str!("../migrations/003_p1.sql")),
@@ -81,6 +82,10 @@ async fn run_migrations(pool: &sqlx::SqlitePool) -> anyhow::Result<()> {
         ("018_qos_node_rules", include_str!("../migrations/018_qos_node_rules.sql")),
         ("019_qos_service_controls", include_str!("../migrations/019_qos_service_controls.sql")),
         ("020_qos_node_resources", include_str!("../migrations/020_qos_node_resources.sql")),
+        // 以下两条在上游 QoS 迁移合入前已在线上应用，名称不可改（迁移按名称记录）
+        ("016_ai_default_model", include_str!("../migrations/016_ai_default_model.sql")),
+        ("017_scan_resume_and_ignores", include_str!("../migrations/017_scan_resume_and_ignores.sql")),
+        ("021_ai_thinking_effort", include_str!("../migrations/021_ai_thinking_effort.sql")),
     ];
 
     for (name, sql) in migrations {

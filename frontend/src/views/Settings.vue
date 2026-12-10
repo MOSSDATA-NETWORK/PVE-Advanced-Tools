@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { appAlert, appConfirm } from '../dialog'
 import {ref, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { notificationsApi, versionApi, passkeyApi } from '../api'
@@ -201,12 +202,12 @@ async function testNotifications() {
     const res = await notificationsApi.test()
     if (res.ok) {
       const msgs = res.data.map((r: any) => `${r.type}: ${r.success ? '✅' : '❌'} ${r.message}`).join('\n')
-      alert(msgs || '没有启用的通知')
+      appAlert(msgs || '没有启用的通知')
     } else {
-      alert(res.error || '测试失败')
+      appAlert(res.error || '测试失败')
     }
   } catch (e: any) {
-    alert(e.response?.data?.error || '测试失败')
+    appAlert(e.response?.data?.error || '测试失败')
   } finally {
     testing.value = false
   }
@@ -229,11 +230,11 @@ function openChangePassword() {
 
 async function doChangePassword() {
   if (passwordForm.value.new_password.length < 8) {
-    alert('新密码至少8位')
+    appAlert('新密码至少8位')
     return
   }
   if (passwordForm.value.new_password !== passwordForm.value.confirm_password) {
-    alert('两次密码不一致')
+    appAlert('两次密码不一致')
     return
   }
   passwordLoading.value = true
@@ -243,14 +244,14 @@ async function doChangePassword() {
       new_password: passwordForm.value.new_password,
     })
     if (res.data.ok) {
-      alert('密码已修改，请重新登录')
       showPasswordModal.value = false
+      await appAlert('密码已修改，请重新登录')
       router.push('/login')
     } else {
-      alert(res.data.error)
+      appAlert(res.data.error)
     }
   } catch (e: any) {
-    alert(e.response?.data?.error || '修改失败')
+    appAlert(e.response?.data?.error || '修改失败')
   } finally {
     passwordLoading.value = false
   }
@@ -276,10 +277,10 @@ async function doResetTotpStep1() {
       totpQrDataUrl.value = await generateQrDataUrl(res.data.totp_uri)
       totpStep.value = 2
     } else {
-      alert(res.data.error)
+      appAlert(res.data.error)
     }
   } catch (e: any) {
-    alert(e.response?.data?.error || '操作失败')
+    appAlert(e.response?.data?.error || '操作失败')
   } finally {
     totpLoading.value = false
   }
@@ -291,13 +292,13 @@ async function doResetTotpStep3() {
   try {
     const res = await axios.post('/api/auth/totp/confirm', { code: totpCode.value })
     if (res.data.ok) {
-      alert('TOTP 已绑定')
+      appAlert('TOTP 已绑定')
       showTotpModal.value = false
     } else {
-      alert(res.data.error)
+      appAlert(res.data.error)
     }
   } catch (e: any) {
-    alert(e.response?.data?.error || '验证失败')
+    appAlert(e.response?.data?.error || '验证失败')
   } finally {
     totpLoading.value = false
   }
@@ -311,18 +312,18 @@ function onTotpCodeInput(e: Event) {
 }
 
 async function doDisableTotp() {
-  if (!confirm('确定禁用 TOTP？禁用后只能使用 Passkey 登录。')) return
+  if (!(await appConfirm('确定禁用 TOTP？禁用后只能使用 Passkey 登录。'))) return
   totpLoading.value = true
   try {
     const res = await axios.post('/api/auth/disable-totp', { password: totpPassword.value })
     if (res.data.ok) {
-      alert('TOTP 已禁用')
+      appAlert('TOTP 已禁用')
       showTotpModal.value = false
     } else {
-      alert(res.data.error)
+      appAlert(res.data.error)
     }
   } catch (e: any) {
-    alert(e.response?.data?.error || '操作失败')
+    appAlert(e.response?.data?.error || '操作失败')
   } finally {
     totpLoading.value = false
   }
@@ -349,7 +350,7 @@ async function registerPasskeyAction() {
     // 1. 获取注册挑战
     const startRes = await passkeyApi.registerStart()
     if (!startRes.ok) {
-      alert(startRes.error)
+      appAlert(startRes.error)
       return
     }
 
@@ -364,16 +365,16 @@ async function registerPasskeyAction() {
     // 3. 发送到服务器验证
     const finishRes = await passkeyApi.registerFinish(credential)
     if (finishRes.ok) {
-      alert('Passkey 注册成功！')
+      appAlert('Passkey 注册成功！')
       passkeyRegistered.value = true
     } else {
-      alert(finishRes.error || '注册失败')
+      appAlert(finishRes.error || '注册失败')
     }
   } catch (e: any) {
     if (e.name === 'NotAllowedError') {
-      alert('用户取消了 Passkey 注册')
+      appAlert('用户取消了 Passkey 注册')
     } else {
-      alert(e.message || '注册失败')
+      appAlert(e.message || '注册失败')
     }
   } finally {
     passkeyLoading.value = false
@@ -381,15 +382,15 @@ async function registerPasskeyAction() {
 }
 
 async function deletePasskey() {
-  if (!confirm('确定删除 Passkey？删除后只能使用用户名 + 密码 + TOTP 登录。')) return
+  if (!(await appConfirm('确定删除 Passkey？删除后只能使用用户名 + 密码 + TOTP 登录。'))) return
   passkeyLoading.value = true
   try {
     const res = await passkeyApi.delete()
     if (res.ok) {
-      alert('Passkey 已删除')
+      appAlert('Passkey 已删除')
       passkeyRegistered.value = false
     } else {
-      alert(res.error)
+      appAlert(res.error)
     }
   } finally {
     passkeyLoading.value = false
@@ -593,7 +594,7 @@ async function deletePasskey() {
     </div>
 
     <!-- Notification Modal -->
-    <div v-if="showModal" class="modal-overlay" @click.self="showModal = false">
+    <div v-if="showModal" class="modal-overlay">
       <div class="modal">
         <div class="modal-header">{{ editItem ? '编辑通知' : '添加通知' }}</div>
         <div class="modal-body">
@@ -640,7 +641,7 @@ async function deletePasskey() {
     </div>
 
     <!-- Change Password Modal -->
-    <div v-if="showPasswordModal" class="modal-overlay" @click.self="showPasswordModal = false">
+    <div v-if="showPasswordModal" class="modal-overlay">
       <div class="modal">
         <div class="modal-header">修改密码</div>
         <div class="modal-body">
@@ -667,7 +668,7 @@ async function deletePasskey() {
     </div>
 
     <!-- TOTP Modal -->
-    <div v-if="showTotpModal" class="modal-overlay" @click.self="showTotpModal = false">
+    <div v-if="showTotpModal" class="modal-overlay">
       <div class="modal">
         <div class="modal-header">TOTP 身份验证器</div>
         <div class="modal-body">

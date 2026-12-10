@@ -123,6 +123,22 @@ async function startScan() {
   }
 }
 
+const resumingId = ref<number | null>(null)
+async function resumeScan(scanId: number) {
+  resumingId.value = scanId
+  scanNotice.value = null
+  try {
+    const res = await scansApi.resume(scanId)
+    scanNotice.value = { ok: !!res.ok, text: res.ok ? `扫描 #${scanId} 已继续` : (res.error || '继续失败') }
+    await loadScans()
+    if (res.ok) startAutoRefresh()
+  } catch (e: any) {
+    scanNotice.value = { ok: false, text: e.response?.data?.error || '继续失败' }
+  } finally {
+    resumingId.value = null
+  }
+}
+
 async function stopScan(scanId: number) {
   try {
     const res = await scansApi.stop(scanId)
@@ -232,21 +248,24 @@ function getPageNumbers() {
                 </td>
                 <td class="m-card-hide" data-label="主机">{{ s.host_id ? (hostMap[s.host_id] || `主机 #${s.host_id}`) : '全部' }}</td>
                 <td data-label="状态">
-                  <div style="display: flex; flex-direction: column; align-items: flex-end; gap: 4px; min-width: 0;">
-                    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end;">
+                  <div class="scan-status">
+                    <div class="scan-status-row">
                       <span :class="['badge', statusBadge(s.status)]">{{ statusLabel(s.status) }}</span>
                       <template v-if="s.status === 'running'">
-                        <div v-if="s.total_vms > 0" style="flex: 1; min-width: 60px;">
-                          <div style="background: var(--border); border-radius: 4px; height: 6px; overflow: hidden;">
-                            <div :style="{ width: progressPercent(s) + '%', height: '100%', background: 'var(--accent)', borderRadius: '4px', transition: 'width 0.3s' }"></div>
+                        <div v-if="s.total_vms > 0" class="scan-progress">
+                          <div class="scan-progress-bar">
+                            <div :style="{ width: progressPercent(s) + '%' }"></div>
                           </div>
-                          <div style="font-size: 11px; color: var(--text-tertiary); margin-top: 2px;">
-                            {{ (s.ga_count || 0) + (s.disk_count || 0) }}/{{ s.total_vms }}
-                          </div>
+                          <span>{{ (s.ga_count || 0) + (s.disk_count || 0) }}/{{ s.total_vms }}</span>
                         </div>
                         <div v-else class="spinner" style="width: 14px; height: 14px; border-width: 2px;"></div>
                         <button class="btn btn-sm btn-danger" @click="stopScan(s.id)" title="停止扫描">停止</button>
                       </template>
+                      <button v-else-if="s.status === 'failed'" class="btn btn-sm btn-primary"
+                        :disabled="resumingId === s.id" @click="resumeScan(s.id)"
+                        title="已查完的 VM 不再重查，只继续没查完的">
+                        {{ resumingId === s.id ? '继续中...' : '继续扫描' }}
+                      </button>
                     </div>
                     <div v-if="s.error" class="scan-error" :class="{ failed: s.status === 'failed' }">{{ s.error }}</div>
                   </div>
@@ -307,18 +326,53 @@ function getPageNumbers() {
 </template>
 
 <style scoped>
+.scan-status {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+.scan-status-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.scan-progress {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+.scan-progress-bar {
+  width: 72px;
+  height: 6px;
+  border-radius: 4px;
+  background: var(--border);
+  overflow: hidden;
+}
+.scan-progress-bar > div {
+  height: 100%;
+  border-radius: 4px;
+  background: var(--accent);
+  transition: width 0.3s;
+}
 .scan-error {
-  margin-top: 4px;
-  font-size: 13px;
-  line-height: 1.4;
-  min-width: 160px;
-  max-width: 320px;
+  max-width: 300px;
+  padding: 3px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.5;
   white-space: normal;
   overflow-wrap: anywhere;
   color: var(--text-secondary);
+  background: var(--border);
 }
 .scan-error.failed {
   color: var(--red);
+  background: rgba(255, 59, 48, 0.08);
 }
 .pagination {
   display: flex;

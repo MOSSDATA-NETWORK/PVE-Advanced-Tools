@@ -6,6 +6,8 @@ export interface AppleSelectOption {
   label: string
   desc?: string
   disabled?: boolean
+  /** 分组标题：相邻且同名的选项归为一组，组首显示标题 */
+  group?: string
 }
 
 const props = withDefaults(defineProps<{
@@ -207,9 +209,9 @@ onBeforeUnmount(removeGlobalListeners)
         role="listbox"
         @keydown="handleKeydown"
       >
+        <template v-for="(opt, idx) in options" :key="`${String(opt.value)}-${idx}`">
+        <div v-if="opt.group && opt.group !== options[idx - 1]?.group" class="apple-select-group" role="presentation">{{ opt.group }}</div>
         <button
-          v-for="(opt, idx) in options"
-          :key="`${String(opt.value)}-${idx}`"
           type="button"
           class="apple-select-option"
           :class="{
@@ -238,6 +240,7 @@ onBeforeUnmount(removeGlobalListeners)
             <path d="M3.5 8.5L6.5 11.5L12.5 4.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
         </button>
+        </template>
       </div>
     </Teleport>
   </div>
@@ -395,6 +398,18 @@ onBeforeUnmount(removeGlobalListeners)
 .apple-select-option-active .apple-select-option-label {
   color: var(--accent);
   font-weight: 600;
+}
+
+.apple-select-group {
+  padding: 8px 10px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-tertiary, var(--text-secondary));
+}
+.apple-select-group:not(:first-child) {
+  margin-top: 4px;
+  border-top: 1px solid var(--border, rgba(0, 0, 0, 0.06));
 }
 
 .apple-select-option-desc {

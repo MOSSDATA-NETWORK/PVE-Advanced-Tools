@@ -114,7 +114,11 @@ pub fn required_role(method: &Method, path: &str) -> Role {
 
     let is_team_admin = path.starts_with("/team/");
 
-    if is_host_admin || is_notify_or_alert_admin || is_team_admin {
+    // 误报白名单会让检测放行，只有管理员及以上能改
+    let is_ignore_admin = (*method != Method::GET && path.starts_with("/result-ignores"))
+        || (*method == Method::POST && path.starts_with("/results/") && path.ends_with("/false-positive"));
+
+    if is_host_admin || is_notify_or_alert_admin || is_team_admin || is_ignore_admin {
         return Role::Admin;
     }
 

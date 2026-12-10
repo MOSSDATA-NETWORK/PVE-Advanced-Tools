@@ -6,6 +6,8 @@ use std::time::Duration;
 use tokio::time::Instant;
 use crate::{db, deploy, AppState};
 
+pub mod ignore;
+
 /// 一台主机的扫描时限（脚本在主机繁忙时最多等待 20 分钟）
 const SCAN_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
@@ -33,7 +35,7 @@ pub struct Event {
     pub text: String,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Counts {
     total: i64,
     ga: i64,
@@ -57,6 +59,12 @@ pub fn parse_output(output: &str) -> anyhow::Result<ScriptOutput> {
 /// 与上次结果比对并保存。返回保存的状态（None = 没有改动）和需要通知的变化
 pub async fn apply_result(pool: &SqlitePool, scan_id: i64, host_id: i64, r: &ScriptResult) -> anyhow::Result<(Option<&'static str>, Vec<Event>)> {
     let mut events = Vec::new();
+    // 面板侧误报白名单：已确认的误报规则不算发现
+    let adjusted;
+    let r = match if r.status == "detected" { ignore::apply(pool, host_id, r).await? } else { None } {
+        Some(a) => { adjusted = a; &adjusted }
+        None => r,
+    };
     // 读不到 VM 配置就不知道是哪台 VM
     if r.evidence == "no_config" {
         return Ok((None, events));
@@ -160,6 +168,8 @@ pub async fn run_scan_with_options(
     host_id: Option<i64>,
     disk_fallback: bool,
 ) -> anyhow::Result<()> {
+    let _ = sqlx::query("UPDATE scans SET disk_fallback = ? WHERE id = ?")
+        .bind(disk_fallback as i64).bind(scan_id).execute(&state.db).await;
     let r = scan_hosts(&state, scan_id, host_id, disk_fallback).await;
     if let Err(e) = &r {
         let _ = db::fail_scan(&state.db, scan_id, &e.to_string()).await;
@@ -168,6 +178,9 @@ pub async fn run_scan_with_options(
 }
 
 async fn scan_hosts(state: &AppState, scan_id: i64, host_id: Option<i64>, disk_fallback: bool) -> anyhow::Result<()> {
+    // 已有开始时间 = 这是「继续」的扫描（新扫描由 start_scan 首次写入）
+    let resuming: bool = sqlx::query_scalar("SELECT started_at IS NOT NULL FROM scans WHERE id = ?")
+        .bind(scan_id).fetch_one(&state.db).await.unwrap_or(false);
     db::start_scan(&state.db, scan_id).await?;
     let hosts = match host_id {
         Some(hid) => vec![db::get_host(&state.db, hid).await?],
@@ -175,12 +188,31 @@ async fn scan_hosts(state: &AppState, scan_id: i64, host_id: Option<i64>, disk_f
     };
 
     // 扫描记录的统计 = 所有主机相加
+    // 「继续」时跳过已扫完的主机，统计接着累加
     let mut sum = Counts::default();
+    let mut done_hosts: Vec<i64> = Vec::new();
+    let finished: Vec<(i64, i64, i64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT host_id, total, ga, disk, found, busy FROM scan_hosts WHERE scan_id = ?",
+    ).bind(scan_id).fetch_all(&state.db).await?;
+    for (hid, total, ga, disk, found, busy) in finished {
+        done_hosts.push(hid);
+        sum.total += total; sum.ga += ga; sum.disk += disk; sum.found += found; sum.busy += busy;
+    }
     let mut problems: Vec<String> = Vec::new();
-    let mut completed = false;
-    for host in hosts.iter().filter(|h| h.agent_deployed) {
-        match scan_host(state, scan_id, host, &mut sum, disk_fallback).await {
-            Ok(true) => completed = true,
+    // 继续时：本轮至少一台成功，或已经没有剩余主机，才算完成；剩余主机全部失败仍保持「失败」可再继续
+    let remaining = hosts.iter().filter(|h| h.agent_deployed && !done_hosts.contains(&h.id)).count();
+    let mut completed = !done_hosts.is_empty() && remaining == 0;
+    for host in hosts.iter().filter(|h| h.agent_deployed && !done_hosts.contains(&h.id)) {
+        let before = sum;
+        match scan_host(state, scan_id, host, &mut sum, disk_fallback, resuming).await {
+            Ok(true) => {
+                completed = true;
+                let _ = sqlx::query("INSERT OR REPLACE INTO scan_hosts (scan_id, host_id, total, ga, disk, found, busy) VALUES (?, ?, ?, ?, ?, ?, ?)")
+                    .bind(scan_id).bind(host.id)
+                    .bind(sum.total - before.total).bind(sum.ga - before.ga).bind(sum.disk - before.disk)
+                    .bind(sum.found - before.found).bind(sum.busy - before.busy)
+                    .execute(&state.db).await;
+            }
             Ok(false) => {
                 tracing::info!("Scan {} stopped by user", scan_id);
                 return Ok(());
@@ -206,7 +238,7 @@ async fn scan_hosts(state: &AppState, scan_id: i64, host_id: Option<i64>, disk_f
 }
 
 /// 扫描一台主机，统计累加到 sum。返回 false = 用户已停止
-async fn scan_host(state: &AppState, scan_id: i64, host: &db::Host, sum: &mut Counts, disk_fallback: bool) -> anyhow::Result<bool> {
+async fn scan_host(state: &AppState, scan_id: i64, host: &db::Host, sum: &mut Counts, disk_fallback: bool, resuming: bool) -> anyhow::Result<bool> {
     // 指纹未确认的主机不连接（防中间人）
     if host.host_key_status.as_deref() != Some("confirmed") {
         anyhow::bail!("指纹未确认");
@@ -216,7 +248,7 @@ async fn scan_host(state: &AppState, scan_id: i64, host: &db::Host, sum: &mut Co
         host.ssh_key_encrypted.as_deref(),
         &state.master_key,
     )?;
-    let output = run_script(state, scan_id, host, &auth, sum).await;
+    let output = run_script(state, scan_id, host, &auth, sum, resuming).await;
     let _ = db::update_host_status(&state.db, host.id, if output.is_ok() { "online" } else { "error" }).await;
     let Some(output) = output? else { return Ok(false) };
 
@@ -307,9 +339,13 @@ async fn scan_host(state: &AppState, scan_id: i64, host: &db::Host, sum: &mut Co
 }
 
 /// 在主机上运行脚本并等待输出，期间更新进度。None = 用户已停止
-async fn run_script(state: &AppState, scan_id: i64, host: &db::Host, auth: &deploy::SshAuth, sum: &Counts) -> anyhow::Result<Option<String>> {
+async fn run_script(state: &AppState, scan_id: i64, host: &db::Host, auth: &deploy::SshAuth, sum: &Counts, resuming: bool) -> anyhow::Result<Option<String>> {
     let (addr, port, user, kh) = (&host.host, host.port as u16, &host.username, Some(state.known_hosts_path.as_str()));
     deploy::ensure_script(addr, port, user, auth, kh).await?;
+
+    // 继续：结果文件由脚本自己读取并并入输出；文件缺失、超过 24 小时或平台读不到时，脚本会整台重扫（兜底）
+    let results_file = format!("/run/chicken-results-{}", scan_id);
+    let resume_env = if resuming { "CHICKEN_RESUME=1 " } else { "" };
 
     // VM 总数，用于显示进度
     let vms: i64 = deploy::ssh_exec_kh_tolerant(addr, port, user, auth, "qm list | awk 'NR>1' | wc -l", kh).await
@@ -318,7 +354,7 @@ async fn run_script(state: &AppState, scan_id: i64, host: &db::Host, auth: &depl
 
     // 脚本每处理完一台 VM 把「已处理数 已发现数」写入进度文件
     let progress_file = format!("/run/chicken-progress-{}", scan_id);
-    let cmd = format!("CHICKEN_PROGRESS={} chicken-check --all", progress_file);
+    let cmd = format!("CHICKEN_PROGRESS={} CHICKEN_RESULTS={} {}chicken-check --all", progress_file, results_file, resume_env);
     let read_progress = format!("cat {}", progress_file);
     let scan = deploy::ssh_exec_kh_tolerant(addr, port, user, auth, &cmd, kh);
     tokio::pin!(scan);
