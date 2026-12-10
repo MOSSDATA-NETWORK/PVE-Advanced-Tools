@@ -415,7 +415,7 @@ function aiVmQuery(r: any) {
   const hostName = hostMap.value[r.host_id] || `#${r.host_id}`
   const uncertain = isUncertain(r)
   const prompt = uncertain
-    ? `请分析 VM ${r.vmid}（主机「${hostName}」）滥用检测无法完成的原因。当前状态：${statusLabel(r.status)}，证据：${evidenceItems(r.evidence).map(t => t.label).join('、') || '-'}。\n请在宿主机上执行只读命令核查：qm config ${r.vmid} 的 ostype（判断是否为 Windows）、磁盘格式与存储类型、agent 配置，然后给出：1. 最可能的原因（Windows / 加密磁盘 / 文件系统不支持 / 活盘挂载不稳定 / 检查超时）；2. 下一步建议（关机后重扫磁盘、引导客户安装 qemu-guest-agent、人工确认系统类型）；3. 判断依据。只做只读操作，不要修改任何配置。`
+    ? `请分析 VM ${r.vmid}（主机「${hostName}」）滥用检测无法完成的原因。当前状态：${statusLabel(r.status)}，证据：${evidenceItems(r.evidence).map(t => t.label).join('、') || '-'}。\n可用通道：vm_inspect 查配置（ostype 仅是开通时的标签，仅供参考）；GA 可用时查 QGA 基础信息；GA 不可用或执行失败时，直接调用 vm_disk_scan 做只读磁盘扫描——这是滥用检测的标配通道（临时小虚拟机只读挂载客户盘，能识别 Linux/Windows/加密盘/RouterOS，不需要 Guest Agent、不需要租户工单授权，结果自动入库）。\n给出：1. 最可能的原因与判断依据；2. 磁盘扫描发现的滥用证据（如有）；3. 下一步建议。只做只读操作，不要修改任何配置。`
     : `滥用检测在 VM ${r.vmid}（主机「${hostName}」）发现可疑迹象，当前状态「${statusLabel(r.status)}」，检测方式：${methodLabel(r.method)}。证据如下：\n${aiEvidenceText(r) || '（无明细）'}\n\n请逐条核实以上每一项证据，不要直接采信检测结论：\n1. 从宿主机侧只读核查该 VM 的配置、磁盘、网络与进程痕迹，确认每条证据是否真实存在、现在是否仍然有效（例如程序文件、容器镜像、系统服务、目录、网络连接）；\n2. 逐项排除误报可能（通用软件重名、正常业务用途）；\n3. 给出总结论（确认滥用 / 疑似 / 误报）与处置建议（限制网络、通知客户、关机等），并说明判断依据。\n只做只读操作，不要修改任何配置。`
   return {
     path: '/ai',
@@ -448,7 +448,7 @@ async function batchAiAnalyze() {
       return `主机「${name}」：${vms}`
     })
     const hostIds = Object.keys(groups).map(Number)
-    const prompt = `以下是滥用检测中 ${rows.length} 台「待检测」的 VM（运行中但没能完成检测，也没得出「正常 / 发现」的结论）：\n${lines.join('\n')}\n\n请批量分析：\n1. 逐台判断最可能的原因（可在各宿主机上执行只读命令核查，如 qm config <vmid> 看 ostype 判断是否为 Windows、磁盘格式与存储类型、agent 配置；VM 较多时分批核查，先给整体结论）；\n2. 按原因分组汇总（如：Windows 无 Guest Agent / Linux 未装 Guest Agent / GA 禁止执行命令 / 活盘扫描不稳定 / 疑似加密盘）；\n3. 逐台给出下一步建议（关机后重扫磁盘、安装 qemu-guest-agent 后重新扫描、人工确认客户系统类型等）；\n4. 最后输出一张清单：VMID | 主机 | 判断 | 建议。\n只做只读操作，不要修改任何配置。`
+    const prompt = `以下是滥用检测中 ${rows.length} 台「待检测」的 VM（运行中但没能完成检测，也没得出「正常 / 发现」的结论）：\n${lines.join('\n')}\n\n请批量分析：\n1. 逐台调用 vm_disk_scan 做只读磁盘扫描——这是滥用检测的标配通道（临时小虚拟机只读挂载客户盘，识别 Linux/Windows/加密盘/RouterOS 并检查滥用特征），不需要 Guest Agent、不需要租户授权，结果自动入库；同主机串行、不同主机可分批；失败会返回具体原因（如加密盘、IO 高峰），不要逐台做 QGA 探测浪费次数；\n2. 按结果分组汇总（正常 / 发现滥用 / Windows / 加密盘 / RouterOS / 其他原因）；\n3. 对有滥用证据的 VM 给出处置建议，对查不了的给出人工跟进建议；\n4. 最后输出一张清单：VMID | 主机 | 结论 | 建议。\n只做只读操作，不要修改任何配置。`
     router.push({ path: '/ai', query: { tab: 'chat', host_ids: hostIds.join(','), title: `批量 AI 分析：${rows.length} 台待检测 VM`, prompt } })
   } catch {
     diskResult.value = { ok: false, text: '读取待检测列表失败' }

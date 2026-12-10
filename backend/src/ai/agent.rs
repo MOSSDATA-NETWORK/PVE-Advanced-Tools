@@ -241,7 +241,13 @@ async fn run_agent_loop(
     let mut pending_tool_images: std::collections::HashMap<String, Vec<ImageAttachment>> = std::collections::HashMap::new();
     let mut created_any_approval = false;
 
-    for _step in 0..settings.max_steps_per_turn {
+    let mut step_no: i64 = 0;
+    loop {
+        // 0 = 不限步数（批量分析多台 VM 时由用户显式放开）
+        if settings.max_steps_per_turn > 0 && step_no >= settings.max_steps_per_turn {
+            break;
+        }
+        step_no += 1;
         if *cancel_rx.borrow() {
             return Err(anyhow::anyhow!("操作已由用户取消"));
         }

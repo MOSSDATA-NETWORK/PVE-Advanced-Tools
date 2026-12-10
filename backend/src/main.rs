@@ -61,7 +61,7 @@ async fn run_migrations(pool: &sqlx::SqlitePool) -> anyhow::Result<()> {
         .execute(pool)
         .await?;
 
-    let migrations: [(&str, &str); 23] = [
+    let migrations: [(&str, &str); 24] = [
         ("001_init", include_str!("../migrations/001_init.sql")),
         ("002_p0", include_str!("../migrations/002_p0.sql")),
         ("003_p1", include_str!("../migrations/003_p1.sql")),
@@ -86,6 +86,7 @@ async fn run_migrations(pool: &sqlx::SqlitePool) -> anyhow::Result<()> {
         ("016_ai_default_model", include_str!("../migrations/016_ai_default_model.sql")),
         ("017_scan_resume_and_ignores", include_str!("../migrations/017_scan_resume_and_ignores.sql")),
         ("021_ai_thinking_effort", include_str!("../migrations/021_ai_thinking_effort.sql")),
+        ("022_ai_session_limits", include_str!("../migrations/022_ai_session_limits.sql")),
     ];
 
     for (name, sql) in migrations {

@@ -142,6 +142,18 @@ pub fn build_tool_specs(provider: &ProviderConfig, allow_tenant_screenshot: bool
             }),
         },
         ToolSpec {
+            name: "vm_disk_scan".into(),
+            description: "滥用检测的标配通道：对指定 VM 做只读磁盘扫描（临时小虚拟机只读挂载客户盘，识别 Linux/Windows/加密盘/RouterOS 并检查滥用特征）。无需 Guest Agent、无需租户授权；结果自动写入检测结果库。每台约几秒到几分钟，同主机请串行调用。".into(),
+            parameters: json!({
+                "type": "object",
+                "required": ["vmid"],
+                "properties": {
+                    "host_id": {"type": "integer"},
+                    "vmid": {"type": "string"}
+                }
+            }),
+        },
+        ToolSpec {
             name: "vm_qga_info".into(),
             description: "通过 QGA 查询 VM 基础只读信息（ping、osinfo、fsinfo、network-get-interfaces），不执行客户机内部命令。".into(),
             parameters: json!({
@@ -445,6 +457,19 @@ pub async fn assert_tenant_auth_active(
 }
 
 /// 累计并检查会话 SSH 调用上限，同时执行每主机 1 并发读限流 + 远端 setsid/run_id 包装
+/// AI 会话的 SSH 连接复用：同一台主机一条 ControlMaster 长连接，避免每次工具调用都重新建连认证
+async fn ai_ssh_control_path(ctx: &ToolExecCtx<'_>, host_id: i64) -> Option<String> {
+    let dir = std::path::Path::new(&ctx.state.known_hosts_path).parent()?.join("ai-ssh");
+    tokio::fs::create_dir_all(&dir).await.ok()?;
+    // 仅 root 可读写，防止本机其他用户劫持复用连接
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).await;
+    }
+    Some(dir.join(format!("cm-{}-{}.sock", ctx.session_id, host_id)).to_string_lossy().into_owned())
+}
+
 async fn run_host_ssh_readonly(
     ctx: &ToolExecCtx<'_>,
     host_id: i64,
@@ -457,9 +482,9 @@ async fn run_host_ssh_readonly(
         .fetch_one(&ctx.state.db)
         .await
         .unwrap_or(0);
-    if cur_calls >= ctx.max_ssh_calls {
+    if ctx.max_ssh_calls > 0 && cur_calls >= ctx.max_ssh_calls {
         return Err(anyhow::anyhow!(
-            "当前会话已达 SSH 诊断次数上限（{} 次），请新开会话或调高设置上限",
+            "当前会话已达 SSH 诊断次数上限（{} 次），请新开会话或调高设置上限（0 = 不限）",
             ctx.max_ssh_calls
         ));
     }
@@ -497,6 +522,7 @@ async fn run_host_ssh_readonly(
     .execute(&ctx.state.db)
     .await;
 
+    let control_path = ai_ssh_control_path(ctx, host_id).await;
     let res = crate::deploy::ssh_exec_with_stdin(
         &host.host,
         host.port as u16,
@@ -509,6 +535,7 @@ async fn run_host_ssh_readonly(
         &run_id,
         512 * 1024,
         Some(ctx.cancel_rx.clone()),
+        control_path.as_deref(),
     )
     .await;
 
@@ -551,9 +578,9 @@ async fn run_host_ssh_readonly_bytes(
         .fetch_one(&ctx.state.db)
         .await
         .unwrap_or(0);
-    if cur_calls >= ctx.max_ssh_calls {
+    if ctx.max_ssh_calls > 0 && cur_calls >= ctx.max_ssh_calls {
         return Err(anyhow::anyhow!(
-            "当前会话已达 SSH 诊断次数上限（{} 次），请新开会话或调高设置上限",
+            "当前会话已达 SSH 诊断次数上限（{} 次），请新开会话或调高设置上限（0 = 不限）",
             ctx.max_ssh_calls
         ));
     }
@@ -1057,6 +1084,17 @@ grep ":{v}:" /var/log/pve/tasks/index /var/log/pve/tasks/active 2>/dev/null | ta
             // 按白名单剥离 qm config 中的敏感/租户字段
             let filtered = filter_qm_section_in_output(&raw_out);
             let full = format!("宿主机「{}」(#{}) VM {} 宿主机侧诊断：\n{}", hname, host_id, vmid, filtered);
+            wrap_and_store_output(ctx, ip_mapper, Some(host_id), tool_name, &full, true).await
+        }
+
+        "vm_disk_scan" => {
+            let host_id = resolve_target_host_id(ctx, args.get("host_id").and_then(|v| v.as_i64())).await?;
+            let vmid = resolve_vmid(ctx, args.get("vmid").and_then(|v| v.as_str()))?;
+            let host = crate::db::get_host(&ctx.state.db, host_id).await?;
+            // 滥用检测标配通道：只读磁盘扫描，不走 QGA、不需要租户授权，结果直接入库
+            let msg = crate::api::hosts::scan_one_vm(&ctx.state, &host, &vmid, true, Some(&ctx.user.username)).await
+                .map_err(anyhow::Error::msg)?;
+            let full = format!("宿主机「{}」(#{}) VM {} 磁盘扫描：{}", host.name, host_id, vmid, msg);
             wrap_and_store_output(ctx, ip_mapper, Some(host_id), tool_name, &full, true).await
         }
 

@@ -28,8 +28,8 @@ const settings = ref<any>({
   operator_can_approve: true,
   default_daily_token_limit: 0,
   default_model_key: '',
-  max_steps_per_turn: 12,
-  max_ssh_per_session: 60,
+  max_steps_per_turn: 40,
+  max_ssh_per_session: 200,
   session_retention_days: 0,
 })
 const canAddPersonal = ref(true)
@@ -1701,12 +1701,12 @@ onBeforeUnmount(() => {
             <input v-model.number="settings.default_daily_token_limit" type="number" min="0" class="input" />
           </label>
           <label class="ai-field">
-            <span>单轮最大工具调用步数</span>
-            <input v-model.number="settings.max_steps_per_turn" type="number" min="1" max="30" class="input" />
+            <span>单轮最大工具调用步数（0 = 不限）</span>
+            <input v-model.number="settings.max_steps_per_turn" type="number" min="0" max="60" class="input" />
           </label>
           <label class="ai-field">
-            <span>单会话最大 SSH 诊断次数</span>
-            <input v-model.number="settings.max_ssh_per_session" type="number" min="5" max="300" class="input" />
+            <span>单会话最大 SSH 诊断次数（0 = 不限）</span>
+            <input v-model.number="settings.max_ssh_per_session" type="number" min="0" max="500" class="input" />
           </label>
           <div class="ai-checks-col">
             <label class="ai-check">

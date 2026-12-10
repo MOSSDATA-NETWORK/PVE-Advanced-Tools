@@ -448,6 +448,7 @@ pub async fn ssh_exec_with_stdin(
     run_id: &str,
     max_output_bytes: usize,
     cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    control_path: Option<&str>,
 ) -> anyhow::Result<String> {
     use tokio::io::AsyncWriteExt;
 
@@ -470,6 +471,15 @@ pub async fn ssh_exec_with_stdin(
         "-o".to_string(), "ServerAliveCountMax=4".to_string(),
         "-p".to_string(), port.to_string(),
     ]);
+
+    // 连接复用（AI 会话）：ControlMaster 长连接，同主机同会话只建一次 TCP+认证，空闲 10 分钟自动关闭
+    if let Some(cp) = control_path {
+        args.extend([
+            "-o".to_string(), "ControlMaster=auto".to_string(),
+            "-o".to_string(), format!("ControlPath={}", cp),
+            "-o".to_string(), "ControlPersist=600".to_string(),
+        ]);
+    }
 
     let _pass_guard: Option<TempFileGuard>;
     let _key_guard: Option<TempFileGuard>;

@@ -996,6 +996,7 @@ async fn execute_frozen_action(
                 &run_id,
                 256 * 1024,
                 None,
+                None,
             )
             .await?;
 
