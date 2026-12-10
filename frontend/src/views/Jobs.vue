@@ -211,10 +211,29 @@ const KIND_LABELS: Record<string, string> = {
   'optimize.upgrade': '母机系统更新',
   'optimize.tune': '母机内核优化',
   'optimize.status': '查询母机优化状态',
-  'qos.install': '安装 vmqos',
-  'qos.config_apply': '下发 vmqos 配置',
-  'qos.uninstall': '卸载 vmqos',
-  'qos.status': '查询 vmqos 状态',
+  'qos.install_service': '安装 QoS',
+  'qos.start_service': '启动 QoS',
+  'qos.stop_service': '停止 QoS',
+  'qos.uninstall_service': '卸载 QoS',
+  'qos.install': '安装旧版 QoS',
+  'qos.config_apply': '下发旧版 QoS 配置',
+  'qos.uninstall': '卸载旧版 QoS',
+  'qos.status': '查询旧版 QoS 状态',
+}
+
+const QOS_UI_KINDS = new Set(['qos.install_service', 'qos.start_service', 'qos.stop_service', 'qos.uninstall_service'])
+
+function qosUiKind(kind: string) {
+  return QOS_UI_KINDS.has(kind)
+}
+
+function qosServiceRetry(job: { kind: string; status: string }) {
+  return qosUiKind(job.kind)
+    && ['failed', 'rolled_back', 'abandoned', 'rollback_failed'].includes(job.status)
+}
+
+function qosRetryLabel(kind: string) {
+  return kind === 'qos.install_service' ? '回到 QoS' : '在 QoS 中重试'
 }
 
 function kindLabel(kind: string) {
@@ -293,7 +312,7 @@ function kindLabel(kind: string) {
               <td data-label="类型">
                 <div>
                   <div style="font-weight: 500; font-size: 13px;">{{ kindLabel(j.kind) }}</div>
-                  <code v-if="kindLabel(j.kind) !== j.kind" style="font-size: 11px; color: var(--text-tertiary);">{{ j.kind }}</code>
+                  <code v-if="kindLabel(j.kind) !== j.kind && !qosUiKind(j.kind)" style="font-size: 11px; color: var(--text-tertiary);">{{ j.kind }}</code>
                 </div>
               </td>
               <td class="numeric" data-label="序号">{{ j.seq }}</td>
@@ -304,7 +323,13 @@ function kindLabel(kind: string) {
               <td class="m-card-actions" style="white-space: nowrap;">
                 <div style="display: inline-flex; gap: 8px;">
                   <button class="btn btn-sm btn-secondary" @click="requestJob(j.id)">详情</button>
-                  <button v-if="['failed','rolled_back','abandoned'].includes(j.status)"
+                  <router-link
+                    v-if="qosServiceRetry(j)"
+                    class="btn btn-sm btn-primary"
+                    style="text-decoration: none;"
+                    :to="{ path: '/qos', query: { tab: 'nodes', host: String(j.host_id) } }"
+                  >{{ qosRetryLabel(j.kind) }}</router-link>
+                  <button v-else-if="['failed','rolled_back','abandoned'].includes(j.status)"
                     class="btn btn-sm btn-primary" @click="retryJob(j.id)">重跑</button>
                 </div>
               </td>
@@ -317,7 +342,7 @@ function kindLabel(kind: string) {
     <!-- 任务详情弹窗 -->
     <div v-if="detail" class="modal-overlay" @click.self="closeDetail">
       <div ref="detailEl" class="modal" role="dialog" aria-modal="true" aria-labelledby="job-detail-title" tabindex="-1" style="max-width: 640px;">
-        <div class="modal-header" id="job-detail-title">任务 #{{ detail.job.id }} · {{ detail.job.kind }}</div>
+        <div class="modal-header" id="job-detail-title">任务 #{{ detail.job.id }} · {{ kindLabel(detail.job.kind) }}</div>
         <div class="modal-body">
           <div style="display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 14px; font-size: 13px; color: var(--text-secondary);">
             <span>状态：<b style="color: var(--text);">{{ statusLabel(detail.job.status) }}</b></span>
@@ -339,8 +364,15 @@ function kindLabel(kind: string) {
         </div>
         <div class="modal-footer">
           <router-link
-            v-if="detail.job.host_id"
+            v-if="qosServiceRetry(detail.job)"
             class="btn btn-primary"
+            style="text-decoration: none;"
+            :to="{ path: '/qos', query: { tab: 'nodes', host: String(detail.job.host_id) } }"
+            @click="detail = null"
+          >{{ qosRetryLabel(detail.job.kind) }}</router-link>
+          <router-link
+            v-if="detail.job.host_id"
+            :class="['btn', qosServiceRetry(detail.job) ? 'btn-secondary' : 'btn-primary']"
             style="text-decoration: none;"
             :to="{ path: '/ai', query: { tab: 'chat', host_id: String(detail.job.host_id), title: `分析任务 #${detail.job.id}`, prompt: `请结合宿主机上下文和日志，帮我分析任务 #${detail.job.id}（${detail.job.kind}，状态 ${detail.job.status}）的报错原因并给出安全处理建议：${(detail.job.error || '').slice(0, 300)}` } }"
             @click="detail = null"

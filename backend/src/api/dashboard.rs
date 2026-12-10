@@ -18,17 +18,13 @@ pub async fn overview(State(state): State<Arc<AppState>>) -> Json<Value> {
     let running_jobs = count(db, "SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')").await;
     let failed_jobs_24h = count(db, "SELECT COUNT(*) FROM jobs WHERE status IN ('failed','rollback_failed') AND created_at > datetime('now', '-1 day')").await;
 
-    // QoS 节点状态（推断值，口径与 qos::infer_node_status 一致）
     let mut qos = json!({"fresh": 0, "degraded": 0, "stale": 0});
-    let rows = sqlx::query_as::<_, (Option<String>, Option<String>)>(
-        "SELECT last_snapshot_at, last_error FROM qos_node_status"
+    let counts: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT CASE WHEN last_seen IS NULL OR last_seen < unixepoch()-120 THEN 'stale' \
+         WHEN ready=0 OR legacy_running=1 THEN 'degraded' ELSE 'fresh' END AS health, COUNT(*) \
+         FROM native_qos_nodes WHERE enabled=1 GROUP BY health"
     ).fetch_all(db).await.unwrap_or_default();
-    for (snap, err) in rows {
-        let t = snap.and_then(|s| chrono::NaiveDateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S").ok());
-        let st = crate::qos::infer_node_status(t, &err);
-        let key = match st { "fresh" => "fresh", "degraded" => "degraded", _ => "stale" };
-        qos[key] = json!(qos[key].as_i64().unwrap_or(0) + 1);
-    }
+    for (health, count) in counts { qos[health] = json!(count); }
 
     // 待办：离线/未确认主机
     let todo_hosts = sqlx::query_as::<_, (i64, String, String)>(

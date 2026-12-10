@@ -65,13 +65,10 @@ const navGroups: NavGroup[] = [
     ],
   },
   {
-    name: 'qos', label: '带宽 QoS', icon: 'qos',
+    name: 'qos', label: 'QoS', icon: 'qos',
     children: [
-      { label: '节点状态', path: '/qos?tab=nodes' },
-      { label: '带宽策略', path: '/qos?tab=policies' },
-      { label: '阶梯档位', path: '/qos?tab=templates' },
-      { label: '限速事件流', path: '/qos?tab=events' },
-      { label: '快照 API 接入', path: '/qos?tab=access' },
+      { label: '节点接入', path: '/qos?tab=nodes' },
+      { label: '资源规则', path: '/qos?tab=templates' },
     ],
   },
   {

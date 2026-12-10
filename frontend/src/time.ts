@@ -12,10 +12,9 @@ export function formatTime(t: string | null | undefined): string {
 }
 
 /** 相对时间（几分钟前） */
-export function timeAgo(t: string | null | undefined): string {
+export function timeAgo(t: string | null | undefined, now: Date = new Date()): string {
   if (!t) return '-'
   const d = parseUtcDate(t)
-  const now = new Date()
   const diff = Math.floor((now.getTime() - d.getTime()) / 1000)
   if (diff < 60) return '刚刚'
   if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`

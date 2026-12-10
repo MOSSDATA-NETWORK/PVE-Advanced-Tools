@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {ref, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import {notificationsApi, versionApi, passkeyApi, settingsApi } from '../api'
+import { notificationsApi, versionApi, passkeyApi } from '../api'
 import { registerPasskey, isWebAuthnSupported, passkeyUnavailableReason } from '../passkey'
 import axios from 'axios'
 import { generateQrDataUrl } from '../qr'
@@ -24,24 +24,6 @@ const notifyLevelOptions = [
 
 
 const route = useRoute()
-const platformUrl = ref('')
-const mirrorToken = ref('')
-async function loadPlatformSettings() {
-  const res = await settingsApi.get()
-  if (res.ok) platformUrl.value = res.data.platform_public_url || ''
-  if (res.ok) mirrorToken.value = res.data.github_mirror_token || ''
-}
-async function savePlatformUrl() {
-  const res = await settingsApi.put('platform_public_url', platformUrl.value.trim())
-  if (res.ok) alert('平台地址已保存')
-  else alert(res.error || '保存失败')
-}
-async function saveMirrorToken() {
-  const res = await settingsApi.put('github_mirror_token', mirrorToken.value.trim())
-  if (res.ok) alert('镜像 token 已保存')
-  else alert(res.error || '保存失败')
-}
-
 const tab = ref<string>((route.query.tab as string) || 'account')
 watch(() => route.query.tab, t => { tab.value = (t as string) || 'account' })
 
@@ -86,7 +68,6 @@ const passkeyLoading = ref(false)
 const passkeyRegistered = ref(false)
 
 onMounted(async () => {
-  loadPlatformSettings()
   loadNotifications()
   loadVersion()
   passkeySupported.value = isWebAuthnSupported()
@@ -495,28 +476,6 @@ async function deletePasskey() {
       </div>
       <AppleSelect id="ui-theme" :model-value="currentTheme" :options="themeOptions"
         @update:model-value="setTheme" />
-    </div>
-
-    <!-- Version Card -->
-    <div v-if="tab === 'account' && hasMinRole('super_admin')" class="card" style="margin-bottom: 16px;">
-      <h3 style="margin: 0 0 12px; font-size: 16px;">平台设置</h3>
-      <div class="platform-setting-block">
-        <label class="form-label" for="platform-public-url">节点可达的平台地址（platform_public_url）</label>
-        <div class="toolbar-row">
-          <input id="platform-public-url" class="form-input" v-model="platformUrl" placeholder="https://panel.example.com" style="width: 340px; max-width: 100%;" />
-          <button class="btn btn-primary" @click="savePlatformUrl">保存</button>
-        </div>
-        <p style="font-size: 13px; color: var(--text-secondary); margin-top: 6px;">
-          下发 vmqos 配置前必填；节点将通过该地址拉取快照与上报限速事件。
-        </p>
-      </div>
-      <div class="platform-setting-block" style="margin-top: 14px;">
-        <label class="form-label" for="github-mirror-token">GitHub 镜像 token（vmqos 为私有仓库时，节点经平台代理下载）</label>
-        <div class="toolbar-row">
-          <input id="github-mirror-token" class="form-input" type="password" v-model="mirrorToken" placeholder="ghp_...（不修改请留 ***）" style="width: 340px; max-width: 100%;" />
-          <button class="btn btn-secondary" @click="saveMirrorToken">保存</button>
-        </div>
-      </div>
     </div>
 
 <div class="card" v-if="tab === 'about'" style="margin-bottom: 16px;">

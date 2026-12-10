@@ -223,7 +223,7 @@ pub fn build_tool_specs(provider: &ProviderConfig, allow_tenant_screenshot: bool
                     "host_id": {"type": "integer"},
                     "action": {
                         "type": "string",
-                        "enum": ["optimize.tune", "optimize.rollback", "optimize.init", "netguard.deploy", "arp.sync", "arp.install", "qos.config_apply", "host.inspect"]
+                        "enum": ["optimize.tune", "optimize.rollback", "optimize.init", "netguard.deploy", "arp.sync", "arp.install", "host.inspect"]
                     },
                     "params": {"type": "object", "description": "动作参数，如 optimize.tune 的 items 数组或 optimize.rollback 的 component"},
                     "reason": {"type": "string"},
@@ -240,7 +240,7 @@ pub fn build_tool_specs(provider: &ProviderConfig, allow_tenant_screenshot: bool
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["optimize.tune", "optimize.rollback", "optimize.init", "netguard.deploy", "arp.sync", "qos.config_apply", "host.inspect"]
+                        "enum": ["optimize.tune", "optimize.rollback", "optimize.init", "netguard.deploy", "arp.sync", "host.inspect"]
                     },
                     "host_ids": {"type": "array", "items": {"type": "integer"}, "description": "按执行顺序排列的宿主机 ID（第 1 台作为金丝雀）"},
                     "params": {"type": "object"},

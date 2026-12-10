@@ -1,0 +1,20 @@
+[Unit]
+Description=PVE Advanced Tools QoS
+After=network-online.target pveproxy.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/pve-native-qos --config /etc/pve-native-qos/node.json
+Restart=on-failure
+RestartSec=10
+StateDirectory=pve-native-qos
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

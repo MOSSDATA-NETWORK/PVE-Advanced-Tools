@@ -134,24 +134,44 @@ fn check_output(output: &std::process::Output, strict: bool) -> anyhow::Result<S
 
 /// SSH 命令执行（兼容模式，供检测脚本等历史路径使用）
 pub async fn ssh_exec(host: &str, port: u16, user: &str, auth: &SshAuth, cmd: &str) -> anyhow::Result<String> {
-    ssh_exec_impl(host, port, user, auth, cmd, None, false).await
+    ssh_exec_impl(host, port, user, auth, cmd, None, false, None).await
 }
 
 /// SSH 命令执行（指纹固定 + 兼容判定）：检测路径升级指纹校验用
 pub async fn ssh_exec_kh_tolerant(host: &str, port: u16, user: &str, auth: &SshAuth, cmd: &str, known_hosts: Option<&str>) -> anyhow::Result<String> {
-    ssh_exec_impl(host, port, user, auth, cmd, known_hosts, false).await
+    ssh_exec_impl(host, port, user, auth, cmd, known_hosts, false, None).await
 }
 
 /// SSH 命令执行（指纹固定 + 严格判定）：任务框架用，非零退出一律报错
 pub async fn ssh_exec_kh(host: &str, port: u16, user: &str, auth: &SshAuth, cmd: &str, known_hosts: Option<&str>) -> anyhow::Result<String> {
-    ssh_exec_impl(host, port, user, auth, cmd, known_hosts, true).await
+    ssh_exec_impl(host, port, user, auth, cmd, known_hosts, true, None).await
 }
 
-async fn ssh_exec_impl(host: &str, port: u16, user: &str, auth: &SshAuth, cmd: &str, known_hosts: Option<&str>, strict: bool) -> anyhow::Result<String> {
-    validate_ssh_target(host)?;
+/// Provision only with the explicit host credentials and the key pinned for this job.
+pub(crate) async fn ssh_provision(host: &crate::db::Host, auth: &SshAuth, cmd: &str, input: &[u8], timeout_secs: u64) -> anyhow::Result<()> {
+    let has_credential = match auth {
+        SshAuth::KeyContent(key) => !key.trim().is_empty(),
+        SshAuth::Password(password) => !password.is_empty(),
+        SshAuth::None => false,
+    };
+    anyhow::ensure!(has_credential, "请先为主机配置 SSH 凭据");
+    let keys = host.host_key_known_hosts.as_deref().filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("请先确认 SSH 主机指纹"))?;
+    let pin = TempFileGuard::write(&format!("{}\n", keys.trim_end()), "ssh-qos-host").await?;
+    let output = ssh_exec_impl(&host.host, u16::try_from(host.port)?, &host.username, auth, cmd, Some(&pin.0), true, Some((input, timeout_secs))).await?;
+    anyhow::ensure!(output.lines().last().map(str::trim) == Some("QOS_INSTALL_OK"), "QOS_INSTALL_NO_RECEIPT");
+    Ok(())
+}
+
+async fn ssh_exec_impl(host: &str, port: u16, user: &str, auth: &SshAuth, cmd: &str, known_hosts: Option<&str>, strict: bool, input: Option<(&[u8], u64)>) -> anyhow::Result<String> {
+    if input.is_none() || host.parse::<std::net::Ipv6Addr>().is_err() { validate_ssh_target(host)?; }
     validate_ssh_target(user)?;
 
     let mut args = host_key_args(known_hosts);
+    if input.is_some() {
+        args.extend(["-F", "/dev/null", "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UpdateHostKeys=no",
+            "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "ClearAllForwardings=yes"].map(String::from));
+    }
     args.extend([
         "-o".to_string(), "ConnectTimeout=10".to_string(),
         "-o".to_string(), "ServerAliveInterval=15".to_string(),
@@ -173,16 +193,13 @@ async fn ssh_exec_impl(host: &str, port: u16, user: &str, auth: &SshAuth, cmd: &
             args.push(format!("{}@{}", user, host));
             args.push(cmd.to_string());
 
-            let output = Command::new("sshpass")
-                .args(["-f", &pass_guard.0])
-                .arg("ssh")
-                .args(&args)
-                .kill_on_drop(true)
-                .output()
-                .await
-                .map_err(|_| anyhow::anyhow!("sshpass 未安装"))?;
-
-            return check_output(&output, strict);
+            let mut command = Command::new("sshpass");
+            command.args(["-f", &pass_guard.0, "ssh"]).args(&args);
+            if input.is_none() {
+                let output = command.kill_on_drop(true).output().await.map_err(|_| anyhow::anyhow!("sshpass 未安装"))?;
+                return check_output(&output, strict);
+            }
+            return ssh_output(&mut command, strict, input).await;
         }
         SshAuth::KeyContent(key) => {
             // 密钥模式：可以用 BatchMode
@@ -202,13 +219,24 @@ async fn ssh_exec_impl(host: &str, port: u16, user: &str, auth: &SshAuth, cmd: &
     args.push(format!("{}@{}", user, host));
     args.push(cmd.to_string());
 
-    let output = Command::new("ssh")
-        .args(&args)
-        .kill_on_drop(true)
-        .output()
-        .await?;
+    ssh_output(Command::new("ssh").args(&args), strict, input).await
+}
 
-    check_output(&output, strict)
+async fn ssh_output(command: &mut Command, strict: bool, input: Option<(&[u8], u64)>) -> anyhow::Result<String> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    command.kill_on_drop(true);
+    let Some((data, timeout_secs)) = input else { return check_output(&command.output().await?, strict); };
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut pipe = child.stdin.take().ok_or_else(|| anyhow::anyhow!("SSH 输入不可用"))?;
+    let (write, remote) = tokio::join!(
+        async move { pipe.write_all(data).await?; pipe.shutdown().await },
+        wait_child_bounded(&mut child, 4096, 4096, timeout_secs, None)
+    );
+    let (status, stdout, _, stderr, _) = remote?;
+    let result = check_output(&std::process::Output { status, stdout, stderr }, true)?;
+    write?;
+    Ok(result)
 }
 
 /// SCP 上传文件

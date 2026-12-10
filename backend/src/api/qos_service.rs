@@ -1,0 +1,1067 @@
+use crate::qos_policy::{Policy, ResourceSwitches, Rule};
+use crate::{audit, crypto, AppState};
+use axum::{
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use axum_extra::extract::cookie::CookieJar;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::{Row, SqliteConnection};
+use std::sync::Arc;
+
+const POLICY_KEY: &str = "native_qos_policy";
+type Data = Result<QosReply, Error>;
+pub struct QosReply(Value);
+impl std::fmt::Debug for QosReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("QosReply(..)")
+    }
+}
+impl IntoResponse for QosReply {
+    fn into_response(self) -> Response {
+        (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(self.0),
+        )
+            .into_response()
+    }
+}
+#[derive(Debug)]
+pub struct Error(pub(crate) StatusCode, pub(crate) &'static str);
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"ok":false,"error":self.1}))).into_response()
+    }
+}
+impl From<sqlx::Error> for Error {
+    fn from(e: sqlx::Error) -> Self {
+        tracing::error!("QoS database: {e}");
+        Self(StatusCode::INTERNAL_SERVER_ERROR, "无法访问 QoS 数据")
+    }
+}
+fn bad(message: &'static str) -> Error {
+    Error(StatusCode::BAD_REQUEST, message)
+}
+fn ok(data: Value) -> Data {
+    Ok(QosReply(json!({"ok":true,"data":data})))
+}
+fn unauthorized() -> Error {
+    Error(StatusCode::UNAUTHORIZED, "节点凭据无效或主机未确认")
+}
+fn resource_switches(row: &sqlx::sqlite::SqliteRow) -> ResourceSwitches {
+    ResourceSwitches {
+        net: row.get("resource_net"),
+        cpu: row.get("resource_cpu"),
+        disk: row.get("resource_disk"),
+    }
+}
+pub async fn not_found() -> Error {
+    Error(StatusCode::NOT_FOUND, "QoS 接口不存在")
+}
+fn token(headers: &HeaderMap) -> Result<String, Error> {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|v| !v.is_empty() && v.len() <= 256)
+        .map(crypto::sha256_hex)
+        .ok_or_else(unauthorized)
+}
+
+// One record keeps a credential with its URL, including when an older panel replaces the rule.
+#[derive(Default, Deserialize, Serialize)]
+struct StoredPolicy {
+    #[serde(flatten)]
+    policy: Policy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bearer_token_encrypted: Option<String>,
+}
+
+async fn global_value(conn: &mut SqliteConnection) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT value FROM settings WHERE key=?")
+        .bind(POLICY_KEY)
+        .fetch_optional(conn)
+        .await
+}
+
+fn decode_policy(value: Option<String>) -> Result<StoredPolicy, Error> {
+    match value {
+        None => Ok(StoredPolicy::default()),
+        Some(v) => {
+            let p: StoredPolicy = serde_json::from_str(&v)
+                .map_err(|_| Error(StatusCode::INTERNAL_SERVER_ERROR, "规则不可读取"))?;
+            p.policy
+                .validate()
+                .map_err(|_| Error(StatusCode::INTERNAL_SERVER_ERROR, "已保存的规则无效"))?;
+            Ok(p)
+        }
+    }
+}
+
+/// Both layers are read in one SQLite snapshot, including the panel-wide VM list URL.
+async fn effective_policy(
+    conn: &mut SqliteConnection,
+    host_id: i64,
+) -> Result<(StoredPolicy, bool), Error> {
+    let (global, custom): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT (SELECT value FROM settings WHERE key=?), n.rule_json
+         FROM hosts h LEFT JOIN native_qos_nodes n ON n.host_id=h.id WHERE h.id=?",
+    )
+    .bind(POLICY_KEY)
+    .bind(host_id)
+    .fetch_optional(conn)
+    .await?
+    .ok_or(Error(StatusCode::NOT_FOUND, "主机不存在"))?;
+    let mut stored = decode_policy(global)?;
+    if let Some(value) = custom {
+        stored.policy.rule = serde_json::from_str(&value)
+            .map_err(|_| Error(StatusCode::INTERNAL_SERVER_ERROR, "机器规则不可读取"))?;
+        stored
+            .policy
+            .rule
+            .validate()
+            .map_err(|_| Error(StatusCode::INTERNAL_SERVER_ERROR, "已保存的机器规则无效"))?;
+        return Ok((stored, true));
+    }
+    Ok((stored, false))
+}
+
+fn rule_reply(host_id: i64, (stored, custom): (StoredPolicy, bool)) -> Data {
+    ok(
+        json!({"host_id":host_id, "source": if custom {"node"} else {"global"}, "rule":stored.policy.rule}),
+    )
+}
+
+// Persisted rules may omit fields introduced later. A replacement from the editor must be complete.
+fn replacement(value: Value) -> Result<Rule, Error> {
+    let template = json!(Rule::default());
+    let fields = template.as_object().expect("rule serializes as an object");
+    let input = value
+        .as_object()
+        .ok_or_else(|| bad("请提交完整的资源规则"))?;
+    if ["initial_mbps", "net2_mbps", "cores", "disk"]
+        .iter()
+        .any(|key| input.contains_key(*key))
+    {
+        return Err(bad(
+            "每台 VM 的资源额度由清单网站提供。请刷新面板后保存阈值和档位。",
+        ));
+    }
+    if input.len() != fields.len() || fields.keys().any(|key| !input.contains_key(key)) {
+        return Err(bad(
+            "请按规则格式提交全部字段，监控 VM 列表地址仅在全局设置中配置",
+        ));
+    }
+    let sustained = value["sustained_percent"].as_object();
+    if !sustained.is_some_and(|s| {
+        s.len() == 3
+            && ["network", "cpu", "disk"]
+                .iter()
+                .all(|key| s.contains_key(*key))
+    }) {
+        return Err(bad("请提供网络、CPU 和磁盘的持续使用阈值"));
+    }
+    let rule: Rule = serde_json::from_value(value).map_err(|_| bad("资源规则字段格式错误"))?;
+    rule.validate().map_err(bad)?;
+    Ok(rule)
+}
+
+pub async fn node_rule(State(s): State<Arc<AppState>>, Path(id): Path<i64>) -> Data {
+    rule_reply(id, effective_policy(&mut *s.db.acquire().await?, id).await?)
+}
+
+pub async fn save_node_rule(
+    State(s): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    jar: CookieJar,
+    Json(value): Json<Value>,
+) -> Data {
+    update_node_rule(&s, id, &jar, Some(replacement(value)?)).await
+}
+
+pub async fn inherit_rule(
+    State(s): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    jar: CookieJar,
+) -> Data {
+    update_node_rule(&s, id, &jar, None).await
+}
+
+async fn update_node_rule(s: &AppState, id: i64, jar: &CookieJar, custom: Option<Rule>) -> Data {
+    let actor = audit::actor_from_cookie(&s.db, jar).await;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    let updated = sqlx::query(
+        "UPDATE native_qos_nodes SET rule_json=? WHERE host_id=? AND installed_at IS NOT NULL",
+    )
+    .bind(custom.as_ref().map(|rule| json!(rule).to_string()))
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(Error(StatusCode::CONFLICT, "请先在所选主机上安装 QoS"));
+    }
+    let action = if custom.is_some() {
+        "qos.rule.save"
+    } else {
+        "qos.rule.inherit"
+    };
+    sqlx::query("INSERT INTO audit_log(actor,action,target_type,target_id) VALUES (?,?,'host',?)")
+        .bind(actor)
+        .bind(action)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let effective = effective_policy(&mut tx, id).await?;
+    tx.commit().await?;
+    rule_reply(id, effective)
+}
+
+pub async fn settings(State(s): State<Arc<AppState>>) -> Data {
+    let stored = decode_policy(global_value(&mut *s.db.acquire().await?).await?)?;
+    settings_reply(&stored)
+}
+
+fn settings_reply(stored: &StoredPolicy) -> Data {
+    let mut data = json!(stored.policy);
+    data["bearer_token_set"] = json!(stored.bearer_token_encrypted.is_some());
+    ok(data)
+}
+
+pub async fn save_settings(
+    State(s): State<Arc<AppState>>,
+    jar: CookieJar,
+    Json(mut value): Json<Value>,
+) -> Data {
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| bad("请提交完整的全局设置"))?;
+    let endpoint = object
+        .remove("endpoint")
+        .and_then(|v| v.as_str().map(|url| url.trim().to_owned()))
+        .ok_or_else(|| bad("请提供监控 VM 列表地址，可留空"))?;
+    object.remove("bearer_token_set"); // A read-back flag, never a credential update.
+    let bearer = match object.remove("bearer_token") {
+        None => None,
+        Some(Value::String(t)) if t.len() <= 4096 && t.bytes().all(|b| b.is_ascii_graphic()) => {
+            Some(t)
+        }
+        _ => {
+            return Err(bad(
+                "Bearer 令牌须为不含空白的可见 ASCII 字符，最长 4096 字节",
+            ))
+        }
+    };
+    let policy = Policy {
+        endpoint,
+        rule: replacement(value)?,
+    };
+    policy.validate().map_err(bad)?;
+    let actor = audit::actor_from_cookie(&s.db, &jar).await;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    if retired_list(&mut tx, &policy.endpoint).await? {
+        return Err(bad("请填写外部网站的 VM 列表地址，或留空"));
+    }
+    let bearer_token_encrypted = match bearer.as_deref() {
+        Some("") => None,
+        Some(token) => Some(crypto::encrypt(token, &s.master_key)),
+        None => global_value(&mut tx)
+            .await?
+            .and_then(|raw| serde_json::from_str::<StoredPolicy>(&raw).ok())
+            .filter(|old| old.policy.endpoint.is_empty() || old.policy.endpoint == policy.endpoint)
+            .and_then(|old| old.bearer_token_encrypted),
+    };
+    let stored = StoredPolicy {
+        policy,
+        bearer_token_encrypted,
+    };
+    sqlx::query("INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=CURRENT_TIMESTAMP")
+        .bind(POLICY_KEY).bind(json!(stored).to_string()).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO audit_log(actor,action) VALUES (?,'qos.policy.save')")
+        .bind(actor)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    settings_reply(&stored)
+}
+
+async fn retired_list(conn: &mut SqliteConnection, endpoint: &str) -> Result<bool, sqlx::Error> {
+    if !endpoint.ends_with("/api/v1/native-qos/snapshot") {
+        return Ok(false);
+    }
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM qos_installations WHERE rtrim(panel_url,'/') || '/api/v1/native-qos/snapshot' = ?)")
+        .bind(endpoint).fetch_one(conn).await
+}
+
+pub async fn set_resource(
+    State(s): State<Arc<AppState>>,
+    Path((id, resource)): Path<(i64, String)>,
+    jar: CookieJar,
+    Json(request): Json<Enabled>,
+) -> Data {
+    let column = match resource.as_str() {
+        "net" => "resource_net",
+        "cpu" => "resource_cpu",
+        "disk" => "resource_disk",
+        _ => return Err(bad("未知的 QoS 资源类型")),
+    };
+    let actor = audit::actor_from_cookie(&s.db, &jar).await;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    let sql = format!(
+        "UPDATE native_qos_nodes SET {column}=? WHERE host_id=? AND installed_at IS NOT NULL
+         RETURNING resource_net,resource_cpu,resource_disk"
+    );
+    let row = sqlx::query(&sql)
+        .bind(request.enabled)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error(StatusCode::CONFLICT, "请先在所选主机上安装 QoS"))?;
+    sqlx::query("INSERT INTO audit_log(actor,action,target_type,target_id,detail) VALUES (?,'qos.resource.set','host',?,?)")
+        .bind(actor).bind(id).bind(json!({"resource":resource,"enabled":request.enabled}).to_string()).execute(&mut *tx).await?;
+    tx.commit().await?;
+    ok(json!({"resources":resource_switches(&row)}))
+}
+
+pub async fn nodes(State(s): State<Arc<AppState>>) -> Data {
+    let rows = sqlx::query("SELECT h.id,h.name,h.host,COALESCE(h.host_key_status='confirmed',0) AS confirmed,COALESCE(n.token_hash NOT LIKE 'uninstalled:%',0) AS paired,
+        COALESCE(n.enabled,0) AS enabled,n.installed_at IS NOT NULL AS managed, n.rule_json IS NOT NULL AS custom_rule,n.legacy_running,COALESCE(n.ready,0) AS ready,n.last_seen,
+        (COALESCE(h.ssh_key_encrypted,'')<>'' OR COALESCE(h.password_encrypted,'')<>'') AS ssh_available,
+        COALESCE(n.resource_net,1) AS resource_net,COALESCE(n.resource_cpu,1) AS resource_cpu,COALESCE(n.resource_disk,1) AS resource_disk,
+        i.job_id,i.sent,i.panel_url,i.confirmed_at IS NOT NULL AS installed_confirmed,j.status AS install_status,j.error AS install_error,
+        (SELECT name FROM job_steps WHERE job_id=i.job_id ORDER BY CASE status WHEN 'failed' THEN 0 WHEN 'interrupted' THEN 1
+            WHEN 'running' THEN 2 WHEN 'pending' THEN 3 ELSE 4 END, CASE WHEN status='succeeded' THEN -seq ELSE seq END LIMIT 1) AS install_step,
+        sj.id AS service_job,sj.kind AS service_kind,sj.status AS service_status,sj.error AS service_error,n.needs_service_update,
+        (SELECT name FROM job_steps WHERE job_id=sj.id ORDER BY CASE status WHEN 'failed' THEN 0 WHEN 'interrupted' THEN 1
+            WHEN 'running' THEN 2 WHEN 'pending' THEN 3 ELSE 4 END, CASE WHEN status='succeeded' THEN -seq ELSE seq END LIMIT 1) AS service_step
+        FROM hosts h LEFT JOIN native_qos_nodes n ON n.host_id=h.id LEFT JOIN qos_installations i ON i.host_id=h.id
+        LEFT JOIN jobs j ON j.id=i.job_id LEFT JOIN jobs sj ON sj.id=n.service_job_id AND sj.host_id=h.id ORDER BY h.sort_order,h.id").fetch_all(&s.db).await?;
+    ok(Value::Array(rows.iter().map(|r|json!({
+        "host_id":r.get::<i64,_>("id"),"name":r.get::<String,_>("name"),"host":r.get::<String,_>("host"),
+        "confirmed":r.get::<bool,_>("confirmed"),"paired":r.get::<bool,_>("paired"),"enabled":r.get::<bool,_>("enabled"),
+        "resources":resource_switches(r),"managed":r.get::<bool,_>("managed"),"rule_source":if r.get::<bool,_>("custom_rule") {"node"} else {"global"},"legacy_running":r.get::<Option<bool>,_>("legacy_running"),
+        "ready":r.get::<bool,_>("ready"),"last_seen":r.get::<Option<i64>,_>("last_seen"),
+        "ssh_available":r.get::<bool,_>("ssh_available"),
+        "service_operation":r.get::<Option<String>,_>("service_kind").and_then(|kind| crate::qos_lifecycle::Action::from_kind(&kind)).map(|action| {
+            let upgrade_required=r.get::<bool,_>("needs_service_update");
+            let error=r.get::<Option<String>,_>("service_error").map(|text| {
+                if text==crate::qos_lifecycle::UPGRADE_REASON && !upgrade_required {
+                    "节点程序已更新，请重试本次服务操作".to_string()
+                } else {text}
+            });
+            json!({"job_id":r.get::<i64,_>("service_job"),"action":action.name(),"status":r.get::<String,_>("service_status"),
+                "step":r.get::<Option<String>,_>("service_step"),"upgrade_required":upgrade_required,"error":error})
+        }),
+        "installation":r.get::<Option<i64>,_>("job_id").map(|id| json!({"job_id":id,"status":r.get::<String,_>("install_status"),
+            "sent":r.get::<bool,_>("sent"),"confirmed":r.get::<bool,_>("installed_confirmed"),
+            "panel_url":r.get::<Option<String>,_>("panel_url"),
+            "step":r.get::<Option<String>,_>("install_step"),"error":r.get::<Option<String>,_>("install_error")}))
+    })).collect()))
+}
+
+pub async fn install(
+    State(s): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    jar: CookieJar,
+    Json(body): Json<crate::qos_install::InstallRequest>,
+) -> Data {
+    let actor = audit::actor_from_cookie(&s.db, &jar).await;
+    let (job_id, reused) = crate::qos_install::enqueue(&s, id, &actor, body).await?;
+    ok(json!({"job_id":job_id,"reused":reused}))
+}
+
+#[derive(Deserialize)]
+pub struct Enabled {
+    enabled: bool,
+}
+
+pub async fn set_enabled(
+    State(s): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    jar: CookieJar,
+    Json(body): Json<Enabled>,
+) -> Data {
+    use crate::qos_lifecycle::Action;
+    service_operation(
+        &s,
+        id,
+        &jar,
+        if body.enabled {
+            Action::Start
+        } else {
+            Action::Stop
+        },
+    )
+    .await
+}
+
+pub async fn uninstall(
+    State(s): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    jar: CookieJar,
+) -> Data {
+    service_operation(&s, id, &jar, crate::qos_lifecycle::Action::Uninstall).await
+}
+
+async fn service_operation(
+    s: &Arc<AppState>,
+    id: i64,
+    jar: &CookieJar,
+    action: crate::qos_lifecycle::Action,
+) -> Data {
+    let actor = audit::actor_from_cookie(&s.db, jar).await;
+    let (job_id, reused) = crate::qos_lifecycle::enqueue(s, id, &actor, action).await?;
+    ok(json!({"job_id":job_id, "reused":reused}))
+}
+
+#[derive(Deserialize)]
+pub struct CheckIn {
+    ready: bool,
+    legacy_running: bool,
+    #[serde(default)]
+    resource_controls: bool,
+}
+pub async fn control(
+    State(s): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<CheckIn>,
+) -> Data {
+    let hash = token(&headers)?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    let row = sqlx::query(
+        "UPDATE native_qos_nodes SET last_seen=unixepoch(),ready=?,legacy_running=? WHERE token_hash=?
+         AND EXISTS(SELECT 1 FROM hosts WHERE id=host_id AND host_key_status='confirmed')
+         RETURNING host_id,enabled AND (service_job_id IS NULL OR EXISTS
+           (SELECT 1 FROM jobs WHERE id=service_job_id AND host_id=native_qos_nodes.host_id
+            AND kind='qos.start_service' AND status='succeeded')) AS enabled,
+           installed_at IS NOT NULL AS managed,resource_net,resource_cpu,resource_disk"
+    ).bind(q.ready).bind(q.legacy_running).bind(&hash).fetch_optional(&mut *tx).await?.ok_or_else(unauthorized)?;
+    let host_id: i64 = row.get("host_id");
+    let enabled: bool = row.get("enabled");
+    let managed: bool = row.get("managed");
+    let resources = resource_switches(&row);
+    sqlx::query("UPDATE qos_installations SET confirmed_at=unixepoch() WHERE host_id=? AND confirmed_at IS NULL
+        AND job_id IN (SELECT id FROM jobs WHERE status='succeeded') AND pending_hash IS NULL")
+        .bind(host_id).execute(&mut *tx).await?;
+    let (stored, _) = effective_policy(&mut tx, host_id).await?;
+    let mut settings = stored.policy;
+    if retired_list(&mut tx, &settings.endpoint).await? {
+        settings.endpoint.clear();
+    }
+    let mut data = json!({"host_id":host_id,"enabled":enabled,"managed":managed,"settings":settings,"resources":resources});
+    if !q.resource_controls {
+        // Older nodes honor a zero network override and separate CPU/disk gates.
+        // Omitting the override lets them use each website port's own allocation.
+        let reply = &mut data["settings"];
+        if !resources.net {
+            reply["initial_mbps"] = json!(0);
+            reply["net2_mbps"] = json!(0);
+        }
+        reply["cpu_enabled"] = json!(resources.cpu);
+        reply["disk_enabled"] = json!(resources.disk);
+    }
+    if enabled && managed && !q.legacy_running && !settings.endpoint.is_empty() {
+        if let Some(encrypted) = stored.bearer_token_encrypted {
+            let bearer = crypto::decrypt(&encrypted, &s.master_key)
+                .map_err(|_| Error(StatusCode::INTERNAL_SERVER_ERROR, "清单令牌无法解密"))?;
+            data["bearer_token"] = Value::String(bearer);
+        }
+    }
+    tx.commit().await?;
+    ok(data)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{required_role, Role};
+    use axum::http::{header::AUTHORIZATION, HeaderValue, Method};
+
+    fn test_state(db: &sqlx::SqlitePool) -> Arc<AppState> {
+        Arc::new(AppState {
+            db: db.clone(),
+            master_key: vec![0; 32],
+            tls_enabled: false,
+            login_limiter: crate::ratelimit::RateLimiter::new(5, 300),
+            static_dir: String::new(),
+            known_hosts_path: String::new(),
+            job_locks: Default::default(),
+            ai: crate::ai::AiRuntime::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn service_jobs_are_scoped_and_only_receipts_publish_state() {
+        use crate::qos_lifecycle::{self, Action};
+        let db = crate::mfa_tests::memory_db().await;
+        let state = test_state(&db);
+        for id in [1, 2] {
+            sqlx::query("INSERT INTO hosts(id,name,host,host_key_status,host_key_fingerprint,host_key_known_hosts,ssh_key_encrypted)
+                VALUES(?,'fixture','127.0.0.1','confirmed','fixture-fingerprint','fixture-pin','fixture-only')")
+                .bind(id).execute(&db).await.unwrap();
+            sqlx::query(
+                "INSERT INTO native_qos_nodes(host_id,token_hash,enabled,installed_at,rule_json)
+                VALUES(?,?,1,unixepoch(),?)",
+            )
+            .bind(id)
+            .bind(crypto::sha256_hex(&format!("test-{id}")))
+            .bind(json!(Rule::default()).to_string())
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        sqlx::query("INSERT INTO qos_tokens(host_id,purpose,token_hash,token_enc) VALUES(1,'snapshot',?,'old')")
+            .bind(crypto::sha256_hex("legacy-only")).execute(&db).await.unwrap();
+        // The fixture supplies receipts explicitly. Never start an SSH process in this test.
+        let lock = state.job_locks.get(1);
+        let _guard = lock.lock().await;
+        let node_state =
+            || async { nodes(State(state.clone())).await.unwrap().0["data"][0].clone() };
+        let check = || {
+            let mut headers = HeaderMap::new();
+            headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer test-1"));
+            control(
+                State(state.clone()),
+                headers,
+                Query(CheckIn {
+                    ready: true,
+                    legacy_running: false,
+                    resource_controls: true,
+                }),
+            )
+        };
+        assert_eq!(
+            required_role(&Method::POST, "/qos/native/nodes/1/uninstall"),
+            Role::SuperAdmin
+        );
+        for action in [Action::Stop, Action::Start, Action::Uninstall] {
+            let (job, reused) = qos_lifecycle::enqueue(&state, 1, "test", action)
+                .await
+                .unwrap();
+            assert!(!reused);
+            assert_eq!(
+                qos_lifecycle::enqueue(&state, 1, "test", action)
+                    .await
+                    .unwrap(),
+                (job, true)
+            );
+            assert_eq!(
+                qos_lifecycle::active_receipt(
+                    &mut *db.acquire().await.unwrap(),
+                    1,
+                    crate::qos_install::KIND
+                )
+                .await
+                .unwrap_err()
+                .0,
+                StatusCode::CONFLICT
+            );
+            let row = node_state().await;
+            assert_eq!(row["service_operation"]["action"], action.name());
+            assert_eq!(row["service_operation"]["status"], "queued");
+            assert_eq!(row["enabled"], action != Action::Start);
+            assert_eq!(check().await.unwrap().0["data"]["enabled"], false);
+            let (entry, steps) = crate::jobs::get_job_with_steps(&db, job).await.unwrap();
+            assert_eq!(steps.len(), if action == Action::Start { 1 } else { 2 });
+            if action != Action::Start {
+                assert!(steps[0].command.starts_with("restore:"));
+            }
+            sqlx::query("UPDATE jobs SET status='running' WHERE id=?")
+                .bind(job)
+                .execute(&db)
+                .await
+                .unwrap();
+            let mut tx = db.begin().await.unwrap();
+            assert!(
+                qos_lifecycle::finish(&mut tx, &entry, action, steps.last().unwrap())
+                    .await
+                    .is_err()
+            );
+            tx.rollback().await.unwrap();
+            sqlx::query("UPDATE job_steps SET status='succeeded' WHERE job_id=?")
+                .bind(job)
+                .execute(&db)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE hosts SET host_key_fingerprint='changed' WHERE id=1")
+                .execute(&db)
+                .await
+                .unwrap();
+            let mut tx = db.begin().await.unwrap();
+            assert!(
+                qos_lifecycle::finish(&mut tx, &entry, action, steps.last().unwrap())
+                    .await
+                    .is_err()
+            );
+            tx.rollback().await.unwrap();
+            sqlx::query("UPDATE hosts SET host_key_fingerprint='fixture-fingerprint' WHERE id=1")
+                .execute(&db)
+                .await
+                .unwrap();
+            let mut tx = db.begin().await.unwrap();
+            qos_lifecycle::finish(&mut tx, &entry, action, steps.last().unwrap())
+                .await
+                .unwrap();
+            sqlx::query("UPDATE jobs SET status='succeeded' WHERE id=?")
+                .bind(job)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let row = node_state().await;
+            assert_eq!(row["enabled"], action == Action::Start);
+            assert_eq!(row["managed"], action != Action::Uninstall);
+            if action == Action::Uninstall {
+                assert_eq!(row["paired"], false);
+                assert_eq!(row["rule_source"], "node");
+                assert_eq!(
+                    qos_lifecycle::enqueue(&state, 1, "test", action)
+                        .await
+                        .unwrap(),
+                    (job, true)
+                );
+            } else {
+                assert_eq!(
+                    check().await.unwrap().0["data"]["enabled"],
+                    action == Action::Start
+                );
+            }
+        }
+        assert_eq!(check().await.unwrap_err().0, StatusCode::UNAUTHORIZED);
+        assert!(crate::qos::verify_token(&db, "snapshot", "legacy-only")
+            .await
+            .is_none());
+        assert_eq!(
+            nodes(State(state)).await.unwrap().0["data"][1]["enabled"],
+            true
+        );
+    }
+
+    #[tokio::test]
+    async fn website_token_is_write_only_and_bound_to_the_saved_vm_list() {
+        let db = crate::mfa_tests::memory_db().await;
+        let state = test_state(&db);
+        let save = |endpoint: &str, token: Option<Value>| {
+            let mut body = json!(Policy::default());
+            body["endpoint"] = json!(endpoint);
+            if let Some(token) = token {
+                body["bearer_token"] = token;
+            }
+            save_settings(State(state.clone()), CookieJar::new(), Json(body))
+        };
+        let url = "https://inventory.example.test/list?site=a";
+        let credential = "website-test-only";
+        let initial = settings(State(state.clone())).await.unwrap().0;
+        assert_eq!(initial["data"]["bearer_token_set"], false);
+        let write = save(url, Some(json!(credential))).await.unwrap().0;
+        let read = settings(State(state.clone())).await.unwrap().0;
+        assert_eq!(write, read);
+        assert_eq!(read["data"]["bearer_token_set"], true);
+        assert!(read["data"].get("bearer_token").is_none());
+        let raw = global_value(&mut *db.acquire().await.unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let stored: StoredPolicy = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            crypto::decrypt(
+                stored.bearer_token_encrypted.as_ref().unwrap(),
+                &state.master_key
+            )
+            .unwrap(),
+            credential
+        );
+        assert!(read["data"].get("bearer_token_encrypted").is_none());
+        assert!(!read.to_string().contains(credential));
+        assert!(!raw.contains(credential));
+        for invalid in [
+            Value::Null,
+            json!("token\r\nother"),
+            json!("Bearer double"),
+            json!("x".repeat(4097)),
+        ] {
+            assert_eq!(
+                save(url, Some(invalid)).await.unwrap_err().0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert_eq!(
+            save(url, None).await.unwrap().0["data"]["bearer_token_set"],
+            true
+        );
+        assert_eq!(
+            save("https://inventory.example.test/list?site=b", None)
+                .await
+                .unwrap()
+                .0["data"]["bearer_token_set"],
+            false
+        );
+        assert_eq!(
+            save("", Some(json!(credential))).await.unwrap().0["data"]["bearer_token_set"],
+            true
+        );
+        assert_eq!(
+            save(url, None).await.unwrap().0["data"]["bearer_token_set"],
+            true
+        );
+        assert_eq!(
+            save(url, Some(json!(""))).await.unwrap().0["data"]["bearer_token_set"],
+            false
+        );
+        // A settings write by a pre-token release cannot leave a usable token for another URL.
+        save(url, Some(json!(credential))).await.unwrap();
+        let mut legacy = json!(Policy::default());
+        legacy["endpoint"] = json!("https://legacy.example.test/list");
+        sqlx::query("UPDATE settings SET value=? WHERE key=?")
+            .bind(legacy.to_string())
+            .bind(POLICY_KEY)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(
+            settings(State(state)).await.unwrap().0["data"]["bearer_token_set"],
+            false
+        );
+    }
+
+    #[tokio::test]
+    async fn existing_rules_credentials_and_pauses_survive_upgrade() {
+        let db = crate::mfa_tests::memory_db().await;
+        for (id, enabled, previous) in [(1, true, Some(10)), (2, false, Some(11)), (3, false, None)]
+        {
+            sqlx::query("INSERT INTO hosts(id,name,host) VALUES(?,?,?)")
+                .bind(id)
+                .bind(format!("pve{id}"))
+                .bind(format!("192.0.2.{id}"))
+                .execute(&db)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO native_qos_nodes(host_id,token_hash,enabled,switched_at) VALUES(?,?,?,?)")
+                .bind(id).bind(format!("existing-{id}")).bind(enabled).bind(previous).execute(&db).await.unwrap();
+        }
+        sqlx::query("INSERT INTO settings(key,value) VALUES(?,?)")
+            .bind(POLICY_KEY).bind(r#"{"endpoint":"","bandwidth_percent":[75,30,5],"cpu_enabled":false,"disk_enabled":true,"initial_mbps":500,"cores":8}"#)
+            .execute(&db).await.unwrap();
+        sqlx::query("UPDATE native_qos_nodes SET rule_json=? WHERE host_id=1")
+            .bind(r#"{"cpu_enabled":true,"disk_enabled":false,"cpu_percent":[65,35,10],"initial_mbps":80,"disk":{"mbps_rd":80}}"#)
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE native_qos_plans(id INTEGER PRIMARY KEY)")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO native_qos_plans VALUES(42)")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "DELETE FROM _migrations WHERE name IN ('018_qos_node_rules','020_qos_node_resources')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        crate::run_migrations(&db).await.unwrap();
+        let rows: Vec<(String, bool, Option<i64>)> = sqlx::query_as(
+            "SELECT token_hash, enabled, installed_at FROM native_qos_nodes ORDER BY host_id",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("existing-1".into(), true, Some(10)),
+                ("existing-2".into(), false, Some(11)),
+                ("existing-3".into(), false, None)
+            ]
+        );
+        let (stored, custom) = effective_policy(&mut *db.acquire().await.unwrap(), 2)
+            .await
+            .unwrap();
+        let policy = stored.policy;
+        assert!(!custom && policy.endpoint.is_empty());
+        let (machine, custom) = effective_policy(&mut *db.acquire().await.unwrap(), 1)
+            .await
+            .unwrap();
+        assert!(custom);
+        assert_eq!(machine.policy.rule.cpu_percent, [65., 35., 10.]);
+        for effective in [json!(policy.rule), json!(machine.policy.rule)] {
+            for field in ["initial_mbps", "net2_mbps", "cores", "disk"] {
+                assert!(effective.get(field).is_none());
+            }
+        }
+        let switches: Vec<(bool, bool, bool)> = sqlx::query_as(
+            "SELECT resource_net,resource_cpu,resource_disk FROM native_qos_nodes ORDER BY host_id",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            switches,
+            [
+                (true, true, false),
+                (true, false, true),
+                (true, false, true)
+            ]
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM sqlite_schema WHERE name='native_qos_plans'"
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(policy.rule.bandwidth_percent, [75., 30., 5.]);
+        assert_eq!(policy.rule.disk_percent, [40., 20., 10.]);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM jobs")
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn node_policy_precedence_and_installation_scope() {
+        let db = crate::mfa_tests::memory_db().await;
+        for i in 1..=3 {
+            sqlx::query(
+                "INSERT INTO hosts(id,name,host,host_key_status) VALUES(?,?,?,'confirmed')",
+            )
+            .bind(i)
+            .bind(format!("host{i}"))
+            .bind(format!("192.0.2.{i}"))
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        sqlx::query("INSERT INTO qos_policies(host_id,vmid,origin,initial_mbps) VALUES (1,'101','domestic',100)").execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO qos_tokens(host_id,purpose,token_hash,token_enc) VALUES (1,'snapshot',?,'fixture')")
+            .bind(crypto::sha256_hex("legacy-fixture")).execute(&db).await.unwrap();
+        sqlx::query("DELETE FROM _migrations WHERE name='016_native_qos'")
+            .execute(&db)
+            .await
+            .unwrap();
+        crate::run_migrations(&db).await.unwrap();
+        crate::run_migrations(&db).await.unwrap();
+        let s = test_state(&db);
+        let jar = CookieJar::new();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM sqlite_schema WHERE name='native_qos_plans'"
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            settings(State(s.clone())).await.unwrap().0["data"]["bearer_token_set"],
+            false
+        );
+        assert_eq!(
+            crate::qos::verify_token(&db, "snapshot", "legacy-fixture").await,
+            Some(1)
+        );
+        for method in [Method::PUT, Method::DELETE] {
+            assert_eq!(
+                required_role(&method, "/qos/native/nodes/1/rule"),
+                Role::SuperAdmin
+            );
+        }
+        assert_eq!(
+            required_role(&Method::PUT, "/qos/native/nodes/1/resources/net"),
+            Role::SuperAdmin
+        );
+        assert_eq!(
+            required_role(&Method::POST, "/qos/native/nodes/1/install"),
+            Role::SuperAdmin
+        );
+        assert_eq!(
+            required_role(&Method::GET, "/qos/native/nodes/1/rule"),
+            Role::Operator
+        );
+        let rule = Rule::default();
+        let mut custom = rule.clone();
+        custom.bandwidth_percent = [55., 25., 5.];
+        custom.cpu_percent = [78., 45., 15.];
+        custom.disk_percent = [65., 30., 8.];
+        for obsolete in ["initial_mbps", "net2_mbps", "cores", "disk"] {
+            let mut old_form = json!(custom);
+            old_form[obsolete] = json!(100);
+            assert_eq!(
+                replacement(old_form).unwrap_err().0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert!(
+            save_node_rule(State(s.clone()), Path(3), jar.clone(), Json(json!(custom)))
+                .await
+                .is_err()
+        );
+        assert!(set_enabled(
+            State(s.clone()),
+            Path(3),
+            jar.clone(),
+            Json(Enabled { enabled: true })
+        )
+        .await
+        .is_err());
+        for i in 1..=2 {
+            sqlx::query("INSERT INTO native_qos_nodes(host_id,token_hash,enabled,installed_at) VALUES(?,?,1,unixepoch())")
+                .bind(i).bind(crypto::sha256_hex(&format!("token{i}"))).execute(&db).await.unwrap();
+        }
+        let toggle = |id, key: &str, enabled| {
+            set_resource(
+                State(s.clone()),
+                Path((id, key.to_owned())),
+                jar.clone(),
+                Json(Enabled { enabled }),
+            )
+        };
+        assert_eq!(
+            toggle(3, "disk", false).await.unwrap_err().0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            toggle(1, "all", false).await.unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+        let (net, cpu) = tokio::join!(toggle(1, "net", false), toggle(1, "cpu", false));
+        net.unwrap();
+        cpu.unwrap();
+        let listed = nodes(State(s.clone())).await.unwrap().0;
+        assert_eq!(
+            listed["data"][0]["resources"],
+            json!({"net":false,"cpu":false,"disk":true})
+        );
+        assert_eq!(
+            listed["data"][1]["resources"],
+            json!({"net":true,"cpu":true,"disk":true})
+        );
+        assert!(crate::qos::verify_token(&db, "snapshot", "legacy-fixture")
+            .await
+            .is_none());
+        let mut invalid = json!(custom);
+        invalid["endpoint"] = json!("https://other.example.test");
+        assert!(
+            save_node_rule(State(s.clone()), Path(1), jar.clone(), Json(invalid))
+                .await
+                .is_err()
+        );
+        let result = save_node_rule(State(s.clone()), Path(1), jar.clone(), Json(json!(custom)))
+            .await
+            .unwrap();
+        assert_eq!(result.0["data"]["source"], "node");
+        let header = |i| {
+            let mut hdr = HeaderMap::new();
+            hdr.insert(
+                AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer token{i}")).unwrap(),
+            );
+            hdr
+        };
+        let check = |i| {
+            control(
+                State(s.clone()),
+                header(i),
+                Query(CheckIn {
+                    ready: false,
+                    legacy_running: true,
+                    resource_controls: true,
+                }),
+            )
+        };
+        let first = check(1).await.unwrap().0;
+        assert_eq!(first["data"]["enabled"], true);
+        assert_eq!(first["data"]["resources"], listed["data"][0]["resources"]);
+        assert_eq!(first["data"]["settings"]["endpoint"], "");
+        assert_eq!(
+            first["data"]["settings"]["disk_percent"],
+            json!(custom.disk_percent)
+        );
+        let mut global = Policy::default();
+        global.endpoint = "https://service.example.test/inventory".into();
+        global.rule.cpu_percent = [90., 50., 25.];
+        let _ = save_settings(State(s.clone()), jar.clone(), Json(json!(global)))
+            .await
+            .unwrap();
+        let host1 = check(1).await.unwrap().0;
+        assert_eq!(
+            host1["data"]["settings"]["cpu_percent"],
+            json!(custom.cpu_percent)
+        );
+        assert_eq!(host1["data"]["settings"]["endpoint"], global.endpoint);
+        assert_eq!(check(2).await.unwrap().0["data"]["settings"], json!(global));
+        let inherited = inherit_rule(State(s.clone()), Path(1), jar.clone())
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(
+            inherited["data"],
+            json!({"host_id":1,"source":"global","rule":global.rule})
+        );
+        assert_eq!(check(1).await.unwrap().0["data"]["settings"], json!(global));
+        let older = control(
+            State(s.clone()),
+            header(1),
+            Query(CheckIn {
+                ready: true,
+                legacy_running: false,
+                resource_controls: false,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(older["data"]["settings"]["initial_mbps"], 0);
+        assert_eq!(older["data"]["settings"]["net2_mbps"], 0);
+        assert_eq!(older["data"]["settings"]["cpu_enabled"], false);
+        assert_eq!(older["data"]["settings"]["disk_enabled"], true);
+        let other = control(
+            State(s.clone()),
+            header(2),
+            Query(CheckIn {
+                ready: true,
+                legacy_running: false,
+                resource_controls: false,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let other_settings = &other["data"]["settings"];
+        for field in ["initial_mbps", "net2_mbps", "cores", "disk"] {
+            assert!(other_settings.get(field).is_none());
+        }
+        assert_eq!(other_settings["cpu_enabled"], true);
+        assert_eq!(other_settings["disk_enabled"], true);
+        for enabled in [false, true] {
+            sqlx::query("UPDATE native_qos_nodes SET enabled=? WHERE host_id=1")
+                .bind(enabled)
+                .execute(&db)
+                .await
+                .unwrap();
+            assert_eq!(check(1).await.unwrap().0["data"]["enabled"], enabled);
+        }
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM jobs")
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM qos_tokens")
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            1
+        );
+    }
+}

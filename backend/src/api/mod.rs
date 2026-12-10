@@ -10,6 +10,7 @@ pub mod netguard;
 pub mod notifications;
 pub mod optimize;
 pub mod passkey;
+pub mod qos_service;
 pub mod qos;
 pub mod results;
 pub mod scans;
@@ -43,7 +44,9 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .route("/invites/{token}", get(team::inspect_invite))
         .route("/invites/{token}/accept", post(team::accept_invite))
         .route("/version", get(version::current))
-        // vmqos 节点面端点（契约 schema v2，token 鉴权，不走管理员会话）
+        .route("/v1/native-qos/control", get(qos_service::control))
+        .route("/v1/native-qos/{*unknown}", axum::routing::any(qos_service::not_found))
+        // 仍使用 vmqos 的主机沿用原节点接口和凭据。
         .route("/v1/vmqos/snapshot", get(vmqos::snapshot))
         .route("/v1/vmqos/qos", get(vmqos::qos_entry).post(vmqos::qos_entry))
         .route("/v1/vmqos/qos/", get(vmqos::qos_entry).post(vmqos::qos_entry))
@@ -108,21 +111,21 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .route("/optimize/tune/{host_id}", post(optimize::tune))
         .route("/optimize/rollback/{host_id}", post(optimize::rollback))
         .route("/optimize/status/{host_id}", post(optimize::status).get(optimize::latest_status))
-        .route("/qos/templates", get(qos::list_templates).post(qos::create_template))
-        .route("/qos/templates/{id}", axum::routing::delete(qos::delete_template))
-        .route("/qos/template/{host_id}", post(qos::assign_template))
-        .route("/qos/policies", get(qos::list_policies).post(qos::create_policy))
-        .route("/qos/policies/{id}", axum::routing::delete(qos::delete_policy))
-        .route("/qos/policies/{id}/toggle", post(qos::toggle_policy))
+        // Historical vmqos settings and events remain readable.
+        .route("/qos/templates", get(qos::list_templates))
+        .route("/qos/policies", get(qos::list_policies))
         .route("/qos/events", get(qos::list_events))
         .route("/qos/nodes", get(qos::list_nodes))
-        .route("/qos/hosts/{id}/token", post(qos::issue_token))
         .route("/qos/hosts/{id}/tokens", get(qos::list_tokens))
-        .route("/qos/clusters", get(qos::list_clusters).post(qos::create_cluster))
-        .route("/qos/install/{host_id}", post(qos::install))
-        .route("/qos/config/{host_id}", post(qos::config_apply))
-        .route("/qos/uninstall/{host_id}", post(qos::uninstall))
-        .route("/qos/status/{host_id}", post(qos::status))
+        .route("/qos/clusters", get(qos::list_clusters))
+        .route("/qos/native/settings", get(qos_service::settings).put(qos_service::save_settings))
+        .route("/qos/native/nodes", get(qos_service::nodes))
+        .route("/qos/native/nodes/{id}/install", post(qos_service::install))
+        .route("/qos/native/nodes/{id}/enabled", post(qos_service::set_enabled))
+        .route("/qos/native/nodes/{id}/uninstall", post(qos_service::uninstall))
+        .route("/qos/native/nodes/{id}/rule", get(qos_service::node_rule).put(qos_service::save_node_rule).delete(qos_service::inherit_rule))
+        .route("/qos/native/nodes/{id}/resources/{resource}", axum::routing::put(qos_service::set_resource))
+        .route("/qos/native/{*unknown}", axum::routing::any(qos_service::not_found))
         .route("/alerts/rules", get(alerts::list_rules).post(alerts::create_rule))
         .route("/alerts/rules/{id}", axum::routing::delete(alerts::delete_rule))
         .route("/alerts/rules/{id}/toggle", post(alerts::toggle_rule))

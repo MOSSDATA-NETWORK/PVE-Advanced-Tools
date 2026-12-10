@@ -60,10 +60,21 @@ const ACTION_LABELS: Record<string, string> = {
   'optimize.rollback': '回滚母机优化',
   'optimize.status': '采集母机优化状态',
   'optimize.batch': '批量母机优化',
-  'qos.install': '安装 QoS 守护进程',
-  'qos.config_apply': '下发 QoS 配置',
-  'qos.uninstall': '卸载 QoS 守护进程',
-  'qos.status': '查询 QoS 状态',
+  'qos.policy.save': '保存 QoS 全局规则',
+  'qos.rule.save': '保存 QoS 机器规则',
+  'qos.rule.inherit': '恢复继承 QoS 全局规则',
+  'qos.resource.set': '设置节点 QoS 资源开关',
+  'qos.enabled': '变更 QoS 主机状态',
+  'qos.pair': '配对 QoS 节点',
+  'qos.switch': '设置 QoS 主机启用',
+  'qos.install_service': '安装 QoS',
+  'qos.start_service': '启动 QoS',
+  'qos.stop_service': '停止 QoS',
+  'qos.uninstall_service': '卸载 QoS',
+  'qos.install': '安装旧版 QoS',
+  'qos.config_apply': '下发旧版 QoS 配置',
+  'qos.uninstall': '卸载旧版 QoS',
+  'qos.status': '查询旧版 QoS 状态',
   'qos.template.create': '新增 QoS 档位模板',
   'qos.template.delete': '删除 QoS 档位模板',
   'qos.template.assign': '分配主机 QoS 模板',
@@ -97,10 +108,14 @@ const JOB_KIND_LABELS: Record<string, string> = {
   'optimize.upgrade': '母机系统更新',
   'optimize.tune': '母机内核优化',
   'optimize.status': '查询母机优化状态',
-  'qos.install': '安装 vmqos',
-  'qos.config_apply': '下发 vmqos 配置',
-  'qos.uninstall': '卸载 vmqos',
-  'qos.status': '查询 vmqos 状态',
+  'qos.install_service': '安装 QoS',
+  'qos.start_service': '启动 QoS',
+  'qos.stop_service': '停止 QoS',
+  'qos.uninstall_service': '卸载 QoS',
+  'qos.install': '安装旧版 QoS',
+  'qos.config_apply': '下发旧版 QoS 配置',
+  'qos.uninstall': '卸载旧版 QoS',
+  'qos.status': '查询旧版 QoS 状态',
 }
 
 const TARGET_TYPE_LABELS: Record<string, string> = {
@@ -118,8 +133,13 @@ const TARGET_TYPE_LABELS: Record<string, string> = {
   system: '平台系统',
 }
 
+function actionCode(action: string): string {
+  return action.replace(/^native_qos\./, 'qos.')
+}
+
 function actionLabel(action: string): string {
-  return ACTION_LABELS[action] || action
+  const code = actionCode(action)
+  return ACTION_LABELS[code] || code
 }
 
 function jobKindLabel(kind: string): string {
@@ -269,7 +289,7 @@ function changePage(page: number) {
                 <td data-label="操作">
                   <div>
                     <div style="font-weight: 500; font-size: 13px;">{{ actionLabel(l.action) }}</div>
-                    <div v-if="actionLabel(l.action) !== l.action" style="font-size: 11px; color: var(--text-tertiary); font-family: monospace;">{{ l.action }}</div>
+                    <div v-if="actionLabel(l.action) !== actionCode(l.action)" style="font-size: 11px; color: var(--text-tertiary); font-family: monospace;">{{ actionCode(l.action) }}</div>
                   </div>
                 </td>
                 <td data-label="对象" style="font-size: 13px; white-space: nowrap;">{{ formatTarget(l) }}</td>

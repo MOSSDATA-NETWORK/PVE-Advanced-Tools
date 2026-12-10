@@ -1,4 +1,6 @@
 import axios from 'axios'
+import type { QosSettingsUpdate, QosRule } from '../components/qosRules.ts'
+import type { QosResource } from '../components/qos.ts'
 
 export function checkResponses(...responses: ({ ok: boolean; error?: string } | null)[]) {
   for (const response of responses) {
@@ -159,23 +161,21 @@ export const arpApi = {
 }
 
 export const qosApi = {
-  templates: () => api.get('/qos/templates').then(r => r.data),
-  createTemplate: (data: any) => api.post('/qos/templates', data).then(r => r.data),
-  delTemplate: (id: number) => api.delete(`/qos/templates/${id}`).then(r => r.data),
-  assignTemplate: (hostId: number, template_id: number | null) => api.post(`/qos/template/${hostId}`, { template_id }).then(r => r.data),
-  policies: (hostId?: number) => api.get('/qos/policies', { params: hostId ? { host_id: hostId } : {} }).then(r => r.data),
-  savePolicy: (data: any) => api.post('/qos/policies', data).then(r => r.data),
-  delPolicy: (id: number) => api.delete(`/qos/policies/${id}`).then(r => r.data),
-  togglePolicy: (id: number) => api.post(`/qos/policies/${id}/toggle`).then(r => r.data),
-  events: (params: any) => api.get('/qos/events', { params }).then(r => r.data),
-  nodes: () => api.get('/qos/nodes').then(r => r.data),
-  issueToken: (hostId: number, purpose: string) => api.post(`/qos/hosts/${hostId}/token`, { purpose }).then(r => r.data),
-  tokens: (hostId: number) => api.get(`/qos/hosts/${hostId}/tokens`).then(r => r.data),
-  clusters: () => api.get('/qos/clusters').then(r => r.data),
-  install: (hostId: number) => api.post(`/qos/install/${hostId}`).then(r => r.data),
-  configApply: (hostId: number) => api.post(`/qos/config/${hostId}`).then(r => r.data),
-  uninstall: (hostId: number) => api.post(`/qos/uninstall/${hostId}`).then(r => r.data),
-  status: (hostId: number) => api.post(`/qos/status/${hostId}`).then(r => r.data),
+  settings: () => api.get('/qos/native/settings').then(r => r.data),
+  saveSettings: (data: QosSettingsUpdate) =>
+    api.put('/qos/native/settings', data).then(r => r.data),
+  nodes: () => api.get('/qos/native/nodes').then(r => r.data),
+  install: (hostId: number, body: { panel_url: string; pve_token?: string }) =>
+    api.post(`/qos/native/nodes/${hostId}/install`, body).then(r => r.data),
+  setEnabled: (hostId: number, enabled: boolean) =>
+    api.post(`/qos/native/nodes/${hostId}/enabled`, { enabled }).then(r => r.data),
+  uninstall: (hostId: number) => api.post(`/qos/native/nodes/${hostId}/uninstall`).then(r => r.data),
+  nodeRule: (hostId: number) => api.get(`/qos/native/nodes/${hostId}/rule`).then(r => r.data),
+  saveNodeRule: (hostId: number, data: QosRule) =>
+    api.put(`/qos/native/nodes/${hostId}/rule`, data).then(r => r.data),
+  deleteNodeRule: (hostId: number) => api.delete(`/qos/native/nodes/${hostId}/rule`).then(r => r.data),
+  setResource: (hostId: number, resource: QosResource, enabled: boolean) =>
+    api.put(`/qos/native/nodes/${hostId}/resources/${resource}`, { enabled }).then(r => r.data),
 }
 
 export const dashboardApi = {
@@ -200,11 +200,6 @@ export const signaturesApi = {
 export const arpStatsApi = {
   list: (hostId: number) => api.get(`/arp/stats/${hostId}`).then(r => r.data),
   collect: (hostId: number) => api.post(`/arp/stats/${hostId}`).then(r => r.data),
-}
-
-export const settingsApi = {
-  get: () => api.get('/settings').then(r => r.data),
-  put: (key: string, value: string) => api.put('/settings', { key, value }).then(r => r.data),
 }
 
 export const aiApi = {

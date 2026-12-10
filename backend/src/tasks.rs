@@ -38,6 +38,11 @@ fn step(name: &str, command: String, rollback: Option<String>) -> StepSpec {
 
 // ==================== netguard ====================
 
+async fn get_setting(pool: &SqlitePool, key: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT value FROM settings WHERE key=?")
+        .bind(key).fetch_optional(pool).await.ok().flatten()
+}
+
 /// 从 DB 组装一台主机的 /etc/vm-netguard.conf 内容
 async fn netguard_conf(pool: &SqlitePool, host_id: i64) -> anyhow::Result<String> {
     let log_enabled = get_setting(pool, "netguard_log_enabled").await
@@ -547,7 +552,8 @@ echo "VMRUN:$(qm list 2>/dev/null | awk 'NR>1' | wc -l)""#
 
     // 已安装组件的存活检查（失效输出 DEAD:<component>）
     let comps: Vec<(String, Option<String>)> = sqlx::query_as(
-        "SELECT component, detail FROM host_components WHERE host_id = ?"
+        "SELECT component, detail FROM host_components c WHERE host_id = ? AND (component != 'vmqos' OR NOT EXISTS \
+         (SELECT 1 FROM native_qos_nodes n WHERE n.host_id=c.host_id AND n.installed_at IS NOT NULL))"
     ).bind(host_id).fetch_all(&state.db).await?;
     let arp_mode: Option<(String,)> = sqlx::query_as("SELECT mode FROM arp_mode WHERE host_id = ?")
         .bind(host_id).fetch_optional(&state.db).await?;
@@ -574,170 +580,4 @@ echo "VMRUN:$(qm list 2>/dev/null | awk 'NR>1' | wc -l)""#
         queue_ttl_secs: 600,
         steps: vec![step("巡检采集", cmd, None)],
     })
-}
-
-// ==================== vmqos（P3 带宽 QoS） ====================
-
-const VMQOS_UNIT: &str = "[Unit]\nDescription=vmqos dynamic bandwidth scheduler\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart=/opt/vmqos/vmqos /opt/vmqos/config.toml\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n";
-
-async fn get_setting(pool: &SqlitePool, key: &str) -> Option<String> {
-    sqlx::query_scalar("SELECT value FROM settings WHERE key=?")
-        .bind(key).fetch_optional(pool).await.ok().flatten()
-}
-
-/// 平台对节点暴露的基础 URL（渲染 vmqos 配置用，须节点可达）
-async fn platform_base(state: &Arc<AppState>) -> anyhow::Result<String> {
-    get_setting(&state.db, "platform_public_url").await
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("请先在设置中配置 platform_public_url（节点可达的平台地址）"))
-}
-
-/// 组装一台主机的 vmqos config.toml
-async fn qos_config(state: &Arc<AppState>, host_id: i64) -> anyhow::Result<String> {
-    let base = platform_base(state).await?;
-    let snapshot_token = crate::qos::active_token_plain(&state.db, &state.master_key, host_id, "snapshot").await?;
-    let report_token = crate::qos::active_token_plain(&state.db, &state.master_key, host_id, "report").await?;
-    // 国际站可选：未签发留空（vmqos 仅 warn）；已签发但解密失败 = 失败关闭（静默留空会悄悄断掉国际上报）
-    let intl_row: Option<(String,)> = sqlx::query_as(
-        "SELECT token_enc FROM qos_tokens WHERE host_id=? AND purpose='intl' AND status='active'"
-    ).bind(host_id).fetch_optional(&state.db).await?;
-    let intl_token = match intl_row {
-        Some((enc,)) => crate::crypto::decrypt(&enc, &state.master_key)
-            .map_err(|e| anyhow::anyhow!("国际站 token 解密失败（失败关闭）: {}", e))?,
-        None => String::new(),
-    };
-    let intl_url = if intl_token.is_empty() { String::new() } else { format!("{}/api/v1/vmqos/intl", base) };
-
-    let template: serde_json::Value = match sqlx::query_scalar::<_, i64>("SELECT qos_template_id FROM hosts WHERE id=?")
-        .bind(host_id).fetch_one(&state.db).await?
-    {
-        tid if tid > 0 => {
-            let cfg: Option<String> = sqlx::query_scalar("SELECT config_json FROM qos_templates WHERE id=?")
-                .bind(tid).fetch_optional(&state.db).await?;
-            cfg.and_then(|c| serde_json::from_str(&c).ok()).unwrap_or_else(|| crate::qos::builtin_template())
-        }
-        _ => crate::qos::builtin_template(),
-    };
-
-    crate::qos::render_config(
-        &format!("{}/api/v1/vmqos/snapshot", base), &snapshot_token,
-        &format!("{}/api/v1/vmqos/qos", base), &report_token,
-        &intl_url, &intl_token,
-        &template,
-    )
-}
-
-/// vmqos 安装任务：下载校验 → 安装 → 配置 → systemd；QoS 影响客户 VM 带宽 = fail_closed
-pub async fn qos_install(state: &Arc<AppState>, host_id: i64) -> anyhow::Result<JobSpec> {
-    let conf = qos_config(state, host_id).await?;
-    let version = get_setting(&state.db, "vmqos_version").await.unwrap_or_else(|| "0.0.6".into());
-    // 值会插值进 shell 命令：版本号严格 semver，下载基址仅允许 https + 安全字符
-    if !version.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') || version.is_empty() {
-        return Err(anyhow::anyhow!("vmqos_version 格式非法: {}", version));
-    }
-    let dl_base = get_setting(&state.db, "vmqos_download_base").await
-        .unwrap_or_else(|| "https://github.com/MOSSDATA-NETWORK/vmqos/releases/download".into());
-    let dl_base = dl_base.trim().trim_end_matches('/');
-    if !dl_base.starts_with("https://") || dl_base.chars().any(|c| !(c.is_ascii_alphanumeric() || "-._/:~".contains(c))) {
-        return Err(anyhow::anyhow!("vmqos_download_base 非法（仅允许 https URL）"));
-    }
-    let fname = format!("vmqos-linux-amd64-v{}", version);
-    // 配置了镜像 token（私有仓库）→ 节点经平台代理下载（带快照 token 鉴权）；
-    // 否则直连公开仓库
-    let dl_cmd = if crate::qos::github_mirror_token(state).await.is_some() {
-        let base = platform_base(state).await?;
-        let snap_tok = crate::qos::active_token_plain(&state.db, &state.master_key, host_id, "snapshot").await?;
-        format!(
-            "cd /tmp && curl -fsSL --connect-timeout 15 -H 'Authorization: Bearer {t}' -o {f} '{b}/api/v1/vmqos/agent/v{v}/{f}' && curl -fsSL --connect-timeout 15 -H 'Authorization: Bearer {t}' -o {f}.sums '{b}/api/v1/vmqos/agent/v{v}/vmqos-v{v}-SHA256SUMS.txt' && grep ' {f}$' {f}.sums | sha256sum -c -",
-            f = fname, b = base, v = version, t = snap_tok
-        )
-    } else {
-        format!(
-            "cd /tmp && curl -fsSL --connect-timeout 15 -o {f} '{b}/v{v}/{f}' && curl -fsSL --connect-timeout 15 -o {f}.sums '{b}/v{v}/vmqos-v{v}-SHA256SUMS.txt' && grep ' {f}$' {f}.sums | sha256sum -c -",
-            f = fname, b = dl_base, v = version
-        )
-    };
-
-    Ok(JobSpec {
-        kind: "qos.install".into(),
-        failure_policy: POLICY_FAIL_CLOSED.into(),
-        timeout_secs: 600,
-        queue_ttl_secs: 3600,
-        steps: vec![
-            step("前置检查", "command -v qm >/dev/null && command -v systemctl >/dev/null && command -v curl >/dev/null && command -v sha256sum >/dev/null".into(), None),
-            StepSpec {
-                name: "下载并校验 vmqos 二进制".into(),
-                command: dl_cmd,
-                rollback_command: Some(format!("rm -f /tmp/{} /tmp/{}.sums", fname, fname)),
-                rerun_safe: true,
-            },
-            StepSpec {
-                name: "安装二进制".into(),
-                command: format!("mkdir -p /opt/vmqos && [ ! -f /opt/vmqos/vmqos ] || cp -a /opt/vmqos/vmqos /opt/vmqos/vmqos.bak; install -m0755 /tmp/{} /opt/vmqos/vmqos", fname),
-                rollback_command: Some("[ -f /opt/vmqos/vmqos.bak ] && mv /opt/vmqos/vmqos.bak /opt/vmqos/vmqos || rm -f /opt/vmqos/vmqos".into()),
-                rerun_safe: true,
-            },
-            StepSpec {
-                name: "下发配置".into(),
-                command: format!("[ -f /opt/vmqos/config.toml ] && cp -a /opt/vmqos/config.toml /opt/vmqos/config.toml.bak; echo '{}' | base64 -d > /opt/vmqos/config.toml.tmp && chmod 600 /opt/vmqos/config.toml.tmp && /opt/vmqos/vmqos --check-config /opt/vmqos/config.toml.tmp && mv /opt/vmqos/config.toml.tmp /opt/vmqos/config.toml", b64(&conf)),
-                rollback_command: Some("[ -f /opt/vmqos/config.toml.bak ] && mv /opt/vmqos/config.toml.bak /opt/vmqos/config.toml || rm -f /opt/vmqos/config.toml".into()),
-                rerun_safe: true,
-            },
-            StepSpec {
-                name: "注册并启动服务".into(),
-                command: format!("echo '{}' | base64 -d > /etc/systemd/system/vmqos.service && systemctl daemon-reload && systemctl enable --now vmqos", b64(VMQOS_UNIT)),
-                rollback_command: Some("systemctl disable --now vmqos; rm -f /etc/systemd/system/vmqos.service; systemctl daemon-reload".into()),
-                rerun_safe: true,
-            },
-            step("验证运行", "sleep 2 && systemctl is-active --quiet vmqos".into(),
-                Some("systemctl stop vmqos".into())),
-        ],
-    })
-}
-
-/// 配置下发（模板变更/token 轮换后）：备份 → 校验 → 原子替换 → 重启；成功后撤销 retiring token
-pub async fn qos_config_apply(state: &Arc<AppState>, host_id: i64) -> anyhow::Result<JobSpec> {
-    let conf = qos_config(state, host_id).await?;
-    Ok(JobSpec {
-        kind: "qos.config_apply".into(),
-        failure_policy: POLICY_FAIL_CLOSED.into(),
-        timeout_secs: 120,
-        queue_ttl_secs: 1800,
-        steps: vec![
-            step("备份当前配置", "cp -a /opt/vmqos/config.toml /opt/vmqos/config.toml.qosbak".into(), None),
-            StepSpec {
-                name: "下发新配置".into(),
-                command: format!("echo '{}' | base64 -d > /opt/vmqos/config.toml.tmp && chmod 600 /opt/vmqos/config.toml.tmp && /opt/vmqos/vmqos --check-config /opt/vmqos/config.toml.tmp && mv /opt/vmqos/config.toml.tmp /opt/vmqos/config.toml", b64(&conf)),
-                rollback_command: Some("cp -a /opt/vmqos/config.toml.qosbak /opt/vmqos/config.toml && systemctl restart vmqos".into()),
-                rerun_safe: true,
-            },
-            step("重启并验证", "systemctl restart vmqos && sleep 2 && systemctl is-active --quiet vmqos".into(),
-                Some("cp -a /opt/vmqos/config.toml.qosbak /opt/vmqos/config.toml && systemctl restart vmqos".into())),
-        ],
-    })
-}
-
-pub fn qos_uninstall() -> JobSpec {
-    JobSpec {
-        kind: "qos.uninstall".into(),
-        failure_policy: POLICY_FAIL_CLOSED.into(),
-        timeout_secs: 120,
-        queue_ttl_secs: 1800,
-        steps: vec![step("卸载 vmqos",
-            "systemctl disable --now vmqos 2>/dev/null; rm -f /etc/systemd/system/vmqos.service /opt/vmqos/vmqos /opt/vmqos/vmqos.bak /opt/vmqos/config.toml /opt/vmqos/config.toml.bak /opt/vmqos/config.toml.qosbak; systemctl daemon-reload; echo '已卸载（保留 /var/lib/vmqos 快照归档）'".into(),
-            None)],
-    }
-}
-
-pub fn qos_status() -> JobSpec {
-    JobSpec {
-        kind: "qos.status".into(),
-        failure_policy: POLICY_FAIL_OPEN.into(),
-        timeout_secs: 60,
-        queue_ttl_secs: 600,
-        steps: vec![step("读取状态",
-            "systemctl is-active vmqos; /opt/vmqos/vmqos --version 2>/dev/null || echo 'version unknown'; /opt/vmqos/vmqos --check-config /opt/vmqos/config.toml && echo 'config ok'".into(),
-            None)],
-    }
 }

@@ -2,6 +2,7 @@
 name = "pve-advanced-tools-backend"
 version = "0.1.0"
 edition = "2021"
+default-run = "pve-advanced-tools-backend"
 
 [dependencies]
 axum = { version = "0.8", features = ["macros"] }

@@ -28,8 +28,14 @@ pub async fn list(State(state): State<Arc<AppState>>, Query(q): Query<AuditQuery
             // 转义 LIKE 通配符，前缀匹配
             let escaped = a.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
             binds.push(format!("{}%", escaped));
-            sql.push_str(&format!(" AND action LIKE ${} ESCAPE '\\'", binds.len()));
-            count_sql.push_str(&format!(" AND action LIKE ${} ESCAPE '\\'", binds.len()));
+            let mut predicate = format!("action LIKE ${} ESCAPE '\\'", binds.len());
+            if a.starts_with("qos.") || "qos.".starts_with(a.as_str()) {
+                // Previously recorded service actions appear under the current QoS label.
+                predicate.push_str(&format!(" OR (action GLOB 'native_qos.*' AND substr(action,8) LIKE ${} ESCAPE '\\')", binds.len()));
+            }
+            let filter = format!(" AND ({predicate})");
+            sql.push_str(&filter);
+            count_sql.push_str(&filter);
         }
     }
     if let Some(a) = &q.actor {

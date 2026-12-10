@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted, computed, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { hostsApi, vmsApi, jobsApi, qosApi, arpApi, optimizeApi } from '../api'
+import { hostsApi, vmsApi, jobsApi, arpApi, optimizeApi } from '../api'
 import { formatTime } from '../time'
 
 const route = useRoute()
@@ -62,7 +62,17 @@ async function run(fn: () => Promise<any>, label: string) {
   flash(res.ok, res.ok ? `${label}任务已创建` : res.error)
 }
 
-const compActions = computed(() => ([
+interface CompAction {
+  name: string
+  label: string
+  install: null | (() => Promise<any>)
+  uninstall: null | (() => Promise<any>)
+  note: string
+  link?: string
+  linkLabel?: string
+}
+
+const compActions = computed<CompAction[]>(() => ([
   {
     name: 'netguard', label: '出网管控（netguard）',
     install: null,
@@ -86,9 +96,11 @@ const compActions = computed(() => ([
     note: 'sysctl/THP/KSM/IO/ZFS ARC；回滚见「回滚」页签',
   },
   {
-    name: 'vmqos', label: '带宽 QoS（vmqos）',
-    install: () => qosApi.install(hostId), uninstall: () => qosApi.uninstall(hostId),
-    note: '需先在「带宽 QoS → 快照 API 接入」签发 token',
+    name: 'vmqos', label: '带宽 QoS（历史记录）',
+    install: null, uninstall: null,
+    link: '/qos?tab=nodes',
+    linkLabel: '前往主机',
+    note: '旧限速器是否装过只作历史。QoS 只在选中的主机上安装，请到「QoS → 节点接入」。这里不再安装或下发。',
   },
 ]))
 
@@ -173,7 +185,7 @@ const jobStatusLabel: Record<string, string> = {
               <td class="m-card-block" data-label="说明" style="font-size: 13px; color: var(--text-secondary); min-width: 180px;">{{ c.note }}</td>
               <td class="m-card-actions" :class="{ 'm-card-hide': !c.link && !c.install && (!c.uninstall || !compInstalled(c.name)) }" style="white-space: nowrap;">
                 <div style="display: inline-flex; gap: 6px;">
-                  <router-link v-if="c.link" class="btn btn-sm btn-secondary" :to="c.link">查看生效范围</router-link>
+                  <router-link v-if="c.link" class="btn btn-sm btn-secondary" :to="c.link">{{ c.linkLabel || '查看生效范围' }}</router-link>
                   <button v-if="c.install" class="btn btn-sm btn-primary" @click="run(c.install!, '安装/更新')">安装/更新</button>
                   <button v-if="c.uninstall && compInstalled(c.name)" class="btn btn-sm btn-danger" @click="run(c.uninstall!, '卸载')">卸载</button>
                 </div>

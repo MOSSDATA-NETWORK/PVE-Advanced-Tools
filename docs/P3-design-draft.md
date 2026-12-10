@@ -1,5 +1,8 @@
 # P3 带宽 QoS 设计（已冻结 2026-10-10）
 
+> 本文记录原始设计。当前实现、默认资源规则与主机安装步骤见[QoS](qos.md)。
+
+
 状态：管理层双签一致（Claude + Codex/gpt-5.6-luna），范围偏差经用户拍板（模板降为节点级）。
 
 基线：vmqos v0.0.6（~/Desktop/vmqos，契约 docs/vmqos-database-api-contract.md schema v2）。vmqos 零改动接入。

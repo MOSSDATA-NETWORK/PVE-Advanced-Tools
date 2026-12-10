@@ -168,6 +168,9 @@ pub async fn create_and_enqueue(
     actor: &str,
 ) -> anyhow::Result<i64> {
     validate_spec(&spec)?;
+    if spec.kind.starts_with("qos.") {
+        return Err(anyhow::anyhow!("请从 QoS 节点接入页管理服务"));
+    }
     // 主机存在性校验
     crate::db::get_host(&state.db, host_id).await?;
 
@@ -175,13 +178,30 @@ pub async fn create_and_enqueue(
     // 先拿写锁：先读后写时只要别的任务刚写过库就会立刻报 database is locked，批量下发会漏掉主机
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
 
+    let (job_id, seq) = insert_signed(&mut tx, &state.master_key, host_id, &spec, actor).await?;
+    tx.commit().await?;
+
+    crate::audit::log(
+        &state.db, actor, "job.create", Some("host"), Some(host_id),
+        Some(&format!("job_id={} kind={} seq={}", job_id, spec.kind, seq)), None,
+    ).await;
+
+    resume_background(state.clone(), job_id);
+    Ok(job_id)
+}
+
+/// Insert a signed job and its checkpoints into the caller's transaction.
+pub(crate) async fn insert_signed(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, master_key: &[u8],
+    host_id: i64, spec: &JobSpec, actor: &str,
+) -> anyhow::Result<(i64, i64)> {
     let seq: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) + 1 FROM jobs WHERE host_id = ?")
         .bind(host_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
 
-    let payload = canonical_payload(host_id, seq, &spec);
-    let signature = crate::crypto::hmac_sha256_hex(&signing_key(&state.master_key), payload.as_bytes());
+    let payload = canonical_payload(host_id, seq, spec);
+    let signature = crate::crypto::hmac_sha256_hex(&signing_key(master_key), payload.as_bytes());
 
     let job_id = sqlx::query(
         "INSERT INTO jobs (host_id, kind, payload, signature, seq, failure_policy, timeout_secs, queue_ttl_secs, created_by) \
@@ -196,7 +216,7 @@ pub async fn create_and_enqueue(
     .bind(spec.timeout_secs)
     .bind(spec.queue_ttl_secs)
     .bind(actor)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?
     .last_insert_rowid();
 
@@ -210,22 +230,11 @@ pub async fn create_and_enqueue(
         .bind(&step.command)
         .bind(&step.rollback_command)
         .bind(step.rerun_safe)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
 
-    tx.commit().await?;
-
-    crate::audit::log(
-        &state.db, actor, "job.create", Some("host"), Some(host_id),
-        Some(&format!("job_id={} kind={} seq={}", job_id, spec.kind, seq)), None,
-    ).await;
-
-    let state2 = state.clone();
-    tokio::spawn(async move {
-        run_locked(state2, job_id).await;
-    });
-    Ok(job_id)
+    Ok((job_id, seq))
 }
 
 async fn run_locked(state: Arc<AppState>, job_id: i64) {
@@ -244,7 +253,7 @@ async fn run_locked(state: Arc<AppState>, job_id: i64) {
     let _guard = lock.lock().await;
     if let Err(e) = run_job(&state, job_id).await {
         tracing::error!("Job {} 执行异常: {}", job_id, e);
-        let _ = sqlx::query("UPDATE jobs SET status='failed', error=?, finished_at=CURRENT_TIMESTAMP WHERE id=? AND status='running'")
+        let _ = sqlx::query("UPDATE jobs SET status='failed', error=?, finished_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('queued','running')")
             .bind(format!("内部错误: {}", e))
             .bind(job_id)
             .execute(&state.db)
@@ -253,6 +262,11 @@ async fn run_locked(state: Arc<AppState>, job_id: i64) {
 
     // 任务终态钩子：失败告警 + 巡检结果评估
     if let Ok((job, steps)) = get_job_with_steps(&state.db, job_id).await {
+        if job.kind == crate::qos_install::KIND {
+            if let Err(error) = crate::qos_install::clear_finished(&state.db, Some(job_id)).await {
+                tracing::error!("QoS 安装任务清理失败: {error}");
+            }
+        }
         match job.status.as_str() {
             "succeeded" => {
                 if job.kind == "inspect.host" {
@@ -335,11 +349,13 @@ async fn run_job(state: &Arc<AppState>, job_id: i64) -> anyhow::Result<()> {
 
     set_job_running(&state.db, job_id).await;
 
-    let auth = crate::deploy::SshAuth::from_host(
-        host.password_encrypted.as_deref(),
-        host.ssh_key_encrypted.as_deref(),
-        &state.master_key,
-    )?;
+    let service_action = crate::qos_lifecycle::Action::from_kind(&job.kind);
+    let auth = if job.kind == crate::qos_install::KIND || service_action.is_some() {
+        // QoS provisioning and service operations revalidate their pinned host at each step.
+        None
+    } else {
+        Some(crate::deploy::SshAuth::from_host(host.password_encrypted.as_deref(), host.ssh_key_encrypted.as_deref(), &state.master_key)?)
+    };
     let kh = Some(state.known_hosts_path.as_str());
 
     for step in &steps {
@@ -348,24 +364,22 @@ async fn run_job(state: &Arc<AppState>, job_id: i64) -> anyhow::Result<()> {
         }
 
         set_step_running(&state.db, step.id).await;
-        let mut result = tokio::time::timeout(
-            tokio::time::Duration::from_secs(signed.timeout_secs as u64),
-            crate::deploy::ssh_exec_kh(
-                &host.host, host.port as u16, &host.username, &auth, &step.command, kh,
-            ),
-        ).await;
-
-        // 传输层瞬时失败（节点 sshd 限流等）：可安全重跑的步骤延迟 10s 重试一次
+        let execute = || async {
+            if let Some(auth) = &auth {
+                crate::deploy::ssh_exec_kh(&host.host, host.port as u16, &host.username, auth, &step.command, kh).await
+            } else if let Some(action) = service_action {
+                crate::qos_lifecycle::execute_step(state, &job, action, step).await
+            } else {
+                crate::qos_install::execute_step(state, job_id, job.host_id, step).await
+            }
+        };
+        let timeout = tokio::time::Duration::from_secs(signed.timeout_secs as u64);
+        let mut result = tokio::time::timeout(timeout, execute()).await;
         if let Ok(Err(e)) = &result {
             if step.rerun_safe && crate::deploy::is_transport_error(&e.to_string()) {
                 tracing::warn!("任务 {} 步骤「{}」传输错误，10s 后重试一次: {}", job_id, step.name, e);
                 tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
-                result = tokio::time::timeout(
-                    tokio::time::Duration::from_secs(signed.timeout_secs as u64),
-                    crate::deploy::ssh_exec_kh(
-                        &host.host, host.port as u16, &host.username, &auth, &step.command, kh,
-                    ),
-                ).await;
+                result = tokio::time::timeout(timeout, execute()).await;
             }
         }
 
@@ -388,6 +402,13 @@ async fn run_job(state: &Arc<AppState>, job_id: i64) -> anyhow::Result<()> {
     }
 
     // 全部成功：记录期望状态（重启对账基准）
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    if job.kind == crate::qos_install::KIND {
+        crate::qos_install::activate_installed(&mut tx, job_id, job.host_id).await?;
+    } else if let Some(action) = service_action {
+        let last = steps.last().ok_or_else(|| anyhow::anyhow!("服务任务没有执行步骤"))?;
+        crate::qos_lifecycle::finish(&mut tx, &job, action, last).await?;
+    }
     sqlx::query(
         "INSERT INTO desired_state (host_id, kind, state, applied_job_id, updated_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP) \
          ON CONFLICT(host_id, kind) DO UPDATE SET state=excluded.state, applied_job_id=excluded.applied_job_id, updated_at=CURRENT_TIMESTAMP"
@@ -396,10 +417,12 @@ async fn run_job(state: &Arc<AppState>, job_id: i64) -> anyhow::Result<()> {
     .bind(&job.kind)
     .bind(&job.payload)
     .bind(job_id)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
 
-    set_job_status(&state.db, job_id, "succeeded", None).await;
+    sqlx::query("UPDATE jobs SET status='succeeded',error=NULL,finished_at=CURRENT_TIMESTAMP WHERE id=?")
+        .bind(job_id).execute(&mut *tx).await?;
+    tx.commit().await?;
     let _ = crate::db::update_host_status(&state.db, job.host_id, "online").await;
     // 组件状态回写（netguard/arpfilter/optimize 安装与卸载）；回写失败在任务上标注
     if let Err(e) = crate::tasks::post_job_hook(state, &job).await {
@@ -423,6 +446,11 @@ async fn handle_step_failure(
     failed_step: &JobStep,
     err: &str,
 ) -> anyhow::Result<()> {
+    if job.kind == crate::qos_install::KIND || crate::qos_lifecycle::Action::from_kind(&job.kind).is_some() {
+        // The host preserves restoration evidence; replaying or undoing steps here is unsafe.
+        set_job_status(&state.db, job.id, "failed", Some(err)).await;
+        return Ok(());
+    }
     if signed.failure_policy == POLICY_FAIL_CLOSED {
         // 重查步骤实时状态（内存快照里全部是 pending，直接用它回滚会漏掉已完成步骤）
         let steps = sqlx::query_as::<_, JobStep>("SELECT * FROM job_steps WHERE job_id = ? ORDER BY seq")
@@ -509,6 +537,16 @@ pub async fn retry_job(state: &Arc<AppState>, job_id: i64, actor: &str) -> anyho
         .fetch_one(&state.db)
         .await?;
 
+    if job.kind == crate::qos_install::KIND {
+        return Err(anyhow::anyhow!("请在 QoS 节点接入页重试安装"));
+    }
+    if crate::qos_lifecycle::Action::from_kind(&job.kind).is_some() {
+        return Err(anyhow::anyhow!("请在 QoS 节点接入页确认主机并重试服务操作"));
+    }
+    if job.kind.starts_with("qos.") {
+        return Err(anyhow::anyhow!("旧限速任务仅保留历史记录，无法重跑"));
+    }
+
     match job.status.as_str() {
         "failed" | "abandoned" | "rolled_back" => {}
         s => return Err(anyhow::anyhow!("当前状态 {} 不可重跑", s)),
@@ -564,6 +602,7 @@ pub async fn reconcile_on_boot(pool: &SqlitePool) -> anyhow::Result<Vec<i64>> {
     sqlx::query("UPDATE jobs SET status='failed', error='平台重启导致中断，可重跑', finished_at=CURRENT_TIMESTAMP WHERE status='running'")
         .execute(pool)
         .await?;
+    crate::qos_install::clear_finished(pool, None).await?;
     let queued: Vec<(i64,)> = sqlx::query_as("SELECT id FROM jobs WHERE status='queued' ORDER BY id")
         .fetch_all(pool)
         .await?;

@@ -1083,7 +1083,6 @@ pub async fn build_host_job_spec(
                 .unwrap_or("passive");
             crate::tasks::arpfilter_install(state, host_id, mode).await
         }
-        "qos.config_apply" => crate::tasks::qos_config_apply(state, host_id).await,
         "host.inspect" => crate::tasks::inspect_host(state, host_id).await,
         _ => Err(anyhow::anyhow!("不支持的平台主机动作: {}", action)),
     }

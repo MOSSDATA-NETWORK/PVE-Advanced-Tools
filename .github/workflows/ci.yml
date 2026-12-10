@@ -26,6 +26,8 @@ jobs:
         run: |
           npm ci
           npm run build
+          node --experimental-strip-types tests/qos.test.ts
+          node --experimental-strip-types tests/qosRules.test.ts
 
   backend:
     runs-on: ubuntu-latest
@@ -38,6 +40,10 @@ jobs:
       - name: Test
         working-directory: backend
         run: cargo test --locked
+      - name: QoS installation and service control fixtures
+        run: |
+          python3 backend/tests/qos_install_test.py
+          python3 backend/tests/qos_lifecycle_test.py
       # Real bridge, fake VMs, real connections; fails if the runner's kernel lacks a module
       - name: Outbound control packet test
         run: sudo bash backend/tests/netguard.sh
@@ -111,9 +117,26 @@ jobs:
         run: |
           npm ci
           npm run build
-      - name: Build
+      - name: Build QoS agent
         working-directory: backend
-        run: cargo build --release --locked --target x86_64-unknown-linux-gnu
+        run: |
+          cargo build --release --locked --target x86_64-unknown-linux-gnu --bin pve-native-qos
+          cp target/x86_64-unknown-linux-gnu/release/pve-native-qos "$RUNNER_TEMP/pve-native-qos"
+          "$RUNNER_TEMP/pve-native-qos" --version
+      - name: Build panel
+        working-directory: backend
+        run: |
+          # The agent copy lives outside target/, so this build cannot rebuild it.
+          export PVE_QOS_AGENT_ARTIFACT="$RUNNER_TEMP/pve-native-qos"
+          cargo build --release --locked --target x86_64-unknown-linux-gnu --bin pve-advanced-tools-backend
+          python3 - <<'PY'
+          import os, pathlib, sys
+          agent = pathlib.Path(os.environ["RUNNER_TEMP"]) / "pve-native-qos"
+          server = pathlib.Path("target/x86_64-unknown-linux-gnu/release/pve-advanced-tools-backend")
+          blob = agent.read_bytes()
+          if blob not in server.read_bytes():
+              sys.exit("panel binary does not contain the matching QoS agent")
+          PY
       - name: Smoke test on Debian 12
         env:
           VERSION: ${{ needs.version.outputs.version }}
@@ -137,11 +160,18 @@ jobs:
           fi
           echo "Debian $(cat /etc/debian_version): $(cat "$tmp/version.json"), web UI served"
       - name: Rename
-        run: cp backend/target/x86_64-unknown-linux-gnu/release/pve-advanced-tools-backend pve-advanced-tools-linux-x86_64
+        run: |
+          cp backend/target/x86_64-unknown-linux-gnu/release/pve-advanced-tools-backend pve-advanced-tools-linux-x86_64
+          cp "$RUNNER_TEMP/pve-native-qos" pve-native-qos-linux-x86_64
+          ./pve-native-qos-linux-x86_64 --version
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: pve-advanced-tools-linux-x86_64
           path: pve-advanced-tools-linux-x86_64
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pve-native-qos-linux-x86_64
+          path: pve-native-qos-linux-x86_64
 
   release:
     needs: [version, build-linux-x86_64]
@@ -179,6 +209,7 @@ jobs:
         run: |
           mkdir -p out
           cp artifacts/pve-advanced-tools-linux-x86_64/pve-advanced-tools-linux-x86_64 out/
+          cp artifacts/pve-native-qos-linux-x86_64/pve-native-qos-linux-x86_64 deploy/pve-native-qos.service out/
       # The Docker image is published as a release file (docker load), built from the same Debian 12 binary.
       - name: Build and smoke-test the Docker image
         env:
@@ -199,7 +230,7 @@ jobs:
           docker save "pve-advanced-tools:$VERSION" pve-advanced-tools:latest | gzip -9 > out/pve-advanced-tools-docker-linux-x86_64.tar.gz
       # Panels check the downloaded binary against this file before updating (no separate signing key)
       - name: SHA256SUMS
-        run: cd out && sha256sum pve-advanced-tools-* > SHA256SUMS
+        run: cd out && sha256sum pve-advanced-tools-* pve-native-qos* > SHA256SUMS
       - name: Publish release
         uses: softprops/action-gh-release@26994186c0ac3ef5cae75ac16aa32e8153525f77 # v1
         with:

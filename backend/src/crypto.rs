@@ -40,6 +40,12 @@ pub fn generate_token() -> String {
     B64.encode(&bytes)
 }
 
+/// Stable SHA-256 fingerprint for node tokens and event deduplication keys.
+pub fn sha256_hex(value: &str) -> String {
+    use sha2::Digest;
+    format!("{:x}", sha2::Sha256::digest(value.as_bytes()))
+}
+
 /// Argon2 密码哈希
 pub fn hash_password(password: &str) -> String {
     use argon2::password_hash::{rand_core::OsRng, PasswordHasher, SaltString};

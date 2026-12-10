@@ -196,15 +196,15 @@ function inviteStatusClass(st: string) {
     <div class="role-guide-grid" style="margin-bottom: 16px;">
       <div class="role-guide-card">
         <span class="badge badge-detected">超级管理员</span>
-        <p>全部功能 + 平台全局设置、在线更新、系统 dist-upgrade、QoS 节点令牌与所有成员管理。</p>
+        <p>全部功能 + 平台全局设置、在线更新、系统 dist-upgrade、QoS 的资源规则，以及在选中主机上安装和修复，还有所有成员管理。</p>
       </div>
       <div class="role-guide-card">
         <span class="badge badge-confirmed">普通管理员</span>
-        <p>全部运维操作 + 主机增删改与指纹确认、通知与告警配置，可邀请和管理运维员。</p>
+        <p>全部运维操作 + 主机增删改与指纹确认、通知与告警配置，可邀请和管理运维员。QoS 的资源规则、安装和修复只读。</p>
       </div>
       <div class="role-guide-card">
         <span class="badge badge-online">运维员</span>
-        <p>扫描、特征库、出网管控、ARP 降噪、QoS 策略、母机优化、主机排序与任务中心；不可改凭据与系统设置。</p>
+        <p>扫描、特征库、出网管控、ARP 降噪、母机优化、主机排序与任务中心；不可改凭据与系统设置。QoS 的资源规则、安装和修复只读。</p>
       </div>
     </div>
 

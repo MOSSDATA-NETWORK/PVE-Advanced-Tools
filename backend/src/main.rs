@@ -9,10 +9,14 @@ mod deploy;
 mod detect;
 mod hostkey;
 mod jobs;
+mod qos_policy;
 mod notify;
 mod passkey;
 mod probe;
 mod qos;
+mod qos_install;
+mod qos_lifecycle;
+mod qos_package;
 mod ratelimit;
 mod scheduler;
 mod tasks;
@@ -56,7 +60,7 @@ async fn run_migrations(pool: &sqlx::SqlitePool) -> anyhow::Result<()> {
         .execute(pool)
         .await?;
 
-    let migrations: [(&str, &str); 15] = [
+    let migrations: [(&str, &str); 20] = [
         ("001_init", include_str!("../migrations/001_init.sql")),
         ("002_p0", include_str!("../migrations/002_p0.sql")),
         ("003_p1", include_str!("../migrations/003_p1.sql")),
@@ -72,6 +76,11 @@ async fn run_migrations(pool: &sqlx::SqlitePool) -> anyhow::Result<()> {
         ("013_ai_assistant", include_str!("../migrations/013_ai_assistant.sql")),
         ("014_ai_approval_mode", include_str!("../migrations/014_ai_approval_mode.sql")),
         ("015_ai_provider_models", include_str!("../migrations/015_ai_provider_models.sql")),
+        ("016_native_qos", include_str!("../migrations/016_native_qos.sql")),
+        ("017_qos_installation", include_str!("../migrations/017_qos_installation.sql")),
+        ("018_qos_node_rules", include_str!("../migrations/018_qos_node_rules.sql")),
+        ("019_qos_service_controls", include_str!("../migrations/019_qos_service_controls.sql")),
+        ("020_qos_node_resources", include_str!("../migrations/020_qos_node_resources.sql")),
     ];
 
     for (name, sql) in migrations {
@@ -524,14 +533,6 @@ async fn seed_builtin(pool: &sqlx::SqlitePool) {
         .bind(name).bind(trigger).bind(threshold).bind(trigger)
         .execute(pool).await;
     }
-    // 内置 QoS 档位模板（与 vmqos 默认 [stages] 一致，幂等）
-    let _ = sqlx::query(
-        "INSERT INTO qos_templates (name, config_json, builtin) \
-         SELECT '默认阶梯', ?, 1 WHERE NOT EXISTS (SELECT 1 FROM qos_templates WHERE builtin = 1)"
-    )
-    .bind(crate::qos::builtin_template().to_string())
-    .execute(pool).await;
-
     // 默认导入内置脱敏 PVE 运维 Skill（幂等，仅补齐缺失项，保留管理员后续定级/开关）
     if let Err(e) = crate::ai::builtin_skills::seed_builtin_skills(pool, false, "system-builtin").await {
         tracing::warn!("内置 PVE Skill 初始化失败: {}", e);

@@ -3,11 +3,11 @@
 **English** | [简体中文](README.zh-CN.md)
 
 An all-in-one management platform for **Proxmox VE** hypervisors, built for VPS operators.
-One web console to manage many PVE hosts: **abuse detection + network control + performance tuning + bandwidth QoS + inspection & alerts** — replacing scattered shell scripts with a single auditable system.
+One web console to manage many PVE hosts: **abuse detection + network control + performance tuning + resource QoS + inspection & alerts** — replacing scattered shell scripts with a single auditable system.
 
 - **Backend**: Rust + Axum + SQLite (single binary, frontend embedded)
 - **Frontend**: Vue 3 + Vite
-- **Node-side execution**: SSH job runner (no permanent platform agent on nodes); the only resident node components are the ones being managed (vmqos daemon, systemd services)
+- **Node-side execution** uses the SSH job runner for host operations and the standalone QoS service for explicitly enabled nodes.
 
 ## What's new in v0.1.0 — AI Assistant
 
@@ -42,10 +42,11 @@ The assistant has had three independent security reviews; all findings were fixe
 - One-click initialization (no-subscription repos, subscription nag removal)
 - Kernel/sysctl/THP/KSM/IO-scheduler/ZFS-ARC tuning with manifest-based backup and rollback
 
-### Bandwidth QoS (vmqos integration)
-- Platform implements the **vmqos snapshot API contract (schema v2)** — vmqos runs unmodified on nodes and pulls its policy snapshot from this platform
-- Per-VM base rate policies (domestic / international sources), stage-ladder templates (node-level), rate-limit event stream, node health (fresh / degraded / stale)
-- Per-node access tokens with overlap rotation (old token revoked only after the new config is live)
+### QoS
+- A dedicated node binary tracks network, CPU and disk credits separately and adjusts limits as usage changes.
+- The external VM list supplies each VM’s network, CPU and disk allocations. Each host applies its own thresholds and stage percentages or inherits the global rule. Network, CPU and disk can be switched independently on each host. A blank list URL leaves enforcement idle.
+- Choose **选择安装节点** to select the PVE hosts for installation. Each successful job enables its host immediately. [Rules and node setup](docs/qos.md)
+- Each installed host has its own service switch and uninstall action in **节点接入**. Stopping or uninstalling first restores the VM limits that QoS changed on that host. Uninstall asks you to confirm the host.
 
 ### Platform Foundation
 - **SSH job runner**: HMAC-SHA256 signed task packages, per-step checkpoints, per-host serial execution, fail-open / fail-closed failure policies, queue TTL, boot-time reconciliation, step-level rollback
@@ -152,8 +153,6 @@ docker compose up -d
 | `DEPLOY_MODE` | — | Set to `docker` by the Docker image: the in-app update is refused there (update by loading a new image) |
 | `INITIAL_ADMIN_USERNAME` / `INITIAL_ADMIN_PASSWORD` | — | Bootstrap admin on first boot (only when no admin exists); remove after creation |
 | `UPDATE_GITHUB_REPO` | `MOSSDATA-NETWORK/PVE-Advanced-Tools` | Update source |
-| `platform_public_url` (panel setting) | — | Node-reachable platform URL, required before pushing vmqos configs |
-| `github_mirror_token` (panel setting) | — | GitHub token used when vmqos is a private repo; nodes then download the binary through the platform proxy (stored encrypted, masked in UI) |
 
 ### Passkey
 
@@ -161,13 +160,12 @@ Passkeys need the panel opened through a domain over HTTPS (or `http://localhost
 
 ## Quick start
 
-1. **Settings** → set `platform_public_url` (e.g. `https://panel.example.com`)
-2. **Hosts** → add a PVE node (SSH credentials) → confirm the SSH fingerprint (TOFU)
-3. Component tabs (**出网管控 / ARP 降噪 / 母机优化 / 带宽 QoS**) → install / configure per host; every action runs as an auditable, rollback-capable job (**任务** page)
-4. **带宽 QoS**: issue node tokens → install vmqos → add per-VM rate policies → nodes pull their snapshot and start dynamic rate limiting; events appear in the QoS event stream
-5. **滥用检测**: add a daily or weekly scan under **定时扫描**; findings appear under **检测结果**
-6. **告警与巡检**: configure Telegram / WeCom channels, tune inspection interval and alert rules
-7. **AI 助手** → *模型与授权*: add an AI key and fetch its model list (super admins can add shared keys and grant them to roles or members), then open *对话诊断* and describe the problem
+1. **Hosts** → add a PVE node (SSH credentials) → confirm the SSH fingerprint (TOFU)
+2. Component tabs (**出网管控 / ARP 降噪 / 母机优化**) → install / configure per host; every action runs as an auditable, rollback-capable job (**任务** page)
+3. **QoS** → open **节点接入**, select the hosts to install, then configure the VM-list URL and any host-specific rules. [Node setup](docs/qos.md)
+4. **滥用检测**: add a daily or weekly scan under **定时扫描**; findings appear under **检测结果**
+5. **告警与巡检**: configure Telegram / WeCom channels, tune inspection interval and alert rules
+6. **AI 助手** → *模型与授权*: add an AI key and fetch its model list (super admins can add shared keys and grant them to roles or members), then open *对话诊断* and describe the problem
 
 ## Update & rollback
 
@@ -181,15 +179,14 @@ Passkeys need the panel opened through a domain over HTTPS (or `http://localhost
 
 - SSH host keys are pinned after explicit fingerprint confirmation; address changes invalidate the confirmation
 - Credentials are encrypted with AES-256-GCM; decryption failure is fail-closed
-- Node-facing API tokens are stored as hashes (verification) + AES-GCM ciphertext (provisioning); rotation overlaps until the new config is confirmed live
-- vmqos downloads on nodes are verified against the release SHA256SUMS before installation
+- Each QoS node has a separate pairing credential. The panel uses its hash for authentication. During installation, delivery credentials are encrypted temporarily and sent over pinned SSH. The service reads its Proxmox API credential on the host.
 - In-app updates check the binary against the release's `SHA256SUMS`. This catches broken or incomplete downloads, but there is no separate signing key: anyone who can publish releases in this GitHub repository can ship an update, so protect access to the repository
 
 ## Attribution
 
 Copyright © MOSSDATA. Maintained by **mossdata**.
 
-Integrates components from: Noqjj (detection base), PVE-shell (ops script collection), vmqos (node bandwidth scheduler — used unmodified, via its snapshot API contract).
+Integrates components from: Noqjj (detection base), PVE-shell (ops script collection).
 
 ## License
 

@@ -38,6 +38,21 @@ function shortErr(e: string | null | undefined) {
   const first = e.replace(/\s+/g, ' ').trim()
   return first.length > 72 ? first.slice(0, 72) + '…' : first
 }
+
+const QOS_SERVICE_KINDS: Record<string, string> = {
+  'qos.start_service': '启动 QoS',
+  'qos.stop_service': '停止 QoS',
+  'qos.uninstall_service': '卸载 QoS',
+}
+
+function jobKindLabel(kind: string) {
+  return QOS_SERVICE_KINDS[kind] || kind
+}
+
+function jobTodoLink(job: { kind?: string; host_id?: number }) {
+  if (job.kind && QOS_SERVICE_KINDS[job.kind] && job.host_id) return `/qos?tab=nodes&host=${job.host_id}`
+  return '/jobs'
+}
 </script>
 
 <template>
@@ -86,7 +101,7 @@ function shortErr(e: string | null | undefined) {
             <span style="color: var(--orange, #d97706)">{{ d.qos.degraded }}</span><span class="stat-separator" style="color: var(--text-tertiary);"> / </span>
             <span style="color: var(--red)">{{ d.qos.stale }}</span>
           </div>
-          <div class="stat-label">QoS 节点 正常/降级/停滞</div>
+          <div class="stat-label">QoS 就绪 / 降级 / 心跳停滞</div>
         </div>
       </div>
 
@@ -116,13 +131,13 @@ function shortErr(e: string | null | undefined) {
 
           <div v-for="j in d.todos.jobs" :key="'j' + j.id" class="todo-row">
             <span class="badge badge-confirmed">任务</span>
-            <span>任务 #{{ j.id }}（{{ j.kind }}）{{ j.error ? '失败：' + shortErr(j.error) : '失败' }}</span>
-            <router-link to="/jobs" class="todo-link">去处理 →</router-link>
+            <span>任务 #{{ j.id }}（{{ jobKindLabel(j.kind) }}）{{ j.error ? '失败：' + shortErr(j.error) : '失败' }}</span>
+            <router-link :to="jobTodoLink(j)" class="todo-link">{{ QOS_SERVICE_KINDS[j.kind] ? '去 QoS 重试' : '去处理 →' }}</router-link>
           </div>
 
           <div v-if="d.qos.stale > 0" class="todo-row">
             <span class="badge badge-detected">QoS</span>
-            <span><b>{{ d.qos.stale }}</b> 个 QoS 节点超时未拉取快照（stale）</span>
+            <span><b>{{ d.qos.stale }}</b> 台 QoS 主机心跳停滞</span>
             <router-link to="/qos?tab=nodes" class="todo-link">去处理 →</router-link>
           </div>
 
