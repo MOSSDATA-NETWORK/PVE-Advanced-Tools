@@ -3,6 +3,7 @@
 # 用法:
 #   chicken-check --all                                批量扫描：经 guest agent 进入运行中的 VM 检查
 #   chicken-check --vmid <id> [--disk] [--allow-running] 单台检查；--disk 只读检查磁盘（默认仅已关机，加 --allow-running 支持 QA 不可用的运行中 VM）
+#   --forensics：取证模式，只读输出容器创建时间、文件/日志时间戳，不写结果库；--image <路径>：分析指定副本/镜像，不读 VM 配置
 #   chicken-check --root <目录>                        对一个目录做同样的文件检查（测试用）
 #   chicken-check --winroot <目录>                     对一个 Windows 目录做磁盘检查（测试用）
 #   chicken-check --check-agent | --version
@@ -25,13 +26,15 @@
 
 set -uo pipefail
 
-CC_VERSION="21" # 须与后端 SCRIPT_VERSION 一致
+CC_VERSION="23" # 须与后端 SCRIPT_VERSION 一致
 SELF="$0"
 MODE="all"
 TARGET_VMID=""
 VM_STATUS=""
 FORCE_DISK=false
 ALLOW_RUNNING=false
+FORENSICS=false
+IMAGE_PATH=""
 # VM 内检查最长 10 秒，加上 qm 自身启动约 2 秒、每秒轮询一次结果
 GA_TIMEOUT=15
 HOST_ROOT="${CHICKEN_ROOT:-}" # 宿主机文件的根目录，只在测试时设置
@@ -44,8 +47,11 @@ while [[ $# -gt 0 ]]; do
         --all) MODE="all"; shift ;;
         --vmid) MODE="single"; TARGET_VMID="${2:-}"; shift 2 ;;
         --disk) FORCE_DISK=true; shift ;;
+        --forensics) FORENSICS=true; FORCE_DISK=true; shift ;;
+        --image) IMAGE_PATH="${2:-}"; FORCE_DISK=true; shift 2 ;;
         --allow-running) ALLOW_RUNNING=true; shift ;;
         --root) MODE="root"; TARGET_ROOT="${2:-}"; shift 2 ;;
+        --forensroot) MODE="forensroot"; TARGET_ROOT="${2:-}"; shift 2 ;;
         --winroot) MODE="winroot"; TARGET_ROOT="${2:-}"; shift 2 ;;
         # 批量扫描的单台子进程：--oneline <vmid> <状态>
         --oneline) MODE="oneline"; TARGET_VMID="${2:-}"; VM_STATUS="${3:-}"; shift 3 ;;
@@ -285,6 +291,21 @@ x=$( {
   left hfish "$R"/opt/hfish "$R"/usr/share/hfish
 } | honeypot)
 [ -n "$x" ] && hit "honeypot:$(echo "$x" | count)" "$(echo "$x" | items 100 20)"
+
+# 有发现时附带部署时间线：容器 Created + 关键程序文件 mtime，供处置时判断什么时候装的（名字和时间，不含敏感内容）
+if [ -n "$found" ]; then
+  tl=""
+  for c in "$R"/var/lib/docker/containers/*/config.v2.json; do
+    [ -f "$c" ] || continue
+    cn=$(grep -oE '"Name":"[^"]*"' "$c" | head -1 | cut -d'"' -f4 | tr -d '/')
+    cr=$(grep -oE '"Created":"[^"]*"' "$c" | head -1 | cut -d'"' -f4 | cut -c1-16 | tr 'T' ' ')
+    [ -n "$cr" ] && tl="$tl$cn=$cr,"
+  done
+  for p in /usr/bin/earnapp /etc/earnapp /usr/local/bin/urnetwork /usr/local/bin/bitpingd; do
+    [ -e "$R$p" ] && tl="$tl$(basename "$p")@$(stat -c %y "$R$p" 2>/dev/null | cut -c1-16),"
+  done
+  [ -n "$tl" ] && { found="${found}timeline "; det="${det}##timeline=$(echo "${tl%,}" | sed 's/["\\#|]/ /g' | cut -c1-600)"; }
+fi
 CHECKEOF
 )
 
@@ -399,6 +420,33 @@ else echo CLEAN; fi
 WINEOF
 )
 
+# 离线取证（只读）：容器创建时间、程序文件与日志时间戳，用于确定滥用程序的部署时间线
+FORENSICS_CHECK=$(cat <<'FEOF'
+R="${R:-/sysroot}"
+echo "== Docker 容器（创建时间 / 配置写入时间 / 镜像）=="
+for c in "$R"/var/lib/docker/containers/*/config.v2.json; do
+  [ -f "$c" ] || continue
+  name=$(grep -oE '"Name":"[^"]*"' "$c" | head -1 | cut -d'"' -f4)
+  created=$(grep -oE '"Created":"[^"]*"' "$c" | head -1 | cut -d'"' -f4)
+  imgs=$(grep -oE '"Image":"[^"]*"' "$c" | cut -d'"' -f4)
+  img=$(echo "$imgs" | grep -v '^sha256:' | head -1)
+  [ -z "$img" ] && img=$(echo "$imgs" | head -1)
+  mt=$(stat -c '%y' "$c" 2>/dev/null)
+  echo "容器 ${name:-?}: created=${created:-?} 配置mtime=${mt:-?} 镜像=${img:-?}"
+done | head -40
+echo "== 卖流量程序文件时间 =="
+for p in /usr/bin/earnapp /etc/earnapp /usr/local/bin/urnetwork /usr/local/bin/urnet-tools /opt/urnetwork-miner /root/deploy-urnetwork.sh /usr/local/bin/bitpingd /usr/lib/Grass /usr/lib/grass-desktop; do
+  [ -e "$R$p" ] && stat -c '%y %n' "$R$p" 2>/dev/null
+done
+echo "== Docker 目录与系统日志时间 =="
+for p in /var/lib/docker /var/lib/docker/image/overlay2 /var/log/apt/history.log /var/log/dpkg.log /var/log/auth.log /root/.bash_history; do
+  [ -e "$R$p" ] && stat -c '%y %n' "$R$p" 2>/dev/null
+done
+echo "== 相关开机自启项 =="
+ls "$R"/etc/systemd/system 2>/dev/null | grep -iE 'honeygain|traffmonetizer|repocket|earnapp|urnetwork|bitping|packetstream|proxyrack|peer2profit|packetshare|earnfm|mysterium|pawns'
+FEOF
+)
+
 check_vm_ga() {
     local b64 out
     b64=$(check_script | base64 | tr -d '\n')
@@ -503,6 +551,7 @@ other_mounts() {
         for e in "$SR"/*; do case "$e" in */etc|*/usr) ;; *) [ -e "/${e##*/}" ] || ln -s "$e" / ;; esac; done
         P=""; other_mounts
         P=$P R="$SR" T=60 bash /check
+        [ -f /forensics ] && { echo FORENSICS_BEGIN; R="$SR" bash /forensics; }
       elif [ -d "$SR/Windows/System32" ] || [ -d "$SR/Windows/system32" ] || [ -d "$SR/windows/System32" ] || [ -d "$SR/windows/system32" ]; then
         R="$SR" T=60 bash /wincheck
       fi
@@ -520,12 +569,13 @@ build_helper() {
     KVER=$(uname -r)
     [ -r "/boot/vmlinuz-$KVER" ] || KVER=$(for p in /lib/modules/*; do [ -r "/boot/vmlinuz-${p##*/}" ] && echo "${p##*/}"; done | sort -V | tail -1)
     [ -n "$KVER" ] && mkdir -p "$r/bin" "$r/sbin" || return 1
-    for b in bash awk grep find sed cut head tr sort uniq ls cat ln rmdir timeout mount umount mkdir modprobe lvm; do
+    for b in bash awk grep find sed cut head tr sort uniq ls cat ln rmdir timeout mount umount mkdir modprobe lvm stat; do
         p=$(readlink -f "$(command -v "$b")") && cp "$p" "$r/bin/$b" || return 1
         ldd "$p" | grep -oE '/[^ ]+'
     done | sort -u | xargs cp -L --parents -t "$r" || return 1
     ln -s ../bin/modprobe "$r/sbin/modprobe" # 内核按这个路径自动加载模块
     (cd / && cp -R --parents "lib/modules/$KVER"/modules.* "lib/modules/$KVER"/kernel/{crypto,lib,arch/x86/{crypto,lib},fs/{ext4,jbd2,mbcache*,xfs,btrfs,ntfs3},drivers/{md,virtio,block/virtio*}} "$r")
+    if [ "$FORENSICS" = true ]; then printf '%s\n' "$FORENSICS_CHECK" > "$r/forensics"; fi
     printf '%s\n' "$HELPER_INIT" > "$r/init" && chmod +x "$r/init" && check_script > "$r/check" && printf '%s\n' "$WIN_DISK_CHECK" > "$r/wincheck" &&
         (cd "$r" && find . | cpio -o -H newc --quiet) > "$WORK/initrd"
 } 2>/dev/null
@@ -537,18 +587,26 @@ check_vm_disk() {
     trap 'exit 143' TERM INT HUP
     WORK=$(mktemp -d /var/tmp/chicken-check.XXXXXX) && : > "$WORK/begin" || return
     # 从这里开始，客户随时可能开机（仅在要求关机模式下监测）
-    started() { [ "$is_running" = false ] && [ "$RUN_DIR/qemu-server/$vmid.pid" -nt "$WORK/begin" ] && ev="vm_started"; }
-    vm_cur=$(qm status "$vmid" 2>/dev/null)
-    if [ "$vm_cur" = "status: stopped" ]; then
-        is_running=false
-    elif [ "$ALLOW_RUNNING" = true ] && [ "$vm_cur" = "status: running" ]; then
-        is_running=true
-    else
-        ev="vm_not_stopped"; return
+    started() { [ -z "$IMAGE_PATH" ] || return 1; [ "$is_running" = false ] && [ "$RUN_DIR/qemu-server/$vmid.pid" -nt "$WORK/begin" ] && ev="vm_started"; }
+    if [ -z "$IMAGE_PATH" ]; then
+        vm_cur=$(qm status "$vmid" 2>/dev/null)
+        if [ "$vm_cur" = "status: stopped" ]; then
+            is_running=false
+        elif [ "$ALLOW_RUNNING" = true ] && [ "$vm_cur" = "status: running" ]; then
+            is_running=true
+        else
+            ev="vm_not_stopped"; return
+        fi
+        grep -q '^lock:' <<<"$CONF" && { ev="vm_locked"; return; }
     fi
-    grep -q '^lock:' <<<"$CONF" && { ev="vm_locked"; return; }
     { host_busy || awk '$1 == "MemAvailable:" { exit !($2 < 2097152) }' /proc/meminfo; } && { ev="host_busy"; return; }
     io_storm && { ev="io_pressure"; return; }
+    if [ -n "$IMAGE_PATH" ]; then
+        # 指定镜像/副本模式：不读 VM 配置、不监控原 VM，只读接入这一个文件
+        [ -f "$IMAGE_PATH" ] || { ev="disk_unavailable"; return; }
+        case "$IMAGE_PATH" in *.qcow2) fmt=qcow2 ;; *.vmdk) fmt=vmdk ;; *) fmt=raw ;; esac
+        drives+=(-drive "file=${IMAGE_PATH//,/,,},format=$fmt,if=virtio,read-only=on")
+    else
     while IFS= read -r vol; do
         path=$(pvesm path "$vol" 2>/dev/null </dev/null)
         case "$path" in rbd:*) ;; *) [ -e "$path" ] || { ev="disk_unavailable"; return; } ;; esac
@@ -577,6 +635,7 @@ check_vm_disk() {
         # force-share：客户此时开机或正在运行时不会因为磁盘被占用而失败
         drives+=(-drive "file=${attach_path//,/,,},format=$fmt,if=virtio,read-only=on,force-share=on")
     done < <(grep -E '^(scsi|virtio|sata|ide)[0-9]+:' <<<"$CONF" | grep -v 'media=cdrom' | sed 's/^[^:]*: *//; s/,.*//')
+    fi
     [ ${#drives[@]} -gt 0 ] || { ev="no_disk"; return; }
 
     build_helper && ! started || return
@@ -590,6 +649,11 @@ check_vm_disk() {
         sleep 1
     done
     wait "$HELPER_PID"; [ $? -eq 124 ] && echo PARTIAL >> "$WORK/out" # 到时限还没查完
+    if [ "$FORENSICS" = true ]; then
+        # 取证模式：直接输出小虚拟机的报告（去控制字符、限长），不写检测结果库
+        LC_ALL=C tr -d '\000-\010\013-\037\177' < "$WORK/out" | head -c 60000
+        return
+    fi
     # 有加密盘且没读到任何可用系统：明确报告加密，而不是笼统的「没有找到 Linux 系统」
     if grep -qs ENCRYPTED "$WORK/out" && ! grep -qsE 'FOUND:|CLEAN|PARTIAL' "$WORK/out"; then
         st="error"; ev="encrypted_disk"
@@ -599,7 +663,7 @@ check_vm_disk() {
         grep -qs READY "$WORK/out" && set_result "$(cat "$WORK/out")" error no_linux_root
     fi
     disk_cleanup
-    if [ "$is_running" = false ] && [ "$(qm status "$vmid" 2>/dev/null)" != "status: stopped" ]; then
+    if [ -z "$IMAGE_PATH" ] && [ "$is_running" = false ] && [ "$(qm status "$vmid" 2>/dev/null)" != "status: stopped" ]; then
         st="error"; ev="vm_started"
     fi
 }
@@ -623,6 +687,10 @@ case "$MODE" in
         R=$(readlink -f "$TARGET_ROOT") && [ -n "$R" ] && [ "$R" != / ] && R="$R" bash -c "$WIN_DISK_CHECK" </dev/null
         exit
         ;;
+    forensroot)
+        R=$(readlink -f "$TARGET_ROOT") && [ -n "$R" ] && [ "$R" != / ] && R="$R" bash -c "$FORENSICS_CHECK" </dev/null
+        exit
+        ;;
     oneline)
         if ! load_conf; then
             st="skipped"
@@ -641,13 +709,17 @@ case "$MODE" in
         exit 0
         ;;
     single)
-        if ! load_conf; then
+        if [ -n "$IMAGE_PATH" ]; then
+            [ -z "$TARGET_VMID" ] && TARGET_VMID="image"
+            check_vm_disk "$TARGET_VMID"
+        elif ! load_conf; then
             st="error"
         elif [ "$FORCE_DISK" = false ] && timeout 3 qm guest cmd "$TARGET_VMID" ping &>/dev/null; then
             check_vm_ga "$TARGET_VMID"
         else
             check_vm_disk "$TARGET_VMID"
         fi
+        [ "$FORENSICS" = true ] && exit 0
         echo '{"results":['
         emit
         echo ']}'

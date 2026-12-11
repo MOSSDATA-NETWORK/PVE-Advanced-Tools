@@ -154,6 +154,31 @@ pub fn build_tool_specs(provider: &ProviderConfig, allow_tenant_screenshot: bool
             }),
         },
         ToolSpec {
+            name: "vm_disk_forensics".into(),
+            description: "只读离线取证（复用磁盘扫描的临时小虚拟机，不开机、不在宿主机挂载、不需要租户授权）：返回 Docker 容器的 Created 创建时间、卖流量程序文件与系统日志的修改时间、相关开机自启项，用于确定滥用程序的部署时间线。在 vm_disk_scan 发现滥用后需要「什么时候装的」时使用。也可传 image=宿主机上的磁盘副本路径（配合 vm_disk_copy 使用）。".into(),
+            parameters: json!({
+                "type": "object",
+                "required": ["vmid"],
+                "properties": {
+                    "host_id": {"type": "integer"},
+                    "vmid": {"type": "string", "description": "目标 VMID；分析副本时可填 0"},
+                    "image": {"type": "string", "description": "可选：宿主机上的磁盘副本/镜像完整路径，填了就不读原 VM 配置"}
+                }
+            }),
+        },
+        ToolSpec {
+            name: "vm_disk_copy".into(),
+            description: "把 VM 的客户盘只读复制到宿主机 /root/backups/abuse-diskcopy-<日期>/<VMID>/（ionice -c3 + nice 限速、稀疏复制，不影响运行中 VM，原盘不动；复制前检查目标空间是否足够）。复制后用 vm_disk_forensics(image=副本完整路径) 分析副本。仅限客户数据分析，不修改 VM。".into(),
+            parameters: json!({
+                "type": "object",
+                "required": ["vmid"],
+                "properties": {
+                    "host_id": {"type": "integer"},
+                    "vmid": {"type": "string"}
+                }
+            }),
+        },
+        ToolSpec {
             name: "vm_qga_info".into(),
             description: "通过 QGA 查询 VM 基础只读信息（ping、osinfo、fsinfo、network-get-interfaces），不执行客户机内部命令。".into(),
             parameters: json!({
@@ -167,7 +192,7 @@ pub fn build_tool_specs(provider: &ProviderConfig, allow_tenant_screenshot: bool
         },
         ToolSpec {
             name: "vm_qga_diag".into(),
-            description: "使用内置安全只读模板通过 QGA 排查 Linux 客户机内部状态（需先通过 propose_tenant_auth 获得该 VM 的 30 分钟限时授权）。".into(),
+            description: "使用内置安全只读模板通过 QGA 排查 Linux 客户机内部状态（只读查询，无需工单授权；修复命令仍需授权）。".into(),
             parameters: json!({
                 "type": "object",
                 "required": ["vmid", "template"],
@@ -1098,15 +1123,58 @@ grep ":{v}:" /var/log/pve/tasks/index /var/log/pve/tasks/active 2>/dev/null | ta
             wrap_and_store_output(ctx, ip_mapper, Some(host_id), tool_name, &full, true).await
         }
 
+        "vm_disk_forensics" => {
+            let host_id = resolve_target_host_id(ctx, args.get("host_id").and_then(|v| v.as_i64())).await?;
+            let vmid = resolve_vmid(ctx, args.get("vmid").and_then(|v| v.as_str()))?;
+            let host = crate::db::get_host(&ctx.state.db, host_id).await?;
+            let kh = crate::deploy::host_known_hosts(&ctx.state.known_hosts_path, &host);
+            let auth = crate::deploy::SshAuth::from_host(
+                host.password_encrypted.as_deref(),
+                host.ssh_key_encrypted.as_deref(),
+                &ctx.state.master_key,
+            )?;
+            let out = crate::deploy::run_disk_forensics(&host.host, host.port as u16, &host.username, &auth, &vmid, kh, args.get("image").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty())).await?;
+            let full = format!("宿主机「{}」(#{}) VM {} 离线取证（只读）：\n{}", host.name, host_id, vmid, out);
+            wrap_and_store_output(ctx, ip_mapper, Some(host_id), tool_name, &full, true).await
+        }
+
+        "vm_disk_copy" => {
+            let host_id = resolve_target_host_id(ctx, args.get("host_id").and_then(|v| v.as_i64())).await?;
+            let vmid = resolve_vmid(ctx, args.get("vmid").and_then(|v| v.as_str()))?;
+            // 客户盘复制：ionice 限速 + 稀疏复制 + 空间预检，原盘与运行中 VM 均不受影响
+            let cmd = format!(
+                r#"set -e
+V={v}
+DEST=/root/backups/abuse-diskcopy-$(date +%Y%m%d)/$V
+install -d -m 700 /root/backups "$DEST"
+qm config "$V" | sed -n 's/^\(scsi\|virtio\|sata\|ide\)[0-9]*: \([^,]*\).*$/\2/p' | grep -v media=cdrom | while read -r vol; do
+  [ -n "$vol" ] || continue
+  SRC=$(pvesm path "$vol")
+  case "$SRC" in rbd:*) echo "SKIP $vol (RBD 不支持)"; continue ;; esac
+  [ -f "$SRC" ] || {{ echo "SKIP $vol (路径不存在)"; continue; }}
+  VS=$(qemu-img info --output=json "$SRC" | python3 -c 'import sys,json; print(json.load(sys.stdin)["virtual-size"])')
+  AVAIL=$(df -B1 --output=avail "$DEST" | tail -1)
+  if [ "$AVAIL" -lt "$VS" ]; then echo "FAIL $vol：目标空间不足（需要 $VS 字节，仅剩 $AVAIL）" >&2; exit 1; fi
+  ionice -c3 nice -n 19 cp --sparse=always -- "$SRC" "$DEST/"
+  echo "COPIED $vol -> $DEST/$(basename "$SRC")"
+done
+df -h "$DEST" | tail -1
+"#,
+                v = vmid
+            );
+            let (hname, out) = run_host_ssh_readonly(ctx, host_id, &cmd, None, 280).await?;
+            let full = format!("宿主机「{}」(#{}) VM {} 客户盘复制：\n{}", hname, host_id, vmid, out);
+            wrap_and_store_output(ctx, ip_mapper, Some(host_id), tool_name, &full, true).await
+        }
+
         "vm_qga_info" => {
             let host_id = resolve_target_host_id(ctx, args.get("host_id").and_then(|v| v.as_i64())).await?;
             let vmid = resolve_vmid(ctx, args.get("vmid").and_then(|v| v.as_str()))?;
-            // 与 vm_qga_diag 保持同一租户合规口径：校验内网模型开关 + 30 分钟租户授权
+            // 与 vm_qga_diag 保持同一租户合规口径：仅校验内网模型开关；纯只读查询不再要求工单授权
             let settings = crate::ai::load_settings(&ctx.state.db).await;
             if settings.tenant_tools_local_only && !ctx.provider.allow_private_net {
                 return Err(anyhow::anyhow!("当前全局合规策略仅允许内网自建模型使用 QGA 客户机信息查询"));
             }
-            assert_tenant_auth_active(&ctx.state.db, ctx.session_id, host_id, &vmid).await?;
             let cmd = format!(
                 "echo '=== PING ==='; qm agent {v} ping 2>&1 || true; \
                  echo '=== OSINFO ==='; qm agent {v} get-osinfo 2>&1 || true; \
@@ -1124,12 +1192,11 @@ grep ":{v}:" /var/log/pve/tasks/index /var/log/pve/tasks/active 2>/dev/null | ta
             let vmid = resolve_vmid(ctx, args.get("vmid").and_then(|v| v.as_str()))?;
             let template = args["template"].as_str().ok_or_else(|| anyhow::anyhow!("缺少 template"))?;
 
-            // 校验本地模型合规开关 & 30 分钟租户授权
+            // 校验本地模型合规开关；只读模板诊断不再要求工单授权（修复命令与截屏仍需要）
             let settings = crate::ai::load_settings(&ctx.state.db).await;
             if settings.tenant_tools_local_only && !ctx.provider.allow_private_net {
                 return Err(anyhow::anyhow!("当前全局合规策略仅允许内网自建模型使用 QGA 客户机诊断"));
             }
-            assert_tenant_auth_active(&ctx.state.db, ctx.session_id, host_id, &vmid).await?;
 
             let guest_cmd = match template {
                 "disk_usage" => "df -hT; echo '--- INODES ---'; df -hi; echo '--- TOP_VAR ---'; du -xh --max-depth=2 /var 2>/dev/null | sort -hr | head -n 20",

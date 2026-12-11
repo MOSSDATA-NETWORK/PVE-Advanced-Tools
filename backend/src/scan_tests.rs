@@ -83,11 +83,9 @@ fn farm_rules() {
         let json = format!(r#"{{"Config":{{"Image":"{image}:latest"}},"Name":"/x"}}"#);
         assert_eq!(check(&[("var/lib/docker/containers/a/config.v2.json", &json)], &[]), format!("FOUND:farm:1 ##farm={program} container"), "{image}");
     }
-    // 直接装在系统里的
-    assert_eq!(
-        check(&[("etc/earnapp/status", ""), ("home/u/.local/bin/bitpingd", ""), ("usr/lib/grass-desktop/icons/32x32.png", "")], &[]),
-        "FOUND:farm:3 ##farm=earnapp files,bitping files,grass files"
-    );
+    // 直接装在系统里的（存在程序文件时会附加时间线明细）
+    let out = check(&[("etc/earnapp/status", ""), ("home/u/.local/bin/bitpingd", ""), ("usr/lib/grass-desktop/icons/32x32.png", "")], &[]);
+    assert!(out.starts_with("FOUND:farm:3 timeline ##farm=earnapp files,bitping files,grass files"), "{out}");
     // 名字相近的正常软件
     for name in [
         "yournetwork", "upsclient", "learnfm", "pawnshop", "mystic", "ubuntu/squid", "my-app", "learnapp", "bitpingu/app", "bitping/p2proxy",
@@ -147,6 +145,36 @@ fn history_tokens_are_masked() {
         let out = check(&[("root/.bash_history", cmd)], &[]);
         assert!(out.starts_with("FOUND:hist:1 ") && out.contains("get.shlii.io/install.sh") && !out.contains("PRIVATE") && !out.contains("words"), "{cmd}\n{out}");
     }
+}
+
+#[test]
+fn found_includes_timeline_when_created_present() {
+    let docker = r#"{"Created":"2026-11-18T14:03:58Z","Config":{"Image":"honeygain/honeygain:latest"},"Name":"/hg"}"#;
+    let out = check(&[("var/lib/docker/containers/a/config.v2.json", docker)], &[]);
+    assert!(out.starts_with("FOUND:farm:1 timeline ##farm=honeygain container##timeline=hg=2026-11-18 14:03"), "{out}");
+    // 没有 Created 字段时（如旧数据）不附加时间线，不影响原有证据格式
+    let no_created = r#"{"Config":{"Image":"honeygain/honeygain:latest"},"Name":"/hg"}"#;
+    assert_eq!(check(&[("var/lib/docker/containers/a/config.v2.json", no_created)], &[]), "FOUND:farm:1 ##farm=honeygain container");
+}
+
+#[test]
+fn forensics_reads_timestamps() {
+    let dir = Dir::new(&[
+        ("var/lib/docker/containers/abc/config.v2.json", r#"{"State":{},"ID":"abc","Created":"2026-11-02T08:15:00Z","Config":{"Image":"honeygain/honeygain:latest"},"Image":"sha256:00","Name":"/hg"}"#),
+        ("usr/bin/earnapp", ""),
+        ("var/log/dpkg.log", ""),
+    ]);
+    let out = Command::new("bash").args([SCRIPT, "--forensroot"]).arg(&dir.0).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("created=2026-11-02T08:15:00Z"), "{text}");
+    assert!(text.contains("镜像=honeygain/honeygain:latest"), "{text}");
+    assert!(text.contains("容器 /hg"), "{text}");
+    assert!(text.contains("/usr/bin/earnapp"), "{text}");
+    assert!(text.contains("/var/log/dpkg.log"), "{text}");
+    // 没有 Docker 的盘也正常出报告
+    let empty = Dir::new(&[("etc/x", "")]);
+    let out = Command::new("bash").args([SCRIPT, "--forensroot"]).arg(&empty.0).output().unwrap();
+    assert!(String::from_utf8(out.stdout).unwrap().contains("== Docker 容器"));
 }
 
 #[test]

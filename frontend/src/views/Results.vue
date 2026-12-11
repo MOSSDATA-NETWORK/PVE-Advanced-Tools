@@ -135,6 +135,7 @@ const EVIDENCE_FIXED: Record<string, { label: string; desc: string }> = {
   io_pressure: { label: '主机 IO 高峰', desc: '扫描时主机磁盘 IO 正处于高峰窗口，为避免加重 IO 风暴已跳过，稍后重扫即可' },
   encrypted_disk: { label: '磁盘已加密', desc: '检测到 LUKS / BitLocker 加密盘，没有口令无法只读检查。唯一现实的通道是客户安装 Guest Agent（系统运行时内容已解密）' },
   routeros_vm: { label: 'RouterOS 网络设备', desc: 'RouterOS / MikroTik 系统，不能按 Linux 检查。常用于代理 / 流量转发，请人工确认客户用途' },
+  timeline: { label: '部署时间线', desc: '滥用程序的安装时间线（容器创建时间 / 程序文件修改时间），用于确定什么时候装上的' },
 }
 
 interface EvidenceItem { raw: string; label: string; desc: string; items?: string[] }
@@ -258,7 +259,7 @@ const canMarkFalsePositive = computed(() => hasMinRole('admin'))
 const markingFp = ref(false)
 
 // 与后端 ignore.rs 的 NON_FINDING 保持一致：这些只说明检查没做完整，不是发现
-const NON_FINDING = ['vm_stopped', 'no_guest_agent', 'check_incomplete', 'ga_exec_disabled', 'io_pressure', 'encrypted_disk', 'routeros_vm']
+const NON_FINDING = ['vm_stopped', 'no_guest_agent', 'check_incomplete', 'ga_exec_disabled', 'io_pressure', 'encrypted_disk', 'routeros_vm', 'timeline']
 function markableItems(r: any) {
   return evidenceItems(r?.evidence).filter(t => !NON_FINDING.includes(t.raw))
 }

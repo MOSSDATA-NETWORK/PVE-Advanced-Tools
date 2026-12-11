@@ -359,6 +359,33 @@ pub async fn run_disk_scan(host: &str, port: u16, user: &str, auth: &SshAuth, vm
     run_disk_scan_opts(host, port, user, auth, vmid, known_hosts, false, true).await
 }
 
+/// 离线取证（AI 工具用）：只读返回 Docker 容器创建时间、程序文件与日志时间戳，不写检测结果库
+/// image 为 Some 时分析指定的磁盘副本/镜像文件（不读 VM 配置、不碰原 VM）
+pub async fn run_disk_forensics(
+    host: &str,
+    port: u16,
+    user: &str,
+    auth: &SshAuth,
+    vmid: &str,
+    known_hosts: Option<&str>,
+    image: Option<&str>,
+) -> anyhow::Result<String> {
+    if image.is_none() {
+        validate_vmid(vmid)?;
+    }
+    let vmid_arg = if image.is_some() { "0" } else { vmid };
+    let img = image.map(|i| format!(" --image {}", shell_single_quote(i))).unwrap_or_default();
+    ssh_exec_kh_tolerant(
+        host,
+        port,
+        user,
+        auth,
+        &format!("timeout -k 15 300 chicken-check --vmid {} --disk --allow-running --forensics{}", vmid_arg, img),
+        known_hosts,
+    )
+    .await
+}
+
 /// 检查远程脚本版本（可选指纹固定）
 pub async fn check_script_version_kh(host: &str, port: u16, user: &str, auth: &SshAuth, known_hosts: Option<&str>) -> Option<String> {
     let result = ssh_exec_kh_tolerant(host, port, user, auth, "chicken-check --version 2>/dev/null || echo none", known_hosts).await.ok()?;

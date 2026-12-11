@@ -5,7 +5,7 @@ use sqlx::SqlitePool;
 use super::ScriptResult;
 
 /// 不是「发现了什么」的代码，只说明检查没做完整
-const NON_FINDING: [&str; 7] = ["vm_stopped", "no_guest_agent", "check_incomplete", "ga_exec_disabled", "io_pressure", "encrypted_disk", "routeros_vm"];
+const NON_FINDING: [&str; 8] = ["vm_stopped", "no_guest_agent", "check_incomplete", "ga_exec_disabled", "io_pressure", "encrypted_disk", "routeros_vm", "timeline"];
 
 pub struct Finding {
     pub token: String,
