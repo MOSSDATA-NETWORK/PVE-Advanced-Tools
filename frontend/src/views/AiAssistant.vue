@@ -1371,7 +1371,7 @@ onBeforeUnmount(() => {
 
             <!-- 助手回复 -->
             <div v-else-if="m.role === 'assistant'" class="ai-msg-row assistant">
-              <div class="ai-bubble assistant">
+              <div class="ai-bubble assistant" :class="{ 'tools-only': !m.content && m.tool_calls && m.tool_calls.length }">
                 <div v-if="m.content" class="ai-md" v-html="renderSafeMarkdown(m.content)"></div>
                 <div v-if="m.tool_calls && m.tool_calls.length" class="ai-tc-pills">
                   <span v-for="tc in m.tool_calls" :key="tc.id" class="ai-tc-pill">
@@ -1552,7 +1552,7 @@ onBeforeUnmount(() => {
             <textarea
               v-model="chatInput"
               rows="2"
-              placeholder="描述 PVE 宿主机或 VM 问题（如：API 超时 / VM 105 卡 GRUB / 排查母机 IO）... Ctrl+Enter 发送"
+              placeholder="描述宿主机或 VM 问题… Ctrl+Enter 发送"
               @keydown.meta.enter.prevent="sendChat(false)"
               @keydown.ctrl.enter.prevent="sendChat(false)"
             ></textarea>
@@ -2397,6 +2397,8 @@ onBeforeUnmount(() => {
 .ai-qga-banner { padding: 9px 16px; background: rgba(255, 149, 0, 0.12); color: #9a5700; font-size: 12.5px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
 
 .ai-chat-body { flex: 1; overflow-y: auto; padding: 20px 24px; display: flex; flex-direction: column; gap: 14px; }
+/* 消息超过一屏时禁止纵向压缩：否则工具卡被挤成 2px 细线、气泡留白异常 */
+.ai-chat-body > * { flex-shrink: 0; }
 .ai-welcome { max-width: 720px; width: 100%; margin: auto; padding: 20px 8px; text-align: center; }
 .ai-welcome-title { font-size: 22px; font-weight: 700; margin-bottom: 10px; letter-spacing: -0.02em; }
 .ai-welcome-sub { font-size: 13.5px; color: var(--text-secondary); line-height: 1.65; margin-bottom: 22px; }
@@ -2415,6 +2417,9 @@ onBeforeUnmount(() => {
 
 .ai-tc-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .ai-tc-pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: rgba(0, 122, 255, 0.1); color: #0055b3; }
+/* 只有工具调用、没有文字的消息：去掉灰色气泡，只留紧凑的调用标签 */
+.ai-bubble.assistant.tools-only { background: transparent; padding: 0 2px; }
+.ai-bubble.assistant.tools-only .ai-tc-pills { margin-top: 0; }
 
 .ai-tool-card { border: 1px solid rgba(0,0,0,0.08); border-radius: 11px; background: #fafafa; overflow: hidden; max-width: 920px; width: 100%; }
 .ai-tool-head { padding: 8px 12px; font-size: 12px; display: flex; justify-content: space-between; align-items: center; cursor: pointer; color: var(--text-secondary); }
@@ -2716,11 +2721,13 @@ onBeforeUnmount(() => {
   .ai-model-select { min-width: 0; max-width: 100%; flex: 1; }
   .ai-chat-body { padding: 14px; }
   .ai-composer { padding: 8px 12px calc(12px + env(safe-area-inset-bottom)); }
+  .ai-composer textarea { min-height: 76px; }
   .ai-composer-btns .btn { height: 40px; padding: 0 16px; }
   .ai-page { padding-bottom: calc(96px + env(safe-area-inset-bottom)); }
   .ai-section-stack { padding-bottom: calc(110px + env(safe-area-inset-bottom)); }
   .ai-topbar { justify-content: space-between; }
-  .ai-chat-shell { grid-template-columns: 1fr; height: calc(100dvh - 160px); min-height: 460px; }
+  .ai-page:has(.ai-chat-shell) { height: calc(100dvh - 68px); padding-bottom: 12px; }
+  .ai-chat-shell { grid-template-columns: 1fr; flex: 1; height: auto; min-height: 460px; }
   .ai-form-grid-2 { grid-template-columns: 1fr; }
   .ai-settings-grid { grid-template-columns: 1fr; }
   .ai-session-pane {
