@@ -148,6 +148,19 @@ fn history_tokens_are_masked() {
 }
 
 #[test]
+fn hatch_agent_rules() {
+    // agent 本体 / 服务任一即命中
+    let out = check(&[("usr/local/bin/hatch-agent", ""), ("etc/systemd/system/hatch-agent.service", "")], &[]);
+    assert!(out.starts_with("FOUND:hatch_agent ##hatch_agent="), "{out}");
+    assert!(out.contains("hatch-agent"), "{out}");
+    // 安装历史（含平台对接地址）也算
+    let out = check(&[("root/.bash_history", "curl -fsSL https://github.com/oaly69/hatch-agent/releases/download/agent-x/install.sh | sh -s -- --server https://agent.nicecloud.click --enroll abc\n")], &[]);
+    assert!(out.starts_with("FOUND:hatch_hist:1"), "{out}");
+    // 不相干的不误报
+    assert_eq!(check(&[("usr/bin/hatchling", "")], &[]), "CLEAN");
+}
+
+#[test]
 fn found_includes_timeline_when_created_present() {
     let docker = r#"{"Created":"2026-11-18T14:03:58Z","Config":{"Image":"honeygain/honeygain:latest"},"Name":"/hg"}"#;
     let out = check(&[("var/lib/docker/containers/a/config.v2.json", docker)], &[]);

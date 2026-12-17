@@ -26,7 +26,7 @@
 
 set -uo pipefail
 
-CC_VERSION="23" # 须与后端 SCRIPT_VERSION 一致
+CC_VERSION="24" # 须与后端 SCRIPT_VERSION 一致
 SELF="$0"
 MODE="all"
 TARGET_VMID=""
@@ -101,6 +101,16 @@ if [ -n "$live" ] && [ -x "$ic" ] && nh=$(timeout 2 "$ic" project list 2>/dev/nu
   timeout 2 "$ic" config trust list 2>/dev/null </dev/null | grep -qi nodehatch && hit nodehatch_cert
 fi
 [ -f "$R/etc/apt/sources.list.d/zabbly-incus-stable.sources" ] && hit zabbly_incus
+
+# ---- NodeHatch / hatch-agent（nicecloud 等切鸡面板）：agent 本体、lxcfs、存储卷与服务、安装历史，任一即计 ----
+x=$(list_paths /usr/local/bin/hatch-agent /etc/hatch /opt/hatch-lxcfs /var/lib/hatch-podman /etc/systemd/system/hatch-agent.service /etc/systemd/system/hatch-lxcfs.service /etc/systemd/system/hatch-storage.service)
+if [ -n "$live" ]; then
+  pgrep -x hatch-agent >/dev/null 2>&1 && x="${x}process hatch-agent,"
+  pgrep -f 'hatch-lxcfs/bin/lxcfs' >/dev/null 2>&1 && x="${x}process hatch-lxcfs,"
+fi
+# 磁盘模式下的 helper 只有 lvm 命令，用 lvm vgs 兼容两种环境
+lvm vgs --noheadings -o vg_name 2>/dev/null </dev/null | awk '{print $1}' | grep -qx hatch && x="${x}vg hatch,"
+[ -n "$x" ] && hit hatch_agent "$(echo "${x%,}" | items 100 10)"
 x=$(ls "$R/etc/systemd/system/" 2>/dev/null | grep -iE 'incus|shlii|nodehatch')
 [ -n "$x" ] && hit "svc:$(echo "$x" | count)" "$(echo "$x" | items 100 50)"
 
@@ -143,6 +153,8 @@ HF=()
 for h in "$R"/root/.*_history "$R"/root/.zhistory "$R"/root/.histfile "$R"/home/*/.*_history "$R"/home/*/.zhistory "$R"/home/*/.histfile; do [ -f "$h" ] && HF+=("$h"); done
 x=$(hist_ops 'shlii[.]io|incushlii|nodehatch|jeeyio[.](com|net|install)|/opt/jeeyio' "${HF[@]}")
 [ -n "$x" ] && hit "hist:$(echo "$x" | count)" "$(echo "$x" | mask | items 100 20)"
+x=$(hist_ops 'hatch-agent|install-hatch|nicecloud[.]click' "${HF[@]}")
+[ -n "$x" ] && hit "hatch_hist:$(echo "$x" | count)" "$(echo "$x" | mask | items 100 10)"
 if [ -n "$live" ]; then
   x=$(ss -tnp 2>/dev/null | grep -iE 'incushlii|shlii|nodehatch')
   [ -n "$x" ] && hit "net:$(echo "$x" | count)" "$(echo "$x" | items 100 20)"

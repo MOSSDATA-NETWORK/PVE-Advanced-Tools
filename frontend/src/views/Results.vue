@@ -136,6 +136,8 @@ const EVIDENCE_FIXED: Record<string, { label: string; desc: string }> = {
   encrypted_disk: { label: '磁盘已加密', desc: '检测到 LUKS / BitLocker 加密盘，没有口令无法只读检查。唯一现实的通道是客户安装 Guest Agent（系统运行时内容已解密）' },
   routeros_vm: { label: 'RouterOS 网络设备', desc: 'RouterOS / MikroTik 系统，不能按 Linux 检查。常用于代理 / 流量转发，请人工确认客户用途' },
   timeline: { label: '部署时间线', desc: '滥用程序的安装时间线（容器创建时间 / 程序文件修改时间），用于确定什么时候装上的' },
+  hatch_agent: { label: 'NodeHatch 切鸡面板 agent', desc: '存在 hatch-agent 本体、hatch-lxcfs、存储卷或相关服务——这台被装成 NodeHatch（如 nicecloud）的切鸡面板节点，用于把 VM 切开转卖' },
+  hatch_hist: { label: 'NodeHatch 安装命令历史', desc: '命令历史里有安装或对接 NodeHatch hatch-agent 的命令（含平台对接地址），命令里的令牌已遮盖' },
 }
 
 interface EvidenceItem { raw: string; label: string; desc: string; items?: string[] }
@@ -401,6 +403,11 @@ function isUncertain(r: any) {
   return ['needs_disk_scan', 'error', 'unknown'].includes(r?.status)
 }
 
+// 行级「AI 分析」：查清不了的排查原因，已发现/持续存在的带证据明细核实
+function showAi(r: any) {
+  return !!r?.host_id && (isUncertain(r) || ['detected', 'confirmed'].includes(r.status))
+}
+
 // 把检测证据整理成人可读清单，交给 AI 逐条核实
 function aiEvidenceText(r: any): string {
   return evidenceItems(r?.evidence).map((t, i) => {
@@ -604,7 +611,7 @@ function getPageNumbers() {
                 </td>
                 <td data-label="首次发现" style="font-size: 13px; color: var(--text-secondary);">{{ formatTime(r.first_seen) }}</td>
                 <td data-label="最后检测" style="font-size: 13px; color: var(--text-secondary);">{{ formatTime(r.last_seen) }}</td>
-                <td class="m-card-actions" :class="{ 'm-card-hide': !canDiskScan(r) && !isUncertain(r) }">
+                <td class="m-card-actions" :class="{ 'm-card-hide': !canDiskScan(r) && !showAi(r) }">
                   <div style="display: flex; gap: 6px; flex-wrap: wrap;">
                     <button v-if="canDiskScan(r)"
                       class="btn btn-sm btn-secondary"
@@ -613,7 +620,7 @@ function getPageNumbers() {
                       {{ scanningId === r.id ? '扫描中...' : '磁盘扫描' }}
                     </button>
                     <router-link
-                      v-if="isUncertain(r) && r.host_id"
+                      v-if="showAi(r)"
                       class="btn btn-sm btn-secondary"
                       style="text-decoration: none;"
                       :to="aiVmQuery(r)"
