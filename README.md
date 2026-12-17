@@ -1,193 +1,196 @@
-# PVE Advanced Tools
+# PVE Advanced Tools · PVE 母机一体化管控平台
 
-**English** | [简体中文](README.zh-CN.md)
+**简体中文** | [English](README.en.md)
 
-An all-in-one management platform for **Proxmox VE** hypervisors, built for VPS operators.
-One web console to manage many PVE hosts: **abuse detection + network control + performance tuning + resource QoS + inspection & alerts** — replacing scattered shell scripts with a single auditable system.
+面向 VPS 运营方的一体化 **Proxmox VE** 母机管理平台：一个 Web 控制台统一管理多台 PVE 宿主机，
+集「防滥用检测 + 网络管控 + 性能优化 + 资源 QoS + 巡检告警」于一体，替代散落在各处的脚本。
 
-- **Backend**: Rust + Axum + SQLite (single binary, frontend embedded)
-- **Frontend**: Vue 3 + Vite
-- **Node-side execution** uses the SSH job runner for host operations and the standalone QoS service for explicitly enabled nodes.
+- **后端**：Rust + Axum + SQLite（单二进制，前端内嵌）
+- **前端**：Vue 3 + Vite
+- **节点执行**：主机运维通过 SSH 作业器完成，管理员选择的 PVE 主机可安装独立的 QoS 服务。
 
-## What's new in v0.1.0 — AI Assistant
+## 核心亮点：AI 助手
 
-v0.1.0 adds a built-in **AI Assistant** (sidebar → *AI 助手*) for PVE host and VM troubleshooting. It is read-only by default; every write goes through an approval card in the chat.
+内置 **AI 助手**（侧栏 → *AI 助手*），用于 PVE 宿主机与 VM 的故障排查和滥用核实。默认只读；所有写操作都要在对话里经审批卡确认。
 
-- **Chat diagnosis**: sessions are saved and survive page reloads and server restarts. Pick the model, scope (single host / selected hosts / all hosts), optional VMID and IP-masking mode right on the chat page. A turn keeps running in the background if you lock the screen or switch away.
-- **Two execution modes, switchable at any time in the chat**:
-  - 🔒 **Ask for approval** (default): every write action (QGA repair, SSH change, rescue ISO, multi-host rollout) shows an approval card above the input box; nothing runs until you approve.
-  - ⚡ **No approval**: writes run automatically after audit logging. The safety rails below still apply. Super admins can disable this mode globally.
-- **Multiple AI keys and model import**: add several keys (OpenAI-compatible, Anthropic, third-party relays, or an internal Ollama/vLLM). *Fetch model list* pulls the provider's models, all selected by default; untick the ones you do not want. Pick the active model per session. Personal keys (BYOK) are encrypted with AES-GCM and visible only to their owner; super admins manage shared keys and decide which roles or users may use them.
-- **Zero-leak gateway**: passwords, private keys and tokens never reach the model. Tool output goes through a five-layer redaction pipeline; IPs are replaced by reversible pseudonyms (`198.18.x.y`) or fully masked, and restored only in the page you see. Upstream error text is redacted too.
-- **PVE Skills**: runbooks (`SKILL.md` + `references/` + `scripts/`) the assistant follows. Two built-in Skills ship in Chinese: `pve-high-density-ops` (full-stack diagnosis for 400–1000+ VM nodes) and `pve-api-timeout-opt` (API/QMP timeout tuning). You can import more from a ZIP or a GitHub repository. Imported scripts start as *unclassified* and cannot run; an admin reviews and classifies them, and the classification is locked to the script's SHA-256, so editing the file revokes it. Scripts that change the system are always blocked for the AI.
-- **Safe changes**: QGA commands run once with a guest-side timeout and a blocklist for dangerous commands; rescue-ISO mounting refuses to touch a disk already on `ide3`; multi-host actions use a canary host first, then wait for your go-ahead for the rest, with health probes and a one-click abort. Tenant data (QGA, VGA screenshots) needs a time-limited authorization (30 minutes) and can be limited to self-hosted models.
-- **Audit and limits**: approvals, executions and rollouts are logged; per-user daily token limits, per-turn step limits and per-session SSH limits are configurable under *模型与授权*.
+- **对话诊断**：会话永久保存，刷新页面或服务重启后可继续。模型、范围（单主机 / 指定多机 / 全部宿主机）、限定 VMID、IP 脱敏方式都直接在对话页选择。锁屏或切走页面，AI 仍在后台继续执行。
+- **检测结果一键 AI 分析**：「待检测」「新发现」「持续存在」的 VM 行都有「AI 分析」按钮。待检测行用排查提示词；新发现 / 持续存在行带上命中的证据明细，让 AI 逐条核实、排除误报并给出处置建议。
+- **自主磁盘扫描与离线取证**：AI 可对已关机 VM 做只读磁盘扫描、在辅助虚拟机里做离线取证（容器创建时间、关键文件与日志时间、自启动项），无需 guest agent 和租户工单；也可限速复制客户磁盘留证（运行中的 VM 不受影响）。报告会附上「部署时间线」。
+- **两种执行权限，随时在对话里切换**：
+  - 🔒 **请求授权**（默认）：所有写操作（QGA 修复、SSH 变更、救援 ISO、多机灰度）都会在输入框上方弹出审批卡，批准后才执行。
+  - ⚡ **无需审批**：写操作经审计后自动执行，下面的安全红线仍然生效。超级管理员可在全局策略里整体关闭此模式。
+- **多个 AI Key 与模型导入**：可添加多个 Key（OpenAI 兼容、Anthropic、第三方中转站、内网 Ollama/vLLM）。点「获取模型列表」拉取模型，默认全部勾选，不需要的取消即可；每个会话单独选择当前模型。个人 Key（BYOK）用 AES-GCM 加密，仅本人可见；共享 Key 由超级管理员管理，并决定哪些角色或成员可用。
+- **零泄露网关**：密码、私钥、Token 不会传给模型。工具输出经五层脱敏；IP 替换为可逆假名（`198.18.x.y`）或完全打码，只在你看到的页面还原；上游报错文本同样脱敏。
+- **PVE Skill**：AI 遵循的运维手册（`SKILL.md` + `references/` + `scripts/`）。内置两个中文 Skill：`pve-high-density-ops`（400–1000+ VM 高密度节点全栈排障）与 `pve-api-timeout-opt`（API/QMP 超时优化）。可从 ZIP 或 GitHub 仓库导入更多。新导入的脚本默认「未定级」不可执行，须由管理员审核定级，定级与脚本的 SHA-256 绑定，文件被改动即失效；会修改系统的脚本始终禁止 AI 执行。
+- **安全变更**：QGA 命令只执行一次并带客户机侧超时，高危命令有拦截清单；救援 ISO 挂载遇到 `ide3` 已有磁盘会拒绝；多机操作先在金丝雀主机执行，再等你放行其余主机，带健康探针和一键中止。租户数据（QGA、VGA 截屏）需要限时授权（30 分钟），也可限制只用自建模型。
+- **审计与限额**：审批、执行与灰度均有记录；每用户每日 Token、单轮步数、单会话 SSH 次数都可在*模型与授权*页配置。
 
-The assistant has had three independent security reviews; all findings were fixed before release.
+该助手经过三轮独立安全复查，发现的问题均已在发布前修复。
 
-## Features
+## 功能
 
-### Detection (inherited from the Noqjj base)
-- Checks running VMs from inside through the guest agent: VPS splitting and reselling (Incus / LXD / NodeHatch / Runman / bulk Podman containers), bandwidth-selling programs (Honeygain, EarnApp, Pawns, Grass, URnetwork and similar; one is enough, and only program names and where they were found are stored), custom signatures
-- Scheduled scans (Beijing time: every few hours, daily or weekly), change history, Telegram / WeCom alerts
-- Disk scans are for stopped VMs only: the disk is attached read-only to a throwaway helper VM, so the host never mounts a customer's filesystem and needs no extra software
-- Waits while a host is busy and checks at most 4 VMs at a time; a VM that could not be fully checked is never shown as clean
-- Cannot check: running VMs without a working guest agent, Windows, encrypted disks. Root inside a VM can hide or fake traces
+### 防滥用检测（Noqjj 底座）
+- 通过 guest agent 进入运行中的 VM 检查：切鸡（把 VPS 切开转卖：Incus / LXD / NodeHatch（hatch-agent 面板）/ Runman / Podman 批量容器等）、卖流量程序（Honeygain、EarnApp、Pawns、Grass、URnetwork 等，发现一种即报告，只记录程序名和发现位置）、自定义特征
+- 发现问题时，报告附带部署时间线（容器创建时间、关键文件修改时间、安装命令历史，令牌自动遮盖），便于判断是谁、何时部署的
+- 检测脚本由面板经 SSH 自动推送：服务启动时逐台核对版本，扫描前再确认一次，落后即补装，与 GitHub Release 无关
+- 定时扫描（北京时间，每隔几小时、每天或每周）、变化记录、Telegram / 企业微信通知
+- 磁盘扫描只用于已关机的 VM：磁盘只读接入一台临时小虚拟机，母机不挂载客户的文件系统，也不需要装软件
+- 母机繁忙时先等待，同时最多检查 4 台 VM；没查完的 VM 不会显示为正常
+- 查不了：没有启用 guest agent 的运行中 VM、Windows、加密磁盘。VM 的 root 用户可以隐藏或伪造痕迹
 
-### Network Control
-- **Egress firewall (netguard)**: per-host port/domain blocking, switched over in one atomic iptables transaction; VMID whitelist; sending through Gmail (465/587 to Google's own address ranges) stays open; takes over hosts that run PVE-shell's vm-netguard
-- **ARP noise reduction (arpfilter)**: passive / static modes, atomic single-job mode switching, per-host whitelist and static mappings; lists already in use on a node are imported first
+### 网络管控
+- **出网管控（netguard）**：按主机的端口/域名封堵，iptables 一次提交、原子切换；VMID 白名单；用 Gmail 发信（发往 Google 自有地址段的 465/587）始终放行；可接管正在用 PVE-shell 版 vm-netguard 的主机
+- **ARP 降噪（arpfilter）**：passive / static 双模式，单任务原子切换，灰度白名单与静态映射表按主机下发；首次下发前先导入节点上在用的名单
 
-### Performance Tuning
-- One-click initialization (no-subscription repos, subscription nag removal)
-- Kernel/sysctl/THP/KSM/IO-scheduler/ZFS-ARC tuning with manifest-based backup and rollback
+### 母机优化
+- 一键初始化（no-subscription 换源、去订阅弹窗）
+- 内核/sysctl/THP/KSM/IO 调度/ZFS ARC 优化，清单式备份，支持回滚
 
 ### QoS
-- A dedicated node binary tracks network, CPU and disk credits separately and adjusts limits as usage changes.
-- The external VM list supplies each VM’s network, CPU and disk allocations. Each host applies its own thresholds and stage percentages or inherits the global rule. Network, CPU and disk can be switched independently on each host. A blank list URL leaves enforcement idle.
-- Choose **选择安装节点** to select the PVE hosts for installation. Each successful job enables its host immediately. [Rules and node setup](docs/qos.md)
-- Each installed host has its own service switch and uninstall action in **节点接入**. Stopping or uninstalling first restores the VM limits that QoS changed on that host. Uninstall asks you to confirm the host.
+- 独立的节点程序为网络、CPU、磁盘分别计分，根据持续负载自动限速和恢复。
+- 外部网站返回受管 VM 及每台 VM 的网卡速率、CPU 核数和磁盘额度。主机默认继承全局规则，也可单独设置阈值和三档限速比例。网络、CPU 和磁盘可按节点独立开关，清单地址留空时不执行限速。[VM 列表 GET 对接规范](docs/qos-vm-list.zh-CN.md)
+- 点击「选择安装节点」，勾选目标 PVE 主机后提交安装。面板通过已确认指纹的 SSH 安装服务，每台主机安装成功即启用。
+- 「节点接入」中，每台已安装主机都有独立的服务开关和卸载按钮。关闭或卸载会先恢复该主机上由 QoS 修改的虚拟机限额。卸载时需确认主机。
 
-### Platform Foundation
-- **SSH job runner**: HMAC-SHA256 signed task packages, per-step checkpoints, per-host serial execution, fail-open / fail-closed failure policies, queue TTL, boot-time reconciliation, step-level rollback
-- **SSH host-key pinning (TOFU)**: fingerprint confirmation workflow, platform-managed `known_hosts`, `StrictHostKeyChecking=yes` after confirmation
-- **Stable VM identity**: SMBIOS UUID first, node+VMID fallback, automatic rebind with audit trail
-- **Inspection & alerts**: periodic host inspection (disk / memory / load / VM count / component liveness), Telegram & WeCom notifications, deduplicated alert engine
-- **Audit log**: every sensitive operation recorded and searchable
-- **Online update**: GitHub Releases check, SHA256SUMS verification (fail-closed), atomic binary swap (the web UI is built into the binary and updates with it), automatic SQLite & binary backup, boot self-check with `.bak` rollback
-- **Auth**: password + TOTP, or a passkey alone; one of the two must be bound during setup; login rate limiting; first-run admin via the web setup (open until the first admin exists) or `INITIAL_ADMIN_*` env bootstrap
+### 平台基础能力
+- **SSH 作业器**：任务包 HMAC-SHA256 签名、步骤检查点续跑、同主机串行、fail-open / fail-closed 分类失败策略、排队 TTL、重启对账、步骤级回滚
+- **SSH 主机密钥指纹固定（TOFU）**：指纹确认流程 + 平台维护 known_hosts，确认后强制 `StrictHostKeyChecking=yes`
+- **VM 稳定标识**：SMBIOS UUID 优先、node+VMID 兜底，自动重绑并留痕
+- **巡检告警**：定时巡检（磁盘/内存/负载/VM 数/组件存活），Telegram 与企业微信通知，告警去重
+- **审计日志**：敏感操作全部留痕可查
+- **在线更新**：GitHub Releases 检查、SHA256SUMS 校验（失败关闭）、原子替换（网页内置在程序里，随程序一起更新）、更新前自动备份 SQLite 与二进制、启动自检与 `.bak` 回滚
+- **认证**：密码 + TOTP，或单独使用 Passkey；初始化时必须绑定其中一种；登录限流；首次管理员通过网页初始化（首个管理员创建前对外开放）或 `INITIAL_ADMIN_*` 环境变量引导
 
-## Requirements
+## 环境要求
 
-| Component | Requirement |
+| 组件 | 要求 |
 |---|---|
-| Management host | Prebuilt binary: Linux x86_64 with glibc 2.36 or newer (Debian 12+); Docker image: any x86_64 Docker host; other platforms: build from source. ~50 MB RAM |
-| Managed nodes | Proxmox VE 7 / 8 / 9, root SSH access |
-| Node tools | `curl`, `sha256sum`, `iptables`, `python3` (arpfilter), `systemd` |
+| 平台宿主机 | 预编译二进制：Linux x86_64，glibc 2.36 及以上（Debian 12 及更新版本）；Docker 镜像：任意 x86_64 Docker 主机；其他平台：源码构建。约 50 MB 内存 |
+| 被管节点 | Proxmox VE 7 / 8 / 9，root SSH 可达 |
+| 节点工具 | `curl`、`sha256sum`、`iptables`、`python3`（arpfilter）、`systemd` |
 
-## Deployment
+## 部署教程
 
-### Option A — Prebuilt binary (recommended)
+### 方式 A —— 预编译二进制（推荐）
 
-Download from [Releases](https://github.com/MOSSDATA-NETWORK/PVE-Advanced-Tools/releases) and verify:
+从 [Releases](https://github.com/MOSSDATA-NETWORK/PVE-Advanced-Tools/releases) 下载并校验：
 
 ```bash
 curl -fSLO https://github.com/MOSSDATA-NETWORK/PVE-Advanced-Tools/releases/latest/download/pve-advanced-tools-linux-x86_64
 curl -fSLO https://github.com/MOSSDATA-NETWORK/PVE-Advanced-Tools/releases/latest/download/SHA256SUMS
 grep pve-advanced-tools-linux-x86_64 SHA256SUMS | sha256sum -c -
 
-# install as a service (below) from a checkout of this repository
+# 用本仓库的安装脚本安装为系统服务（见下文）
 git clone https://github.com/MOSSDATA-NETWORK/PVE-Advanced-Tools.git
 install -m 755 pve-advanced-tools-linux-x86_64 PVE-Advanced-Tools/pve-advanced-tools
 sudo bash PVE-Advanced-Tools/deploy/install.sh
 ```
 
-The web UI and database migrations are built into the binary; nothing else needs copying.
+网页与数据库迁移都已内置在程序里，无需另外复制文件。
 
-### Option B — Build from source
+### 方式 B —— 源码构建
 
 ```bash
-# Frontend first: its output (backend/static) is built into the binary
-cd frontend && npm install && npm run build   # outputs to backend/static
+# 先构建前端：产物（backend/static）会内置进程序
+cd frontend && npm install && npm run build   # 输出到 backend/static
 
-# Backend
+# 后端
 cd ../backend && cargo build --release        # target/release/pve-advanced-tools-backend
 ```
 
-### Install as a service
+### 安装为系统服务
 
 ```bash
-sudo bash deploy/install.sh [port]   # default port 3210
+sudo bash deploy/install.sh [端口]   # 默认 3210
 ```
 
-The installer:
-- copies the binary to `/opt/pve-advanced-tools` (the web UI is built into it)
-- **generates and persists `MASTER_KEY`** in `/opt/pve-advanced-tools/env` (mode 600) — reused on reinstall
-- registers and starts the `pve-advanced-tools` systemd unit
+安装脚本会：
+- 把程序复制到 `/opt/pve-advanced-tools`（网页已内置在程序里）
+- **生成并持久化 `MASTER_KEY`** 到 `/opt/pve-advanced-tools/env`（600 权限）——重装时复用
+- 注册并启动 `pve-advanced-tools` systemd 服务
 
-**Create the admin account** (either way):
+**创建管理员**（三种方式任选）：
 
-1. **Environment bootstrap (recommended for headless servers)**: set `INITIAL_ADMIN_USERNAME=admin` and
-   `INITIAL_ADMIN_PASSWORD=<strong-password>` before first start (with install.sh, append them to
-   `/opt/pve-advanced-tools/env`). The account is created on first boot — **remove both variables and restart afterwards**.
-   That admin must bind TOTP or a passkey at its first sign-in.
-2. **Web setup**: open `http://<server or domain>:3210`. The page asks for a username and password, then requires binding TOTP or a passkey.
-   Anyone can reach the setup page until the first admin exists; finish it right after deployment.
-   To use a tunnel instead: `ssh -L 3210:127.0.0.1:3210 root@server`, then open `http://127.0.0.1:3210`.
+1. **网页初始化**：直接访问 `http://<服务器或域名>:3210`，填写用户名和密码，然后必须绑定 TOTP 或 Passkey（二选一）。页面对外开放，仅首次有效；
+   请在部署后尽快完成初始化——初始化前的窗口期内任何访问者都可创建管理员，被抢先请重装或清空数据库重来。
+2. **环境变量引导**：启动前在服务配置中设置 `INITIAL_ADMIN_USERNAME=admin` 与
+   `INITIAL_ADMIN_PASSWORD=<强密码>`（install.sh 可写入 `/opt/pve-advanced-tools/env`），
+   首次启动自动建号；**创建成功后请移除这两个变量并重启**。该账户须在首次登录时绑定 TOTP 或 Passkey。
+3. **SSH 隧道**：`ssh -L 3210:127.0.0.1:3210 root@服务器`，浏览器访问 `http://127.0.0.1:3210`。
 
-After initialization, everyday access through your reverse-proxied domain is unrestricted. TOTP or a passkey is bound during setup (one of the two); the other can be added later in Settings as a backup.
+初始化完成后，日常访问走域名反代即可，无任何限制。TOTP 或 Passkey 在初始化时绑定（二选一），另一种可在登录后于设置中添加作为备用。
 
-### Docker
+### Docker 部署
 
-The image is attached to each release as a file (there is no registry to pull from):
+镜像作为文件附在每个 Release 上（不提供镜像仓库拉取）：
 
 ```bash
 curl -fSLO https://github.com/MOSSDATA-NETWORK/PVE-Advanced-Tools/releases/latest/download/pve-advanced-tools-docker-linux-x86_64.tar.gz
 curl -fSLO https://github.com/MOSSDATA-NETWORK/PVE-Advanced-Tools/releases/latest/download/SHA256SUMS
 grep pve-advanced-tools-docker-linux-x86_64.tar.gz SHA256SUMS | sha256sum -c -
-docker load -i pve-advanced-tools-docker-linux-x86_64.tar.gz   # tags pve-advanced-tools:<version> and :latest
+docker load -i pve-advanced-tools-docker-linux-x86_64.tar.gz   # 得到 pve-advanced-tools:<版本号> 与 :latest
 
 curl -fSLO https://raw.githubusercontent.com/MOSSDATA-NETWORK/PVE-Advanced-Tools/main/deploy/docker/docker-compose.yml
 docker compose up -d
-# or: docker run -d --name pve-advanced-tools --init --restart unless-stopped \
+# 或：docker run -d --name pve-advanced-tools --init --restart unless-stopped \
 #       -p 3210:3210 -v pve-advanced-tools-data:/data pve-advanced-tools:latest
 ```
 
-- Data (database, `master.key`, `known_hosts`) lives in the `pve-advanced-tools-data` volume. The first start generates `MASTER_KEY` into `/data/master.key`; back it up together with the volume. If the database is there but `master.key` is missing, the container refuses to start instead of creating a new key that cannot read the stored credentials.
-- To keep the data in a host directory instead, `chown 10001:10001` that directory first (the container runs as user 10001).
-- Behind an HTTPS reverse proxy, set `BEHIND_TLS_PROXY=1` (and optionally `RP_ORIGIN`) in the compose file so passkeys work.
-- Create the admin account as described above (web setup or `INITIAL_ADMIN_*` variables).
+- 数据（数据库、`master.key`、`known_hosts`）保存在数据卷 `pve-advanced-tools-data` 中。首次启动会生成 `MASTER_KEY` 并写入 `/data/master.key`，请连同数据卷一起备份。若数据库还在但 `master.key` 丢失，容器会拒绝启动，而不是生成一把读不了已存凭据的新密钥。
+- 改用宿主机目录保存数据时，先对该目录执行 `chown 10001:10001`（容器以用户 10001 运行）。
+- 经 HTTPS 反向代理访问时，在 compose 文件中设置 `BEHIND_TLS_PROXY=1`（可选 `RP_ORIGIN`），Passkey 才能使用。
+- 管理员的创建方式同上（网页初始化或 `INITIAL_ADMIN_*` 环境变量）。
 
-### Configuration (environment variables)
+### 配置项（环境变量）
 
-| Variable | Default | Purpose |
+| 变量 | 默认值 | 说明 |
 |---|---|---|
-| `MASTER_KEY` | auto-generated (printed once) | **Required in production.** 64-char hex key encrypting stored credentials. Losing or changing it makes stored credentials unreadable (fail-closed). |
-| `DATABASE_URL` | `sqlite:pve-advanced-tools.db?mode=rwc` | SQLite path |
-| `PORT` / `HOST` | `3210` / `0.0.0.0` | Listen address |
-| `TLS_CERT` / `TLS_KEY` | — | Direct TLS; or set `BEHIND_TLS_PROXY=1` behind an HTTPS reverse proxy |
-| `RP_ORIGIN` | the address the browser uses | Optional. Pins the only panel address accepted for passkeys, e.g. `https://pve.example.com` |
-| `RP_ID` | the panel's domain | Optional. Passkey domain; must equal the panel's domain or a parent domain, e.g. `example.com` |
-| `STATIC_DIR` | `static` | Web UI directory; only read by binaries built without the web UI (release binaries have it built in) |
-| `DATA_DIR` | `data` | Runtime files (managed `known_hosts`) |
-| `DEPLOY_MODE` | — | Set to `docker` by the Docker image: the in-app update is refused there (update by loading a new image) |
-| `INITIAL_ADMIN_USERNAME` / `INITIAL_ADMIN_PASSWORD` | — | Bootstrap admin on first boot (only when no admin exists); remove after creation |
-| `UPDATE_GITHUB_REPO` | `MOSSDATA-NETWORK/PVE-Advanced-Tools` | Update source |
+| `MASTER_KEY` | 自动生成（打印一次） | **生产必填**。64 位 hex，用于加密已存凭据；丢失或变更后旧凭据无法解密（失败关闭） |
+| `INITIAL_ADMIN_USERNAME` / `INITIAL_ADMIN_PASSWORD` | — | 首次启动引导创建管理员（仅无管理员时生效）；创建成功后应移除 |
+| `DATABASE_URL` | `sqlite:pve-advanced-tools.db?mode=rwc` | SQLite 路径 |
+| `PORT` / `HOST` | `3210` / `0.0.0.0` | 监听地址 |
+| `TLS_CERT` / `TLS_KEY` | — | 直接 TLS；或在 HTTPS 反代后设 `BEHIND_TLS_PROXY=1` |
+| `RP_ORIGIN` | 浏览器使用的地址 | 可选。固定 Passkey 唯一接受的面板地址，例如 `https://pve.example.com` |
+| `RP_ID` | 面板的域名 | 可选。Passkey 域名，须等于面板域名或其父域名，例如 `example.com` |
+| `STATIC_DIR` | `static` | 网页目录；仅未内置网页的程序会读取（发布版程序已内置） |
+| `DATA_DIR` | `data` | 运行时文件（平台维护的 known_hosts） |
+| `DEPLOY_MODE` | — | Docker 镜像中为 `docker`：此时拒绝在线更新（改为加载新镜像更新） |
+| `UPDATE_GITHUB_REPO` | `MOSSDATA-NETWORK/PVE-Advanced-Tools` | 更新来源仓库 |
 
 ### Passkey
 
-Passkeys need the panel opened through a domain over HTTPS (or `http://localhost` on the same machine) — IP addresses and plain HTTP do not work. Behind a reverse proxy, the browser's `Origin` header must reach the backend unchanged (the provided nginx config does). Each passkey is bound to the exact address (scheme, domain, port) it was registered on — after changing that address, sign in with password + TOTP and register again, so keeping TOTP as a backup is recommended.
+Passkey 需要通过域名以 HTTPS 打开面板（同一台机器上可用 `http://localhost`）——IP 地址和明文 HTTP 不可用。位于反向代理之后时，浏览器的 `Origin` 头必须原样到达后端（随附的 nginx 配置已满足）。每个 Passkey 绑定注册时的精确地址（协议、域名、端口）——更换该地址后，请用密码 + TOTP 登录并重新注册，因此建议保留 TOTP 作为备用。
 
-## Quick start
+## 快速上手
 
-1. **Hosts** → add a PVE node (SSH credentials) → confirm the SSH fingerprint (TOFU)
-2. Component tabs (**出网管控 / ARP 降噪 / 母机优化**) → install / configure per host; every action runs as an auditable, rollback-capable job (**任务** page)
-3. **QoS** → open **节点接入**, select the hosts to install, then configure the VM-list URL and any host-specific rules. [Node setup](docs/qos.md)
-4. **滥用检测**: add a daily or weekly scan under **定时扫描**; findings appear under **检测结果**
-5. **告警与巡检**: configure Telegram / WeCom channels, tune inspection interval and alert rules
-6. **AI 助手** → *模型与授权*: add an AI key and fetch its model list (super admins can add shared keys and grant them to roles or members), then open *对话诊断* and describe the problem
+1. **主机** → 添加 PVE 节点（SSH 凭据）→ 确认 SSH 指纹（TOFU）
+2. 各组件页（**出网管控 / ARP 降噪 / 母机优化**）按主机安装与配置；所有动作都是可审计、可回滚的任务（见**任务**页）
+3. **QoS** → 在「节点接入」选择主机并安装，在「资源规则」配置监控 VM 列表地址和机器规则。[VM 列表 GET 对接规范](docs/qos-vm-list.zh-CN.md)
+4. **滥用检测**：在**定时扫描**里添加每天或每周的扫描，结果见**检测结果**
+5. **告警与巡检**：配置 Telegram / 企业微信通知渠道，调整巡检间隔与告警规则
+6. **AI 助手** → *模型与授权*：添加 AI Key 并获取模型列表（超级管理员可添加共享 Key 并授权给角色或成员），再进入*对话诊断*描述问题
 
-## Update & rollback
+## 更新与回滚
 
-**Upgrading to v0.1.0:** the database migrations for the AI Assistant (013–015) run automatically on first start, and existing data is untouched. The assistant needs at least one AI key before it can answer; until then the rest of the panel behaves as before. Upgrading from a build older than v0.0.1 signs everyone out once; accounts without TOTP or a passkey must then bind one at the next sign-in. Panels installed from the first v0.0.1 build (since replaced by the current v0.0.1) cannot update themselves: reinstall once with Option A. Findings stored by v0.0.1 do not say which VM they belong to, so the first scan after upgrading reports VMs that are still affected once more.
+**升级说明**：v0.1.0 起的 AI 助手相关的数据库迁移（013–015）会在首次启动时自动执行，原有数据不受影响。助手至少需要一个 AI Key 才能回答，在此之前面板的其他功能与原来一致。从早于 v0.0.1 的版本升级后，所有人会登出一次；没有 TOTP 或 Passkey 的账户须在下次登录时绑定一种。用第一版 v0.0.1（已被当前 v0.0.1 替换）安装的面板无法自行更新，请按方式 A 重装一次。v0.0.1 的检测结果没有记录是哪台 VM，升级后第一次扫描会把仍有问题的 VM 重新通知一次。
 
-- **Panel**: Settings → check for updates → one-click update. The panel downloads the binary from the latest GitHub Release, checks it against the release's `SHA256SUMS`, swaps it (the web UI comes with it) and restarts the systemd service. The server must reach `api.github.com` and `github.com`. Behind your own reverse proxy, allow up to 15 minutes for `/api/version/update` (the provided nginx config does).
-- **Docker**: back up the data volume, load the new image (Docker steps above), then run `docker compose up -d` again (or remove and re-create the container). The in-app update button refuses to run in Docker.
-- **Rollback**: restore `<binary>.bak` and `<db>.bak` (both written next to the originals before every update), then restart the service. Restore both files together: do not run an older binary on a newer database. Docker: restore the volume backup and run the previous image tag.
+- **面板**：设置 → 检查更新 → 一键更新。面板从最新的 GitHub Release 下载程序，按该发布的 `SHA256SUMS` 校验后替换（网页随程序一起更新），再重启 systemd 服务。服务器须能访问 `api.github.com` 与 `github.com`。若使用自己的反向代理，请为 `/api/version/update` 留出最长 15 分钟的超时（随附的 nginx 配置已设置）。
+- **Docker**：先备份数据卷，按上文 Docker 步骤加载新镜像，再执行一次 `docker compose up -d`（或删除后重建容器）。Docker 中的面板内更新按钮会拒绝执行。
+- **回滚**：恢复同目录下的 `<二进制>.bak` 与 `<数据库>.bak`（每次更新前自动写入），重启服务即可。两个文件要一起恢复，旧程序不要配新数据库使用。Docker：恢复数据卷备份，并运行上一个版本的镜像。
 
-## Security notes
+## 安全说明
 
-- SSH host keys are pinned after explicit fingerprint confirmation; address changes invalidate the confirmation
-- Credentials are encrypted with AES-256-GCM; decryption failure is fail-closed
-- Each QoS node has a separate pairing credential. The panel uses its hash for authentication. During installation, delivery credentials are encrypted temporarily and sent over pinned SSH. The service reads its Proxmox API credential on the host.
-- In-app updates check the binary against the release's `SHA256SUMS`. This catches broken or incomplete downloads, but there is no separate signing key: anyone who can publish releases in this GitHub repository can ship an update, so protect access to the repository
+- SSH 主机密钥在显式确认指纹后固定；地址变更自动失效需重新确认
+- 凭据使用 AES-256-GCM 加密；解密失败按失败关闭处理
+- QoS 的配对凭据按主机签发，面板通过哈希验证签到。安装所需凭据在任务期间加密暂存，经指纹已固定的 SSH 传输；服务在节点本地读取 Proxmox 凭据。
+- 在线更新按发布的 `SHA256SUMS` 校验程序：能发现下载损坏或不完整，但没有单独的签名密钥——能在本 GitHub 仓库发布版本的人都能推送更新，请保管好仓库权限
 
-## Attribution
+## 署名
 
-Copyright © MOSSDATA. Maintained by **mossdata**.
+Copyright © MOSSDATA。由 **mossdata** 维护。
 
-Integrates components from: Noqjj (detection base), PVE-shell (ops script collection).
+整合来源：Noqjj（检测底座）、PVE-shell（运维脚本集）。
 
-## License
+## 许可证
 
-Unless a LICENSE file states otherwise, all rights reserved by the repository owner. Contact MOSSDATA before commercial reuse.
+本仓库未附带 LICENSE 文件，默认保留所有权利。商用前请联系 MOSSDATA。
