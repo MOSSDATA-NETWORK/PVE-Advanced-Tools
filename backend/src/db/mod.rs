@@ -1,6 +1,7 @@
 use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Host {
@@ -113,6 +114,15 @@ pub struct Scan {
     pub completed_at: Option<NaiveDateTime>,
     pub error: Option<String>,
     pub created_at: Option<NaiveDateTime>,
+}
+
+/// 单次扫描命中的 VM 明细项（按扫描快照永久保留）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScanFindingItem {
+    pub host_id: i64,
+    pub host_name: String,
+    pub vmid: String,
+    pub status: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
@@ -348,6 +358,74 @@ pub async fn update_scan_progress(pool: &SqlitePool, id: i64, total: i64, ga: i6
     Ok(())
 }
 
+/// 批量查询多个扫描任务的命中 VM 明细，合并 scan_findings（优先）与 results（兜底），避免 N+1 查询
+pub async fn list_scan_findings_map(
+    pool: &SqlitePool,
+    scan_ids: &[i64],
+) -> anyhow::Result<HashMap<i64, Vec<ScanFindingItem>>> {
+    let mut ids: Vec<i64> = scan_ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut map: HashMap<i64, Vec<ScanFindingItem>> = HashMap::new();
+    let mut seen: HashSet<(i64, i64, String)> = HashSet::new();
+
+    for chunk in ids.chunks(400) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT f.scan_id, f.host_id, COALESCE(h.name, '主机 #' || f.host_id) AS host_name, f.vmid, f.status
+             FROM (
+                 SELECT scan_id, host_id, vmid, status, 0 AS prio
+                 FROM scan_findings
+                 WHERE scan_id IN ({placeholders})
+                 UNION ALL
+                 SELECT scan_id, host_id, vmid, status, 1 AS prio
+                 FROM results
+                 WHERE scan_id IN ({placeholders}) AND host_id IS NOT NULL AND status IN ('detected', 'confirmed')
+             ) f
+             LEFT JOIN hosts h ON h.id = f.host_id
+             ORDER BY f.scan_id ASC, f.prio ASC"
+        );
+        let mut query = sqlx::query_as::<_, (i64, i64, String, String, String)>(&sql);
+        for &id in chunk {
+            query = query.bind(id);
+        }
+        for &id in chunk {
+            query = query.bind(id);
+        }
+        let rows = query.fetch_all(pool).await?;
+        for (scan_id, host_id, host_name, vmid, status) in rows {
+            if seen.insert((scan_id, host_id, vmid.clone())) {
+                map.entry(scan_id).or_default().push(ScanFindingItem {
+                    host_id,
+                    host_name,
+                    vmid,
+                    status,
+                });
+            }
+        }
+    }
+
+    for items in map.values_mut() {
+        items.sort_by(|a, b| {
+            a.host_id
+                .cmp(&b.host_id)
+                .then_with(|| match (a.vmid.parse::<u64>(), b.vmid.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                    (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                    (Err(_), Err(_)) => std::cmp::Ordering::Equal,
+                })
+                .then_with(|| a.vmid.cmp(&b.vmid))
+        });
+    }
+
+    Ok(map)
+}
+
 // ---- Result CRUD ----
 
 pub async fn list_results(pool: &SqlitePool, host_id: Option<i64>, status: Option<&str>, limit: i64, offset: i64) -> anyhow::Result<Vec<crate::db::Result>> {
@@ -430,6 +508,21 @@ pub async fn save_result(pool: &SqlitePool, scan_id: i64, host_id: i64, vmid: &s
     )
     .bind(scan_id).bind(host_id).bind(vmid).bind(vm_uuid).bind(status).bind(method).bind(evidence)
     .execute(&mut *tx).await?;
+    if scan_id > 0 {
+        if matches!(status, "detected" | "confirmed") {
+            sqlx::query(
+                "INSERT INTO scan_findings (scan_id, host_id, vmid, status)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT(scan_id, host_id, vmid) DO UPDATE SET status = excluded.status"
+            )
+            .bind(scan_id).bind(host_id).bind(vmid).bind(status)
+            .execute(&mut *tx).await?;
+        } else {
+            sqlx::query("DELETE FROM scan_findings WHERE scan_id = ? AND host_id = ? AND vmid = ?")
+                .bind(scan_id).bind(host_id).bind(vmid)
+                .execute(&mut *tx).await?;
+        }
+    }
     if status == "detected" || status == "cleaned" {
         sqlx::query("INSERT INTO result_history (host_id, vmid, vm_uuid, status, method, evidence) VALUES (?, ?, ?, ?, ?, ?)")
             .bind(host_id).bind(vmid).bind(vm_uuid).bind(status).bind(method).bind(evidence)

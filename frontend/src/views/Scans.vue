@@ -1,8 +1,18 @@
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, computed } from 'vue'
+import { ref, onMounted, onUnmounted, computed, nextTick, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { scansApi, hostsApi } from '../api'
 import { formatTime, parseUtcDate } from '../time'
 import AppleSelect from '../components/AppleSelect.vue'
+
+interface ScanFoundItem {
+  host_id: number
+  host_name: string
+  vmid: string
+  status: 'detected' | 'confirmed' | string
+}
+
+const router = useRouter()
 
 const scans = ref<any[]>([])
 const hosts = ref<any[]>([])
@@ -40,6 +50,246 @@ async function loadHosts() {
 
 onUnmounted(() => {
   stopAutoRefresh()
+  closeFoundPopover()
+})
+
+// ---- 命中数 VMID 浮层（Teleport 到 body，避免被表格滚动容器裁切） ----
+const activePopoverScanId = ref<number | null>(null)
+const activeTriggerEl = ref<HTMLElement | null>(null)
+const popoverRef = ref<HTMLElement | null>(null)
+const popoverStyle = ref<Record<string, string>>({})
+let closePopoverTimer: number | null = null
+let lastTouchTime = 0
+let lastPointerDownTime = 0
+let openedByHoverAt = 0
+let popoverListenersAttached = false
+
+const activePopoverScan = computed(() =>
+  activePopoverScanId.value === null
+    ? null
+    : (scans.value.find((s: any) => s.id === activePopoverScanId.value) || null)
+)
+
+const activePopoverItems = computed<ScanFoundItem[]>(() => scanFoundItems(activePopoverScan.value))
+
+const activePopoverCountLabel = computed(() => {
+  const scan = activePopoverScan.value
+  if (!scan) return ''
+  const itemsLen = activePopoverItems.value.length
+  const totalFound = Number(scan.found_count) || 0
+  if (itemsLen > 0 && totalFound > itemsLen) {
+    return `明细 ${itemsLen} / 共 ${totalFound} 台`
+  }
+  return `共 ${Math.max(totalFound, itemsLen)} 台`
+})
+
+const showPopoverHost = computed(() => {
+  const scan = activePopoverScan.value
+  if (!scan) return false
+  if (!scan.host_id) return true
+  const hostIds = new Set(activePopoverItems.value.map(item => item.host_id).filter(Boolean))
+  return hostIds.size > 1
+})
+
+const showPartialNotice = computed(() => {
+  const scan = activePopoverScan.value
+  if (!scan) return false
+  const itemsLen = activePopoverItems.value.length
+  return itemsLen > 0 && (Number(scan.found_count) || 0) > itemsLen
+})
+
+function scanFoundItems(scan: any): ScanFoundItem[] {
+  return Array.isArray(scan?.found_items) ? scan.found_items : []
+}
+
+function hasFoundDetail(scan: any): boolean {
+  return (Number(scan?.found_count) || 0) > 0 || scanFoundItems(scan).length > 0
+}
+
+function foundStatusLabel(status: string): string {
+  if (status === 'detected') return '新发现'
+  if (status === 'confirmed') return '持续存在'
+  return status || '-'
+}
+
+function foundStatusClass(status: string): string {
+  if (status === 'detected') return 'is-detected'
+  if (status === 'confirmed') return 'is-confirmed'
+  return 'is-other'
+}
+
+function cancelClosePopover() {
+  if (closePopoverTimer !== null) {
+    window.clearTimeout(closePopoverTimer)
+    closePopoverTimer = null
+  }
+}
+
+function scheduleClosePopover() {
+  cancelClosePopover()
+  closePopoverTimer = window.setTimeout(() => {
+    closePopoverTimer = null
+    closeFoundPopover()
+  }, 140)
+}
+
+function addPopoverListeners() {
+  if (popoverListenersAttached) return
+  popoverListenersAttached = true
+  document.addEventListener('pointerdown', handlePopoverOutsideClick, true)
+  window.addEventListener('keydown', handlePopoverKeydown)
+  window.addEventListener('resize', updatePopoverPosition)
+  window.visualViewport?.addEventListener('resize', updatePopoverPosition)
+  window.addEventListener('scroll', handlePopoverOuterScroll, true)
+}
+
+function removePopoverListeners() {
+  if (!popoverListenersAttached) return
+  popoverListenersAttached = false
+  document.removeEventListener('pointerdown', handlePopoverOutsideClick, true)
+  window.removeEventListener('keydown', handlePopoverKeydown)
+  window.removeEventListener('resize', updatePopoverPosition)
+  window.visualViewport?.removeEventListener('resize', updatePopoverPosition)
+  window.removeEventListener('scroll', handlePopoverOuterScroll, true)
+}
+
+function closeFoundPopover() {
+  cancelClosePopover()
+  activePopoverScanId.value = null
+  activeTriggerEl.value = null
+  removePopoverListeners()
+}
+
+function updatePopoverPosition() {
+  const trigger = activeTriggerEl.value
+  if (!trigger || !trigger.isConnected) {
+    closeFoundPopover()
+    return
+  }
+  const rect = trigger.getBoundingClientRect()
+  const viewportW = window.visualViewport?.width || window.innerWidth
+  const viewportH = window.visualViewport?.height || window.innerHeight
+  const margin = 12
+  const gap = 8
+  const maxW = Math.min(328, viewportW - margin * 2)
+  const measuredW = popoverRef.value?.offsetWidth || maxW
+  const popW = Math.min(measuredW, maxW)
+  const measuredH = popoverRef.value?.offsetHeight || 220
+
+  const spaceBelow = viewportH - rect.bottom - gap - margin
+  const spaceAbove = rect.top - gap - margin
+  const openUpward = spaceBelow < measuredH && spaceAbove > spaceBelow
+
+  let left = rect.right - popW
+  if (left < margin) left = Math.max(margin, rect.left)
+  if (left + popW > viewportW - margin) left = Math.max(margin, viewportW - popW - margin)
+
+  const maxH = Math.max(150, openUpward ? spaceAbove : spaceBelow)
+  const style: Record<string, string> = {
+    position: 'fixed',
+    left: `${Math.round(left)}px`,
+    width: `${Math.round(maxW)}px`,
+    maxHeight: `${Math.round(maxH)}px`,
+    zIndex: '3200',
+  }
+
+  if (openUpward) {
+    style.bottom = `${Math.round(Math.max(margin, viewportH - rect.top + gap))}px`
+  } else {
+    style.top = `${Math.round(Math.max(margin, rect.bottom + gap))}px`
+  }
+
+  popoverStyle.value = style
+}
+
+async function openFoundPopover(scan: any, el: HTMLElement | null, byHover = false) {
+  if (!hasFoundDetail(scan) || !el) return
+  cancelClosePopover()
+  const wasSame = activePopoverScanId.value === scan.id
+  activePopoverScanId.value = scan.id
+  activeTriggerEl.value = el
+  if (byHover && !wasSame) openedByHoverAt = Date.now()
+  addPopoverListeners()
+  updatePopoverPosition()
+  await nextTick()
+  if (activePopoverScanId.value === scan.id) {
+    updatePopoverPosition()
+  }
+}
+
+function onFoundTouchStart() {
+  lastTouchTime = Date.now()
+}
+
+function onFoundPointerDown() {
+  lastPointerDownTime = Date.now()
+}
+
+function onFoundMouseEnter(scan: any, e: MouseEvent) {
+  if (Date.now() - lastTouchTime < 500) return
+  openFoundPopover(scan, e.currentTarget as HTMLElement, true)
+}
+
+function onFoundFocus(scan: any, e: FocusEvent) {
+  if (Date.now() - lastTouchTime < 500 || Date.now() - lastPointerDownTime < 300) return
+  openFoundPopover(scan, e.currentTarget as HTMLElement, false)
+}
+
+function onFoundBlur(e: FocusEvent) {
+  const next = e.relatedTarget as Node | null
+  if (next && (popoverRef.value?.contains(next) || activeTriggerEl.value?.contains(next))) return
+  scheduleClosePopover()
+}
+
+function toggleFoundPopover(scan: any, e: Event) {
+  const el = e.currentTarget as HTMLElement
+  if (activePopoverScanId.value === scan.id) {
+    // 桌面端刚由 mouseenter 打开就立刻点击时保持打开，避免闪关
+    if (Date.now() - openedByHoverAt < 280) {
+      openedByHoverAt = 0
+      cancelClosePopover()
+      return
+    }
+    closeFoundPopover()
+  } else {
+    openedByHoverAt = 0
+    openFoundPopover(scan, el, false)
+  }
+}
+
+function handlePopoverOutsideClick(e: Event) {
+  const target = e.target as Node | null
+  if (!target) return
+  if (popoverRef.value?.contains(target) || activeTriggerEl.value?.contains(target)) return
+  closeFoundPopover()
+}
+
+function handlePopoverKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape') closeFoundPopover()
+}
+
+function handlePopoverOuterScroll(e: Event) {
+  const target = e.target as Node | null
+  if (target && popoverRef.value?.contains(target)) return
+  closeFoundPopover()
+}
+
+function goToResults() {
+  closeFoundPopover()
+  router.push('/results')
+}
+
+watch(activePopoverScan, (scan) => {
+  if (!scan && activePopoverScanId.value !== null) {
+    closeFoundPopover()
+  }
+})
+
+watch(() => activePopoverItems.value.length, async () => {
+  if (activePopoverScanId.value !== null) {
+    await nextTick()
+    if (activePopoverScanId.value !== null) updatePopoverPosition()
+  }
 })
 
 async function loadScans() {
@@ -274,8 +524,28 @@ function getPageNumbers() {
                 <td class="numeric" data-label="GA 检测">{{ s.ga_count || '-' }}</td>
                 <td class="numeric" data-label="磁盘检测">{{ s.disk_count || '-' }}</td>
                 <td class="numeric" data-label="命中数">
-                  <span :style="{ color: s.found_count > 0 ? 'var(--red)' : 'var(--green)', fontWeight: 600 }">
+                  <span
+                    v-if="hasFoundDetail(s)"
+                    role="button"
+                    tabindex="0"
+                    class="found-count-trigger"
+                    :class="{ active: activePopoverScanId === s.id }"
+                    aria-haspopup="dialog"
+                    :aria-expanded="activePopoverScanId === s.id"
+                    @touchstart.passive="onFoundTouchStart"
+                    @pointerdown="onFoundPointerDown"
+                    @mouseenter="onFoundMouseEnter(s, $event)"
+                    @mouseleave="scheduleClosePopover"
+                    @focus="onFoundFocus(s, $event)"
+                    @blur="onFoundBlur"
+                    @click.stop="toggleFoundPopover(s, $event)"
+                    @keydown.enter.prevent="toggleFoundPopover(s, $event)"
+                    @keydown.space.prevent="toggleFoundPopover(s, $event)"
+                  >
                     {{ s.found_count }}
+                  </span>
+                  <span v-else class="found-count-zero">
+                    {{ s.found_count || 0 }}
                   </span>
                 </td>
                 <td class="numeric" data-label="耗时">{{ duration(s) }}</td>
@@ -322,6 +592,59 @@ function getPageNumbers() {
         </div>
       </div>
     </div>
+    <!-- 命中 VMID 列表浮层 -->
+    <Teleport to="body">
+      <div
+        v-if="activePopoverScan"
+        ref="popoverRef"
+        class="scan-found-popover"
+        :style="popoverStyle"
+        role="dialog"
+        aria-label="命中 VM 列表"
+        @mouseenter="cancelClosePopover"
+        @mouseleave="scheduleClosePopover"
+      >
+        <div class="scan-found-popover-header">
+          <span class="scan-found-popover-title">命中 VM 列表</span>
+          <span class="scan-found-popover-count">{{ activePopoverCountLabel }}</span>
+        </div>
+
+        <div v-if="activePopoverItems.length > 0" class="scan-found-popover-list">
+          <div
+            v-for="item in activePopoverItems"
+            :key="`${item.host_id}-${item.vmid}`"
+            class="scan-found-popover-row"
+          >
+            <div class="scan-found-popover-row-main">
+              <span class="scan-found-popover-vmid">VM {{ item.vmid }}</span>
+              <span
+                v-if="showPopoverHost"
+                class="scan-found-popover-host"
+                :title="item.host_name || hostMap[item.host_id] || `主机 #${item.host_id}`"
+              >
+                {{ item.host_name || hostMap[item.host_id] || `主机 #${item.host_id}` }}
+              </span>
+            </div>
+            <span class="scan-found-popover-badge" :class="foundStatusClass(item.status)">
+              {{ foundStatusLabel(item.status) }}
+            </span>
+          </div>
+        </div>
+        <div v-else class="scan-found-popover-empty">
+          早期历史扫描未保留 VMID 明细，请前往扫描结果查看最新状态
+        </div>
+
+        <div v-if="showPartialNotice" class="scan-found-popover-note">
+          部分早期命中已被后续扫描覆盖，新扫描将完整保留
+        </div>
+
+        <div class="scan-found-popover-footer">
+          <button type="button" class="scan-found-popover-link" @click="goToResults">
+            前往扫描结果 →
+          </button>
+        </div>
+      </div>
+    </Teleport>
   </div>
 </template>
 
@@ -450,6 +773,42 @@ function getPageNumbers() {
   font-size: 13px;
 }
 
+.found-count-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(255, 59, 48, 0.1);
+  background: color-mix(in srgb, var(--red) 12%, transparent);
+  color: var(--red);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-decoration: underline;
+  text-decoration-style: dashed;
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1px;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+  user-select: none;
+}
+.found-count-trigger:hover,
+.found-count-trigger:focus-visible,
+.found-count-trigger.active {
+  background: rgba(255, 59, 48, 0.18);
+  background: color-mix(in srgb, var(--red) 20%, transparent);
+  outline: none;
+}
+.found-count-trigger:focus-visible {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--red) 35%, transparent);
+}
+.found-count-zero {
+  color: var(--green);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
 .scan-fallback-toggle {
   display: inline-flex;
   align-items: center;
@@ -474,5 +833,160 @@ function getPageNumbers() {
     flex-wrap: wrap;
     gap: 8px;
   }
+}
+</style>
+
+<style>
+.scan-found-popover {
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-secondary);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 10px);
+  box-shadow: var(--shadow-lg);
+  font-family: var(--font);
+  overflow: hidden;
+  box-sizing: border-box;
+}
+:root[data-theme="console"] .scan-found-popover {
+  border-color: var(--control-border, var(--border));
+}
+.scan-found-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.scan-found-popover-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.scan-found-popover-count {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--red);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.scan-found-popover-list {
+  max-height: 240px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  padding: 4px 0;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.scan-found-popover-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  font-size: 13px;
+  line-height: 1.4;
+  transition: background-color 0.12s ease;
+}
+.scan-found-popover-row:hover {
+  background: var(--bg);
+}
+.scan-found-popover-row-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.scan-found-popover-vmid {
+  font-family: var(--mono, ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.scan-found-popover-host {
+  display: inline-block;
+  max-width: 130px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.scan-found-popover-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.scan-found-popover-badge.is-detected {
+  background: rgba(255, 59, 48, 0.12);
+  background: color-mix(in srgb, var(--red) 12%, transparent);
+  color: var(--red);
+}
+.scan-found-popover-badge.is-confirmed {
+  background: rgba(255, 149, 0, 0.12);
+  background: color-mix(in srgb, var(--orange) 14%, transparent);
+  color: var(--orange);
+}
+.scan-found-popover-badge.is-other {
+  background: var(--bg);
+  color: var(--text-secondary);
+}
+.scan-found-popover-empty {
+  padding: 14px 12px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+.scan-found-popover-note {
+  padding: 6px 12px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+  flex-shrink: 0;
+}
+.scan-found-popover-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-secondary);
+  flex-shrink: 0;
+}
+.scan-found-popover-link {
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-family: var(--font);
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+.scan-found-popover-link:hover {
+  background: var(--accent-soft, rgba(0, 122, 255, 0.08));
 }
 </style>
