@@ -111,6 +111,251 @@ fn hex_decode(hex: &str) -> Result<Vec<u8>, ()> {
         .collect()
 }
 
+/// 宿主机受控命令底线安全校验（在生成审批卡与执行前双重校验）：
+/// 放行正常运维命令（systemctl/sysctl/patch/cp/mv/sed/awk/nft/iptables/ip/bridge/qm/pvesh 等），
+/// 严格拦截毁盘、删根目录/关键系统目录、远程管道执行、窃密/改密及宿主机直接 qemu-nbd mount 客户盘。
+pub fn validate_host_command(cmd: &str) -> anyhow::Result<()> {
+    let c = cmd.trim();
+    if c.is_empty() {
+        return Err(anyhow::anyhow!("命令不能为空"));
+    }
+    if c.chars().count() > 8000 {
+        return Err(anyhow::anyhow!("单次宿主机命令长度不能超过 8000 字符"));
+    }
+    if c.contains('\0') {
+        return Err(anyhow::anyhow!("命令包含非法空字节"));
+    }
+
+    if has_dangerous_host_rm(c) {
+        return Err(anyhow::anyhow!(
+            "底线安全拦截：禁止递归删除根目录或关键系统目录（如 /、/*、/etc、/usr、/var、/boot、/root）"
+        ));
+    }
+
+    static BLOCK_PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    let patterns = BLOCK_PATTERNS.get_or_init(|| {
+        vec![
+            (
+                Regex::new(r#"(?i)(?:^|[\s;|&'"\\(`])(?:/[^\s;|&'"()`]*/)?dd\b[^\n;|&]*\bof\s*=\s*['"]?/dev/"#).unwrap(),
+                "禁止使用 dd 直接写入 /dev/ 设备",
+            ),
+            (
+                Regex::new(r#"(?i)(?:>>?\s*|tee\s+(?:-[a-zA-Z]+\s+)*|cp\s+(?:-[a-zA-Z]+\s+)*\S+\s+|mv\s+(?:-[a-zA-Z]+\s+)*\S+\s+|install\s+[^\n;|&]*\s+)['"]?/dev/(?:sd|vd|nvme|xvd|hd|loop|mapper|disk/)"#).unwrap(),
+                "禁止直接写入或覆盖块设备",
+            ),
+            (
+                Regex::new(r#"(?i)(?:^|[\s;|&'"\\(`])(?:/[^\s;|&'"()`]*/)?(?:mkfs(?:\.[a-z0-9]+)?|mke2fs|mkswap|blkdiscard|wipefs|shred|sfdisk|fdisk|parted|lvremove|vgremove|pvremove)\b"#).unwrap(),
+                "禁止执行磁盘格式化、擦除、分区破坏或 LVM 删除命令",
+            ),
+            (
+                Regex::new(r#"(?i)(?:(?:/[^\s;|&'"()`]*/)?(?:curl|wget|fetch))\b[^|\n]*\|\s*(?:(?:/[^\s|]*/)?sudo\s+)?(?:/[^\s|]*/)?(?:sh|bash|dash|zsh|ash|ksh|python\d*|perl|ruby)\b"#).unwrap(),
+                "禁止远程下载并直接管道执行脚本（curl|sh / wget|bash）",
+            ),
+            (
+                Regex::new(r#"(?i)/etc/shadow\b|/etc/gshadow\b|authorized_keys\b"#).unwrap(),
+                "禁止读写 /etc/shadow、/etc/gshadow 或 SSH authorized_keys",
+            ),
+            (
+                Regex::new(r#"(?i)(?:^|[\n;|&(`]|(?:\$\()|\bsudo\s+|\benv\s+|\bexec\s+)\s*(?:/(?:usr/)?(?:s?bin)/)?(?:passwd|chpasswd|userdel|usermod)\b"#).unwrap(),
+                "禁止修改系统用户密码或账号（passwd/chpasswd/userdel/usermod）",
+            ),
+        ]
+    });
+
+    for (re, reason) in patterns {
+        if re.is_match(c) {
+            return Err(anyhow::anyhow!("底线安全拦截：{}", reason));
+        }
+    }
+
+    static RE_QEMU_NBD: OnceLock<Regex> = OnceLock::new();
+    static RE_MOUNT_CMD: OnceLock<Regex> = OnceLock::new();
+    static RE_MOUNT_NBD: OnceLock<Regex> = OnceLock::new();
+    let re_qemu_nbd = RE_QEMU_NBD.get_or_init(|| Regex::new(r"(?i)\bqemu-nbd\b").unwrap());
+    let re_mount_cmd = RE_MOUNT_CMD.get_or_init(|| Regex::new(r"(?i)(?:^|[\s;|&(`])(?:/[^\s;|&()]*/)?mount\b").unwrap());
+    let re_mount_nbd = RE_MOUNT_NBD.get_or_init(|| Regex::new(r"(?i)(?:^|[\s;|&(`])(?:/[^\s;|&()]*/)?mount\b[^\n;|&]*/dev/nbd").unwrap());
+    if (re_qemu_nbd.is_match(c) && re_mount_cmd.is_match(c)) || re_mount_nbd.is_match(c) {
+        return Err(anyhow::anyhow!(
+            "底线安全拦截：严禁在宿主机通过 qemu-nbd 或 /dev/nbd 直接 mount 客户机磁盘（请使用 vm_disk_scan / vm_disk_forensics 或救援 ISO）"
+        ));
+    }
+
+    Ok(())
+}
+
+fn normalize_abs_path_for_rm(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches(|c| c == '\'' || c == '"');
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == "*" {
+            continue;
+        }
+        if seg == ".." {
+            stack.pop();
+        } else {
+            stack.push(seg);
+        }
+    }
+    if stack.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(format!("/{}", stack.join("/")))
+    }
+}
+
+fn has_dangerous_host_rm(cmd: &str) -> bool {
+    static RE_RM_SEG: OnceLock<Regex> = OnceLock::new();
+    let re = RE_RM_SEG.get_or_init(|| {
+        Regex::new(r#"(?i)(?:^|[\s;|&'"\\(`])(?:/[^\s;|&'"()`]*/)?rm['"]?(\s+[^\n;|&;()`]+)"#).unwrap()
+    });
+    for cap in re.captures_iter(cmd) {
+        let args_str = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        let mut recursive = false;
+        let mut after_double_dash = false;
+        let mut targets: Vec<&str> = Vec::new();
+        for tok in args_str.split_whitespace() {
+            let clean = tok.trim_matches(|c| c == '\'' || c == '"');
+            if !after_double_dash && clean == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            if !after_double_dash && clean.starts_with('-') && clean.len() > 1 {
+                if clean.eq_ignore_ascii_case("--recursive")
+                    || (!clean.starts_with("--") && clean[1..].chars().any(|ch| ch == 'r' || ch == 'R'))
+                {
+                    recursive = true;
+                }
+                continue;
+            }
+            targets.push(clean);
+        }
+        if !recursive {
+            continue;
+        }
+        for target in targets {
+            if let Some(norm) = normalize_abs_path_for_rm(target) {
+                let norm_lower = norm.to_ascii_lowercase();
+                if matches!(
+                    norm_lower.as_str(),
+                    "/" | "/etc" | "/usr" | "/var" | "/boot" | "/root" | "/bin" | "/sbin"
+                        | "/lib" | "/lib64" | "/proc" | "/sys" | "/dev" | "/home" | "/opt"
+                        | "/etc/pve" | "/etc/systemd" | "/var/lib" | "/var/log"
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 宿主机受控文件写入校验（路径合法性、禁止敏感目录/文件、体积上限 256 KiB、八进制权限）
+pub fn validate_host_file_write(path: &str, content: &str, mode: &str) -> anyhow::Result<()> {
+    if path.is_empty() || !path.starts_with('/') {
+        return Err(anyhow::anyhow!("目标路径必须是以 / 开头的绝对路径"));
+    }
+    if path.contains('\0') || path.contains('\r') || path.contains('\n') {
+        return Err(anyhow::anyhow!("目标路径包含非法控制字符"));
+    }
+    if path.ends_with('/') {
+        return Err(anyhow::anyhow!("目标路径必须是具体文件路径，不能以 / 结尾"));
+    }
+    if path.split('/').any(|seg| seg == ".." || seg == ".") {
+        return Err(anyhow::anyhow!("目标路径不允许包含 . 或 .. 路径穿越段"));
+    }
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return Err(anyhow::anyhow!("目标文件路径不能是根目录"));
+    }
+    let first = segs[0].to_ascii_lowercase();
+    if matches!(first.as_str(), "dev" | "proc" | "sys" | "boot") {
+        return Err(anyhow::anyhow!(
+            "安全限制：禁止直接写入系统敏感目录 /{}",
+            first
+        ));
+    }
+    let norm = format!("/{}", segs.join("/"));
+    let norm_lower = norm.to_ascii_lowercase();
+    if matches!(
+        norm_lower.as_str(),
+        "/etc/shadow" | "/etc/gshadow" | "/etc/passwd"
+    ) || segs.iter().any(|s| s.eq_ignore_ascii_case("authorized_keys"))
+        || norm_lower.contains("authorized_keys")
+    {
+        return Err(anyhow::anyhow!(
+            "安全限制：禁止写入系统账号密码文件或 SSH authorized_keys（{}）",
+            norm
+        ));
+    }
+    if content.len() > 256 * 1024 {
+        return Err(anyhow::anyhow!(
+            "文件内容大小（{} 字节）超过 256 KiB 上限",
+            content.len()
+        ));
+    }
+    let m = mode.trim();
+    if !(3..=4).contains(&m.len()) || !m.chars().all(|c| ('0'..='7').contains(&c)) {
+        return Err(anyhow::anyhow!(
+            "文件权限 mode 格式无效（仅允许 3~4 位八进制数字，如 0644、0755）"
+        ));
+    }
+    Ok(())
+}
+
+/// 构造宿主机原子文件写入脚本（POSIX sh 兼容，从 stdin 读取目标内容）
+pub(crate) fn build_atomic_file_write_script(path: &str, mode: &str, backup: bool) -> String {
+    let backup_flag = if backup { 1 } else { 0 };
+    format!(
+        "set -eu\n\
+         TARGET={target}\n\
+         DIR=$(dirname \"$TARGET\")\n\
+         BASE=$(basename \"$TARGET\")\n\
+         mkdir -p \"$DIR\"\n\
+         TMP=$(mktemp \"$DIR/.${{BASE}}.pveai.XXXXXX\" 2>/dev/null || mktemp \"$DIR/${{BASE}}.pveai.XXXXXX\")\n\
+         trap 'rm -f \"$TMP\"' EXIT\n\
+         cat > \"$TMP\"\n\
+         chmod {mode} \"$TMP\"\n\
+         BACKUP_PATH=\"\"\n\
+         if [ {backup_flag} -eq 1 ] && [ -e \"$TARGET\" ]; then\n\
+           TS=$(date +%Y%m%d-%H%M%S)\n\
+           BACKUP_PATH=\"${{TARGET}}.bak.${{TS}}\"\n\
+           cp -a \"$TARGET\" \"$BACKUP_PATH\"\n\
+         fi\n\
+         mv -f \"$TMP\" \"$TARGET\"\n\
+         trap - EXIT\n\
+         SHA=$( (sha256sum \"$TARGET\" 2>/dev/null || shasum -a 256 \"$TARGET\") | awk '{{print $1}}')\n\
+         BYTES=$(wc -c < \"$TARGET\" | tr -d ' ')\n\
+         printf 'path=%s\\nbytes=%s\\nmode={mode}\\nsha256=%s\\nbackup=%s\\n' \"$TARGET\" \"$BYTES\" \"$SHA\" \"${{BACKUP_PATH:-none}}\"\n",
+        target = crate::deploy::shell_single_quote(path),
+        mode = mode.trim(),
+        backup_flag = backup_flag,
+    )
+}
+
+async fn sanitize_host_exec_output(state: &Arc<AppState>, raw: &str, max_chars: usize) -> String {
+    let vault = crate::ai::redact::SecretVault::load_from_db(&state.db, &state.master_key).await;
+    let mut dummy_ip = crate::ai::redact::IpMapper::default();
+    let safe = crate::ai::redact::sanitize_for_llm(
+        raw,
+        &vault,
+        &mut dummy_ip,
+        crate::ai::redact::IpMode::Preserve,
+        false,
+    )
+    .map(|r| r.into_inner())
+    .unwrap_or_else(|_| "[输出含敏感信息已拦截]".to_string());
+    let total_chars = safe.chars().count();
+    if total_chars > max_chars {
+        let head: String = safe.chars().take(max_chars).collect();
+        format!("{}\n...[输出已截断，共 {} 字符，最多展示 {} 字符]", head, total_chars, max_chars)
+    } else {
+        safe
+    }
+}
+
 /// QGA 客户机修复命令硬拦截清单（在生成审批卡和执行前双重校验，直接拒绝高危破坏/改密/下载执行）
 pub fn validate_qga_fix_command(cmd: &str) -> anyhow::Result<()> {
     let c = cmd.trim();
@@ -1035,6 +1280,193 @@ async fn execute_frozen_action(
                 ));
             }
             Ok((None, None, format!("QGA 修复执行完成：\n{}", preview)))
+        }
+
+        "host.skill_script" => {
+            let host_id = payload["host_id"].as_i64().ok_or_else(|| anyhow::anyhow!("缺少 host_id"))?;
+            let skill = payload["skill"].as_str().ok_or_else(|| anyhow::anyhow!("缺少 skill"))?;
+            let script = payload["script"].as_str().ok_or_else(|| anyhow::anyhow!("缺少 script"))?;
+            let expected_sha = payload["expected_sha256"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("缺少 expected_sha256"))?;
+            let script_args: Vec<String> = payload
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|x| x.as_str().unwrap_or("").trim().to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let (interpreter, content, actual_sha, timeout_secs, _risk) =
+                crate::ai::skills::load_verified_executable_script(&state.db, skill, script, &script_args, true)
+                    .await?;
+            if actual_sha != expected_sha {
+                return Err(anyhow::anyhow!(
+                    "安全阻断：脚本 {} 内容哈希已漂移（审批冻结 {}，当前 {}），已拒绝执行",
+                    script,
+                    expected_sha,
+                    actual_sha
+                ));
+            }
+
+            let quoted_args: Vec<String> = script_args
+                .iter()
+                .map(|a| crate::deploy::shell_single_quote(a))
+                .collect();
+            let remote_cmd = match interpreter.as_str() {
+                "python3" => {
+                    if quoted_args.is_empty() {
+                        "python3 -".to_string()
+                    } else {
+                        format!("python3 - {}", quoted_args.join(" "))
+                    }
+                }
+                _ => {
+                    if quoted_args.is_empty() {
+                        "bash -s".to_string()
+                    } else {
+                        format!("bash -s -- {}", quoted_args.join(" "))
+                    }
+                }
+            };
+
+            let host = crate::db::get_host(&state.db, host_id).await?;
+            let auth = crate::deploy::SshAuth::from_host(
+                host.password_encrypted.as_deref(),
+                host.ssh_key_encrypted.as_deref(),
+                &state.master_key,
+            )?;
+            let kh = crate::deploy::host_known_hosts(&state.known_hosts_path, &host);
+            let run_id = format!("sk_{}_{}", approval_id, uuid::Uuid::new_v4().simple());
+
+            match crate::deploy::ssh_exec_with_stdin(
+                &host.host,
+                host.port as u16,
+                &host.username,
+                &auth,
+                kh,
+                &remote_cmd,
+                Some(content.as_bytes()),
+                timeout_secs.clamp(10, 300),
+                &run_id,
+                512 * 1024,
+                None,
+                None,
+            )
+            .await
+            {
+                Ok(raw_out) => {
+                    let safe = sanitize_host_exec_output(state, &raw_out, 4000).await;
+                    let summary = if safe.trim().is_empty() {
+                        format!("Skill 脚本 `{}` ({}) 执行完成（无输出）", script, script_args.join(" "))
+                    } else {
+                        format!("Skill 脚本 `{}` ({}) 执行完成：\n{}", script, script_args.join(" "), safe)
+                    };
+                    Ok((None, None, summary))
+                }
+                Err(e) => {
+                    let safe_err = sanitize_host_exec_output(state, &e.to_string(), 4000).await;
+                    Err(anyhow::anyhow!("Skill 脚本 `{}` 执行失败：{}", script, safe_err))
+                }
+            }
+        }
+
+        "host.command" => {
+            let host_id = payload["host_id"].as_i64().ok_or_else(|| anyhow::anyhow!("缺少 host_id"))?;
+            let command = payload["command"].as_str().ok_or_else(|| anyhow::anyhow!("缺少 command"))?;
+            let timeout_secs = payload
+                .get("timeout_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(120)
+                .clamp(10, 300);
+            validate_host_command(command)?;
+
+            let host = crate::db::get_host(&state.db, host_id).await?;
+            let auth = crate::deploy::SshAuth::from_host(
+                host.password_encrypted.as_deref(),
+                host.ssh_key_encrypted.as_deref(),
+                &state.master_key,
+            )?;
+            let kh = crate::deploy::host_known_hosts(&state.known_hosts_path, &host);
+            let run_id = format!("cmd_{}_{}", approval_id, uuid::Uuid::new_v4().simple());
+
+            match crate::deploy::ssh_exec_with_stdin(
+                &host.host,
+                host.port as u16,
+                &host.username,
+                &auth,
+                kh,
+                "bash -s",
+                Some(command.as_bytes()),
+                timeout_secs,
+                &run_id,
+                512 * 1024,
+                None,
+                None,
+            )
+            .await
+            {
+                Ok(raw_out) => {
+                    let safe = sanitize_host_exec_output(state, &raw_out, 4000).await;
+                    let summary = if safe.trim().is_empty() {
+                        "宿主机命令执行完成（无输出）".to_string()
+                    } else {
+                        format!("宿主机命令执行完成：\n{}", safe)
+                    };
+                    Ok((None, None, summary))
+                }
+                Err(e) => {
+                    let safe_err = sanitize_host_exec_output(state, &e.to_string(), 4000).await;
+                    Err(anyhow::anyhow!("宿主机命令执行失败：{}", safe_err))
+                }
+            }
+        }
+
+        "host.file_write" => {
+            let host_id = payload["host_id"].as_i64().ok_or_else(|| anyhow::anyhow!("缺少 host_id"))?;
+            let path = payload["path"].as_str().ok_or_else(|| anyhow::anyhow!("缺少 path"))?;
+            let content = payload["content"].as_str().ok_or_else(|| anyhow::anyhow!("缺少 content"))?;
+            let mode = payload.get("mode").and_then(|v| v.as_str()).unwrap_or("0644");
+            let backup = payload.get("backup").and_then(|v| v.as_bool()).unwrap_or(true);
+            validate_host_file_write(path, content, mode)?;
+
+            let host = crate::db::get_host(&state.db, host_id).await?;
+            let auth = crate::deploy::SshAuth::from_host(
+                host.password_encrypted.as_deref(),
+                host.ssh_key_encrypted.as_deref(),
+                &state.master_key,
+            )?;
+            let kh = crate::deploy::host_known_hosts(&state.known_hosts_path, &host);
+            let run_id = format!("fw_{}_{}", approval_id, uuid::Uuid::new_v4().simple());
+            let remote_cmd = build_atomic_file_write_script(path, mode, backup);
+
+            match crate::deploy::ssh_exec_with_stdin(
+                &host.host,
+                host.port as u16,
+                &host.username,
+                &auth,
+                kh,
+                &remote_cmd,
+                Some(content.as_bytes()),
+                60,
+                &run_id,
+                64 * 1024,
+                None,
+                None,
+            )
+            .await
+            {
+                Ok(raw_out) => {
+                    let safe = sanitize_host_exec_output(state, &raw_out, 4000).await;
+                    Ok((None, None, format!("宿主机文件原子写入完成：\n{}", safe)))
+                }
+                Err(e) => {
+                    let safe_err = sanitize_host_exec_output(state, &e.to_string(), 4000).await;
+                    Err(anyhow::anyhow!("宿主机文件写入失败：{}", safe_err))
+                }
+            }
         }
 
         _ => Err(anyhow::anyhow!("不支持的审批类型: {}", kind)),

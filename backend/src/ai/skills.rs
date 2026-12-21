@@ -505,7 +505,66 @@ pub async fn list_skill_files(pool: &SqlitePool, skill_id: i64) -> anyhow::Resul
         .collect())
 }
 
-/// 对 Skill 脚本定级并锁定允许子命令（内置写脚本如 apply_pve_api_opt.sh 永久禁止定级为 readonly）
+/// 幂等升级 `ai_skill_scripts` 的 SQLite CHECK 约束以支持 `mutating` 档位（兼容既有数据库与迁移 013）
+pub(crate) async fn ensure_skill_scripts_mutating_schema(pool: &SqlitePool) -> anyhow::Result<()> {
+    let ddl: Option<String> = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ai_skill_scripts'",
+    )
+    .fetch_optional(pool)
+    .await?;
+    let Some(ddl) = ddl else {
+        return Ok(());
+    };
+    if ddl.contains("'mutating'") {
+        return Ok(());
+    }
+
+    let mut tx = pool.begin().await?;
+    // 事务内二次确认，避免并发重复重建
+    let ddl_in_tx: Option<String> = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ai_skill_scripts'",
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    if ddl_in_tx.as_deref().is_some_and(|s| s.contains("'mutating'")) {
+        tx.commit().await?;
+        return Ok(());
+    }
+
+    sqlx::query(
+        "CREATE TABLE ai_skill_scripts_new ( \
+            id INTEGER PRIMARY KEY AUTOINCREMENT, \
+            skill_id INTEGER NOT NULL REFERENCES ai_skills(id) ON DELETE CASCADE, \
+            rel_path TEXT NOT NULL, \
+            sha256 TEXT NOT NULL, \
+            interpreter TEXT NOT NULL CHECK (interpreter IN ('bash', 'python3')), \
+            risk_level TEXT NOT NULL DEFAULT 'unclassified' CHECK (risk_level IN ('unclassified', 'readonly', 'mutating', 'blocked')), \
+            allowed_subcommands_json TEXT NOT NULL DEFAULT '[]', \
+            timeout_secs INTEGER NOT NULL DEFAULT 60, \
+            classified_by TEXT, \
+            classified_at DATETIME, \
+            UNIQUE(skill_id, rel_path) \
+         )",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO ai_skill_scripts_new \
+            (id, skill_id, rel_path, sha256, interpreter, risk_level, allowed_subcommands_json, timeout_secs, classified_by, classified_at) \
+         SELECT id, skill_id, rel_path, sha256, interpreter, risk_level, allowed_subcommands_json, timeout_secs, classified_by, classified_at \
+         FROM ai_skill_scripts",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DROP TABLE ai_skill_scripts").execute(&mut *tx).await?;
+    sqlx::query("ALTER TABLE ai_skill_scripts_new RENAME TO ai_skill_scripts")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// 对 Skill 脚本定级并锁定允许子命令（内置写脚本如 apply_pve_api_opt.sh 禁止误标为免审批 readonly，但可标为 mutating 走受控审批通道）
 pub async fn classify_script(
     pool: &SqlitePool,
     script_id: i64,
@@ -514,8 +573,11 @@ pub async fn classify_script(
     timeout_secs: i64,
     actor: &str,
 ) -> anyhow::Result<SkillScriptInfo> {
-    if !matches!(risk_level, "unclassified" | "readonly" | "blocked") {
-        return Err(anyhow::anyhow!("risk_level 仅支持 unclassified / readonly / blocked"));
+    ensure_skill_scripts_mutating_schema(pool).await?;
+    if !matches!(risk_level, "unclassified" | "readonly" | "mutating" | "blocked") {
+        return Err(anyhow::anyhow!(
+            "risk_level 仅支持 unclassified / readonly / mutating / blocked"
+        ));
     }
     let script_path: Option<String> = sqlx::query_scalar("SELECT rel_path FROM ai_skill_scripts WHERE id = ?")
         .bind(script_id)
@@ -526,11 +588,11 @@ pub async fn classify_script(
     };
     if risk_level == "readonly" && script_path.ends_with("apply_pve_api_opt.sh") {
         return Err(anyhow::anyhow!(
-            "安全红线：{} 属于修改系统源码与重启服务的写操作脚本，禁止定级为只读自动执行",
+            "安全红线：{} 属于修改系统源码与重启服务的写操作脚本，禁止定级为免审批 readonly（可定级为 mutating 走审批/受控通道）",
             script_path
         ));
     }
-    // 校验子命令白名单字符安全（禁止 shell 元字符，允许空串表示无参数脚本）
+    // 校验子命令/参数白名单字符安全（禁止 shell 元字符，允许空串表示无参数脚本）
     for sub in allowed_subcommands {
         if sub.len() > 32
             || !sub
@@ -541,10 +603,10 @@ pub async fn classify_script(
         }
         // 明确拦截高危常驻子命令 watch
         if sub.eq_ignore_ascii_case("watch") {
-            return Err(anyhow::anyhow!("安全限制：不允许将常驻后台子命令 watch 列入只读白名单"));
+            return Err(anyhow::anyhow!("安全限制：不允许将常驻后台子命令 watch 列入白名单"));
         }
     }
-    let timeout_secs = timeout_secs.clamp(10, 180);
+    let timeout_secs = timeout_secs.clamp(10, 300);
     let allowed_json = serde_json::to_string(allowed_subcommands)?;
 
     let res = sqlx::query(
@@ -585,7 +647,7 @@ pub async fn classify_script(
     })
 }
 
-/// 生成给 System Prompt 的轻量 Skill 索引（渐进式披露，只放名称、简述和已批准的只读脚本清单）
+/// 生成给 System Prompt 的轻量 Skill 索引（渐进式披露，列出名称、简述、已批准只读脚本与已定级写操作脚本清单）
 pub async fn build_skill_prompt_index(pool: &SqlitePool) -> (String, serde_json::Value) {
     let skills = list_skills(pool).await.unwrap_or_default();
     let mut snapshot = serde_json::Map::new();
@@ -611,10 +673,35 @@ pub async fn build_skill_prompt_index(pool: &SqlitePool) -> (String, serde_json:
             })
             .collect();
 
-        let script_note = if ro_scripts.is_empty() {
-            "暂无已批准执行的只读脚本（仅文档参考）".to_string()
+        let mut_scripts: Vec<String> = s
+            .scripts
+            .iter()
+            .filter(|sc| sc.risk_level == "mutating")
+            .map(|sc| {
+                let subs = if sc.allowed_subcommands.is_empty() {
+                    "无参或安全参数".to_string()
+                } else {
+                    sc.allowed_subcommands
+                        .iter()
+                        .map(|x| if x.is_empty() { "<默认无参>" } else { x.as_str() })
+                        .collect::<Vec<_>>()
+                        .join("|")
+                };
+                format!("`{}`(允许参数: {})", sc.rel_path, subs)
+            })
+            .collect();
+
+        let mut script_parts = Vec::new();
+        if !ro_scripts.is_empty() {
+            script_parts.push(format!("已批准只读脚本（run_skill_script）: {}", ro_scripts.join("、")));
+        }
+        if !mut_scripts.is_empty() {
+            script_parts.push(format!("已定级写操作脚本（propose_skill_script）: {}", mut_scripts.join("、")));
+        }
+        let script_note = if script_parts.is_empty() {
+            "暂无已定级可执行脚本（可用 skill_read 阅读文档与脚本源码）".to_string()
         } else {
-            format!("已批准只读脚本: {}", ro_scripts.join("、"))
+            script_parts.join("；")
         };
         // 对 Skill 描述做单行裁剪（<=160字），防止导入的外部 Skill 描述过长或注入伪造系统段落
         let clean_desc: String = s
@@ -638,7 +725,7 @@ pub async fn build_skill_prompt_index(pool: &SqlitePool) -> (String, serde_json:
     (text, serde_json::Value::Object(snapshot))
 }
 
-/// 供模型按需读取 Skill 文档（SKILL.md 或 references/*；默认禁止向模型暴露脚本源码）
+/// 供模型按需读取 Skill 文件（允许读取 SKILL.md、references/*、*.patch 以及 scripts/* 源码）
 pub async fn read_skill_doc_for_llm(
     pool: &SqlitePool,
     skill_name: &str,
@@ -663,41 +750,35 @@ pub async fn read_skill_doc_for_llm(
     .fetch_optional(pool)
     .await?;
 
-    let Some((kind, content)) = row else {
-        // 返回可用文档列表帮助模型自纠
+    let Some((_kind, content)) = row else {
+        // 返回全部可用文件路径帮助模型自纠
         let avail: Vec<String> = sqlx::query_scalar(
-            "SELECT rel_path FROM ai_skill_files WHERE skill_id = ? AND file_kind IN ('skill_md', 'reference') ORDER BY rel_path"
+            "SELECT rel_path FROM ai_skill_files WHERE skill_id = ? ORDER BY rel_path"
         )
         .bind(skill_id)
         .fetch_all(pool)
         .await
         .unwrap_or_default();
         return Err(anyhow::anyhow!(
-            "文件 {} 不存在。可读文档路径：{}",
+            "文件 {} 不存在。可读路径：{}",
             rel_path,
             avail.join(", ")
         ));
     };
 
-    if kind == "script" {
-        return Err(anyhow::anyhow!(
-            "安全限制：不允许直接读取脚本源码 {}，请通过 run_skill_script 工具执行已批准的只读诊断脚本",
-            rel_path
-        ));
-    }
-
     Ok(content)
 }
 
-/// 获取经审批的只读脚本源码并实时核验 SHA-256（防止内容漂移）
-pub async fn load_verified_readonly_script(
+/// 获取已定级可执行脚本源码并实时核验 SHA-256（支持只读 readonly 与受控写操作 mutating 脚本及多参数校验）
+/// 返回 `(interpreter, content, sha256, timeout_secs, risk_level)`
+pub async fn load_verified_executable_script(
     pool: &SqlitePool,
     skill_name: &str,
     script_path: &str,
-    subcommand: &str,
-) -> anyhow::Result<(String, String, u64)> {
+    args: &[String],
+    allow_mutating: bool,
+) -> anyhow::Result<(String, String, String, u64, String)> {
     let script_path = script_path.trim().trim_start_matches("./");
-    let subcommand = subcommand.trim();
 
     let skill_id: Option<i64> = sqlx::query_scalar(
         "SELECT id FROM ai_skills WHERE name = ? AND enabled = 1"
@@ -722,25 +803,57 @@ pub async fn load_verified_readonly_script(
         return Err(anyhow::anyhow!("Skill {} 中不存在脚本 {}", skill_name, script_path));
     };
 
-    if risk_level != "readonly" {
+    let risk_ok = if allow_mutating {
+        matches!(risk_level.as_str(), "readonly" | "mutating")
+    } else {
+        risk_level == "readonly"
+    };
+    if !risk_ok {
         return Err(anyhow::anyhow!(
-            "脚本 {} 当前风险级别为「{}」，未获超级管理员批准为只读诊断脚本，禁止执行",
+            "脚本 {} 当前风险级别为「{}」，不允许通过当前通道执行",
             script_path,
             risk_level
         ));
     }
 
+    // 校验所有参数非空、长度 <= 32、仅含安全 ASCII 字符且非 watch
+    for arg in args {
+        if arg.is_empty()
+            || arg.len() > 32
+            || !arg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(anyhow::anyhow!("脚本参数非法: {:?}", arg));
+        }
+        if arg.eq_ignore_ascii_case("watch") {
+            return Err(anyhow::anyhow!("安全限制：不允许传入常驻后台参数 watch"));
+        }
+    }
+
     let allowed: Vec<String> = serde_json::from_str(&allowed_json).unwrap_or_default();
     if !allowed.is_empty() {
-        if !allowed.iter().any(|a| a == subcommand) {
-            return Err(anyhow::anyhow!(
-                "子命令「{}」不在脚本 {} 的白名单内（允许：{}）",
-                subcommand,
-                script_path,
-                allowed.join(", ")
-            ));
+        if args.is_empty() {
+            if !allowed.iter().any(|a| a.is_empty()) {
+                return Err(anyhow::anyhow!(
+                    "脚本 {} 需指定白名单参数（允许：{}）",
+                    script_path,
+                    allowed.join(", ")
+                ));
+            }
+        } else {
+            for arg in args {
+                if !allowed.iter().any(|a| a == arg) {
+                    return Err(anyhow::anyhow!(
+                        "参数「{}」不在脚本 {} 的白名单内（允许：{}）",
+                        arg,
+                        script_path,
+                        allowed.join(", ")
+                    ));
+                }
+            }
         }
-    } else if !subcommand.is_empty() {
+    } else if risk_level == "readonly" && !args.is_empty() {
         return Err(anyhow::anyhow!("脚本 {} 仅允许无参数执行", script_path));
     }
 
@@ -755,12 +868,36 @@ pub async fn load_verified_readonly_script(
     let actual_sha = sha256_hex(content.as_bytes());
     if actual_sha != expected_sha {
         return Err(anyhow::anyhow!(
-            "脚本 {} 内容哈希校验失败（已失效），请超级管理员重新审核定级",
+            "脚本 {} 内容哈希校验失败（已失效），请管理员重新审核定级",
             script_path
         ));
     }
 
-    Ok((interpreter, content, timeout_secs.clamp(10, 180) as u64))
+    Ok((
+        interpreter,
+        content,
+        actual_sha,
+        timeout_secs.clamp(10, 300) as u64,
+        risk_level,
+    ))
+}
+
+/// 获取经审批的只读脚本源码并实时核验 SHA-256（兼容封装）
+pub async fn load_verified_readonly_script(
+    pool: &SqlitePool,
+    skill_name: &str,
+    script_path: &str,
+    subcommand: &str,
+) -> anyhow::Result<(String, String, u64)> {
+    let sub = subcommand.trim();
+    let args: Vec<String> = if sub.is_empty() {
+        Vec::new()
+    } else {
+        vec![sub.to_string()]
+    };
+    let (interpreter, content, _sha, timeout_secs, _risk) =
+        load_verified_executable_script(pool, skill_name, script_path, &args, false).await?;
+    Ok((interpreter, content, timeout_secs))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

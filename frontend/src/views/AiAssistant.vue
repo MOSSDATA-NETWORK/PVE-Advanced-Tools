@@ -14,7 +14,11 @@ const router = useRouter()
 
 const activeTab = computed(() => aiSection(route.query.tab))
 const historyModalOpen = ref(false)
-const approvalDockCollapsed = ref(false)
+const approvalModalOpen = ref(false)
+const approvalModalActiveId = ref<number | null>(null)
+const expandedApprovalPreviews = ref<Record<number, boolean>>({})
+const pendingApprovalSectionRef = ref<HTMLElement | null>(null)
+let seenPendingApprovalIds = new Set<number>()
 
 const isSuperAdmin = computed(() => hasMinRole('super_admin'))
 const isAdmin = computed(() => hasMinRole('admin'))
@@ -300,6 +304,133 @@ const pendingSessionApprovals = computed(() =>
   sessionApprovals.value.filter(a => a.status === 'pending')
 )
 
+const activeModalApprovalIndex = computed(() => {
+  const list = pendingSessionApprovals.value
+  if (list.length === 0) return -1
+  const idx = list.findIndex(a => a.id === approvalModalActiveId.value)
+  return idx >= 0 ? idx : 0
+})
+
+const activeModalApproval = computed(() => {
+  const idx = activeModalApprovalIndex.value
+  return idx >= 0 ? pendingSessionApprovals.value[idx] : null
+})
+
+const PREVIEW_COLLAPSED_LINES = 8
+const PREVIEW_COLLAPSED_CHARS = 520
+
+function isApprovalPreviewLong(text: string | null | undefined): boolean {
+  const s = String(text || '')
+  if (s.length > PREVIEW_COLLAPSED_CHARS) return true
+  return s.split('\n').length > PREVIEW_COLLAPSED_LINES
+}
+
+function displayApprovalPreview(ap: any): string {
+  const s = String(ap?.preview_text || '')
+  if (!s || expandedApprovalPreviews.value[ap.id] || !isApprovalPreviewLong(s)) return s
+  const lines = s.split('\n')
+  let cut = lines.slice(0, PREVIEW_COLLAPSED_LINES).join('\n')
+  if (cut.length > PREVIEW_COLLAPSED_CHARS) {
+    cut = cut.slice(0, PREVIEW_COLLAPSED_CHARS)
+  }
+  return `${cut}\n…`
+}
+
+function toggleApprovalPreview(id: number) {
+  expandedApprovalPreviews.value[id] = !expandedApprovalPreviews.value[id]
+}
+
+function approvalKindText(kind: string): string {
+  const map: Record<string, string> = {
+    'session.tenant_auth': '租户限时授权 (QGA/截屏)',
+    'host.action': '宿主机写操作',
+    'host.skill_script': 'Skill 写脚本执行',
+    'host.command': '宿主机受控命令',
+    'host.file_write': '宿主机文件写入',
+    'fleet.rollout': '多机金丝雀灰度',
+    'fleet.rollout_continue': '放行剩余灰度主机',
+    'vm.lifecycle': 'VM 电源控制',
+    'vm.rescue_iso': 'VM 挂载救援 ISO',
+    'vm.rescue_restore': 'VM 恢复启动顺序',
+    'vm.qga_fix': 'VM QGA 修复',
+    'ai.vm.rescue_iso': 'VM 挂载救援 ISO',
+    'ai.vm.rescue_restore': 'VM 恢复启动顺序',
+  }
+  if (map[kind]) return map[kind]
+  if (kind?.startsWith('ai.vm.')) return `VM 操作 (${kind.slice(6)})`
+  return kind || '写操作授权'
+}
+
+function approvalTargetLabel(ap: any): string {
+  const parts: string[] = []
+  if (ap?.target_host_name) parts.push(ap.target_host_name)
+  else if (ap?.target_host_id) parts.push(`主机 #${ap.target_host_id}`)
+  if (ap?.target_vmid) parts.push(`VM ${ap.target_vmid}`)
+  return parts.join(' · ')
+}
+
+function openApprovalModal(approvalId?: number | null) {
+  const list = pendingSessionApprovals.value
+  if (list.length === 0) return
+  const target = approvalId && list.some(a => a.id === approvalId) ? approvalId : list[0].id
+  approvalModalActiveId.value = target
+  approvalModalOpen.value = true
+}
+
+function closeApprovalModal() {
+  if (decidingId.value !== null) return
+  approvalModalOpen.value = false
+}
+
+function scrollToPendingApproval(smooth = true) {
+  nextTick(() => {
+    const container = chatBodyRef.value
+    const target = pendingApprovalSectionRef.value
+    if (!container) return
+    if (target) {
+      const containerRect = container.getBoundingClientRect()
+      const targetRect = target.getBoundingClientRect()
+      const nextTop = container.scrollTop + (targetRect.top - containerRect.top) - 12
+      container.scrollTo({
+        top: Math.max(0, nextTop),
+        behavior: smooth ? 'smooth' : 'auto',
+      })
+    } else {
+      container.scrollTo({
+        top: container.scrollHeight,
+        behavior: smooth ? 'smooth' : 'auto',
+      })
+    }
+  })
+}
+
+watch(
+  () => pendingSessionApprovals.value.map(a => a.id),
+  (ids, prevIds) => {
+    if (ids.length === 0) {
+      seenPendingApprovalIds = new Set<number>()
+      approvalModalOpen.value = false
+      approvalModalActiveId.value = null
+      return
+    }
+    const hasNewId = ids.some(id => !seenPendingApprovalIds.has(id))
+    const grew = ids.length > (prevIds?.length || 0)
+    seenPendingApprovalIds = new Set<number>(ids)
+    if (approvalModalOpen.value && (approvalModalActiveId.value === null || !ids.includes(approvalModalActiveId.value))) {
+      approvalModalActiveId.value = ids[0]
+    }
+    if (hasNewId || grew) {
+      scrollToPendingApproval(true)
+    }
+  }
+)
+
+function onGlobalKeydown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape' && approvalModalOpen.value) {
+    closeApprovalModal()
+  }
+}
+
 const pendingApprovalsCount = computed(() =>
   globalApprovals.value.filter(a => a.status === 'pending').length
 )
@@ -345,9 +476,9 @@ async function setApprovalMode(mode: 'ask' | 'auto') {
     if (sessionDetail.value?.approval_mode !== mode) return
   }
   if (mode === 'auto') {
-    showToast('已切换为「无需审批」：写操作将自动审计放行（安全红线仍生效）')
+    showToast('已切换为「无需审批」：写操作与写脚本将自动审计放行（安全红线仍生效）')
   } else {
-    showToast('已切换为「请求授权」：写操作将在对话内弹出确认卡')
+    showToast('已切换为「请求授权」：写操作与写脚本将请求您的授权确认')
   }
 }
 
@@ -425,6 +556,9 @@ async function selectSession(id: number) {
   if (mobileSessionsOpen.value) toggleSessionMenu(false)
   outputModal.value.open = false
   outputModal.value.data = null
+  approvalModalOpen.value = false
+  approvalModalActiveId.value = null
+  seenPendingApprovalIds = new Set<number>()
   // 先清空旧会话本地状态，杜绝切换瞬间轮询拿旧会话 lastId 拉新会话导致消息混串
   sessionDetail.value = null
   messages.value = []
@@ -432,7 +566,11 @@ async function selectSession(id: number) {
   sessionRollouts.value = []
   chatErr.value = ''
   await fetchSessionDetail(id, false)
-  scrollToBottom()
+  if (pendingSessionApprovals.value.length > 0) {
+    scrollToPendingApproval(false)
+  } else {
+    scrollToBottom()
+  }
 }
 
 async function fetchSessionDetail(id: number, incremental: boolean) {
@@ -684,6 +822,11 @@ async function loadGlobalApprovalsAndRollouts() {
 
 async function handleApprovalDecision(approvalId: number, approve: boolean) {
   if (decidingId.value) return
+  const wasModalOpen = approvalModalOpen.value
+  const currentIds = pendingSessionApprovals.value.map(a => a.id)
+  const curIdx = currentIds.indexOf(approvalId)
+  const nextCandidateId =
+    curIdx >= 0 ? (currentIds[curIdx + 1] ?? currentIds[curIdx - 1] ?? null) : null
   decidingId.value = approvalId
   try {
     const note = approvalNotes.value[approvalId] || ''
@@ -694,6 +837,17 @@ async function handleApprovalDecision(approvalId: number, approve: boolean) {
       showToast(approve ? '已批准并开始执行' : '已拒绝该提议')
       if (activeSessionId.value) await fetchSessionDetail(activeSessionId.value, false)
       await loadGlobalApprovalsAndRollouts()
+      if (wasModalOpen) {
+        const remaining = pendingSessionApprovals.value
+        if (remaining.length === 0) {
+          approvalModalOpen.value = false
+          approvalModalActiveId.value = null
+        } else if (nextCandidateId && remaining.some(a => a.id === nextCandidateId)) {
+          approvalModalActiveId.value = nextCandidateId
+        } else {
+          approvalModalActiveId.value = remaining[0].id
+        }
+      }
     }
   } finally {
     decidingId.value = null
@@ -1059,7 +1213,7 @@ async function removeSkill(sk: any) {
 }
 
 async function restoreBuiltinSkills() {
-  if (!(await appConfirm('将恢复内置的 pve-high-density-ops 与 pve-api-timeout-opt 两个脱敏 Skill 及其默认只读安全定级，继续吗？'))) return
+  if (!(await appConfirm('将恢复内置的 pve-high-density-ops 与 pve-api-timeout-opt 两个脱敏 Skill 及其默认安全定级，继续吗？'))) return
   const res = await aiApi.seedBuiltinSkills()
   if (res.ok) {
     skillMsg.value = res.message || '已恢复内置 Skill'
@@ -1155,16 +1309,38 @@ function skillDisplayTitle(name: string) {
   return titles[name] || name
 }
 
+const scriptRiskOptions = [
+  { value: 'unclassified', label: '未定级（不可执行）' },
+  { value: 'readonly', label: '只读诊断脚本（直接执行）' },
+  { value: 'mutating', label: '写操作脚本（审批 / 无需审批执行）' },
+  { value: 'blocked', label: '禁止执行' },
+]
+
+function scriptRiskBadgeClass(level: string): string {
+  if (level === 'readonly') return 'badge-green'
+  if (level === 'mutating') return 'badge-blue'
+  if (level === 'blocked') return 'badge-red'
+  return 'badge-orange'
+}
+
+function scriptRiskBadgeText(level: string): string {
+  if (level === 'readonly') return '只读可执行'
+  if (level === 'mutating') return '写操作（需审批）'
+  if (level === 'blocked') return '禁止执行'
+  return '未定级'
+}
+
 function scriptDisplayHint(relPath: string) {
   const hints: Record<string, string> = {
     'scripts/diagnose_pve_api.py': '只读 API / QMP / 脏页与日志延迟诊断脚本，可安全供 AI 直接调用',
     'scripts/pve_high_density_diag.sh': '只读全栈体检脚本，默认仅放行 static / net / history / capture 四个低开销子命令',
-    'scripts/apply_pve_api_opt.sh': '高危系统变更脚本，平台强制禁止 AI 自动执行，仅作人工审阅参考',
+    'scripts/apply_pve_api_opt.sh': '系统源码与参数调优写脚本（默认定级为写操作可执行，走审批卡或无需审批模式执行，执行前自动备份）',
   }
   return hints[relPath] || ''
 }
 
 onMounted(async () => {
+  window.addEventListener('keydown', onGlobalKeydown)
   if (route.query.tab === 'approvals') historyModalOpen.value = true
   await Promise.all([loadHosts(), loadProvidersAndSettings(), loadSkills(), loadGlobalApprovalsAndRollouts()])
 
@@ -1191,6 +1367,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onGlobalKeydown)
   ghModal.value.github_token = ''
   providerModal.value.form.api_key = ''
   if (pollTimer) {
@@ -1323,6 +1500,26 @@ onBeforeUnmount(() => {
           <button class="btn btn-sm btn-danger" @click="updateCurrentSessionField({ revoke_qga_auth: true })">立即撤销</button>
         </div>
 
+        <!-- 顶部紧凑待授权提示条（仅在当前会话有待审批项时展示，不挤占底部输入框） -->
+        <div v-if="pendingSessionApprovals.length > 0" class="ai-pending-banner" role="status" aria-live="polite">
+          <div class="ai-pending-banner-main">
+            <span class="ai-pending-dot" aria-hidden="true"></span>
+            <span class="ai-pending-banner-text">
+              <strong>待授权确认（{{ pendingSessionApprovals.length }} 项）：</strong>{{ pendingSessionApprovals[0].title }}
+            </span>
+          </div>
+          <div class="ai-pending-banner-ops">
+            <button type="button" class="ai-banner-btn" @click="scrollToPendingApproval(true)">定位卡片</button>
+            <button type="button" class="ai-banner-btn primary" @click="openApprovalModal(pendingSessionApprovals[0].id)">弹窗审批</button>
+          </div>
+        </div>
+
+        <!-- 其他会话存在待审批提示条 -->
+        <div v-if="otherSessionsPendingCount > 0" class="ai-other-pending-bar" @click="openHistoryModal">
+          <span>另有 {{ otherSessionsPendingCount }} 条其他会话的待审批操作</span>
+          <span class="ai-other-pending-link">查看 ›</span>
+        </div>
+
         <!-- 消息流 -->
         <div ref="chatBodyRef" class="ai-chat-body">
           <div v-if="!sessionDetail || messages.length === 0" class="ai-welcome">
@@ -1382,7 +1579,70 @@ onBeforeUnmount(() => {
             </div>
           </template>
 
-          <!-- 会话内已处理/执行中的审批卡（待审批项直接在底部对话弹层醒目弹出） -->
+          <!-- 流内待审批卡片（自然衔接在最新消息后，随消息流整体顺滑滚动） -->
+          <div v-if="pendingSessionApprovals.length > 0" ref="pendingApprovalSectionRef" class="ai-pending-stream-group">
+            <div
+              v-for="ap in pendingSessionApprovals"
+              :id="'ai-approval-card-' + ap.id"
+              :key="'ap-pending-' + ap.id"
+              class="ai-approval-card pending"
+            >
+              <div class="ai-approval-head">
+                <div class="ai-approval-title-group">
+                  <span class="badge" :class="ap.risk_level === 'high' ? 'badge-red' : 'badge-orange'">
+                    {{ ap.risk_level === 'high' ? '高风险授权' : '写操作授权' }}
+                  </span>
+                  <strong class="ai-approval-title">#{{ ap.id }} {{ ap.title }}</strong>
+                </div>
+                <div class="ai-approval-head-right">
+                  <span class="ai-muted">发起：{{ ap.requester_username }}</span>
+                  <button type="button" class="btn btn-sm ai-approval-expand-btn" @click="openApprovalModal(ap.id)">
+                    全屏查看/审批
+                  </button>
+                </div>
+              </div>
+              <div v-if="approvalTargetLabel(ap) || ap.kind" class="ai-approval-tags">
+                <span v-if="approvalTargetLabel(ap)" class="ai-approval-chip">{{ approvalTargetLabel(ap) }}</span>
+                <span v-if="ap.kind" class="ai-approval-chip">{{ approvalKindText(ap.kind) }}</span>
+              </div>
+              <div class="ai-approval-preview-wrap">
+                <pre class="ai-approval-preview">{{ displayApprovalPreview(ap) }}</pre>
+                <div v-if="isApprovalPreviewLong(ap.preview_text)" class="ai-preview-toggle-row">
+                  <button type="button" class="ai-link-btn" @click="toggleApprovalPreview(ap.id)">
+                    {{ expandedApprovalPreviews[ap.id] ? '收起预览' : '展开全部预览' }}
+                  </button>
+                </div>
+              </div>
+              <div v-if="ap.rollback_note" class="ai-approval-meta">回滚说明：{{ ap.rollback_note }}</div>
+              <div class="ai-approval-actions">
+                <input
+                  v-model="approvalNotes[ap.id]"
+                  class="ai-mini-input ai-approval-note-input"
+                  placeholder="审批备注（可选）"
+                />
+                <div class="ai-approval-btn-pair">
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-danger ai-approval-action-btn"
+                    :disabled="decidingId === ap.id"
+                    @click="handleApprovalDecision(ap.id, false)"
+                  >
+                    拒绝
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-primary ai-approval-action-btn"
+                    :disabled="decidingId === ap.id"
+                    @click="handleApprovalDecision(ap.id, true)"
+                  >
+                    {{ decidingId === ap.id ? '处理中...' : '批准执行' }}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 会话内已处理/执行中的审批卡 -->
           <div
             v-for="ap in sessionApprovals.filter(a => a.status !== 'pending').slice(0, 6)"
             :key="'ap-done-' + ap.id"
@@ -1439,63 +1699,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- 其他会话存在待审批提示条 -->
-        <div v-if="otherSessionsPendingCount > 0" class="ai-other-pending-bar" @click="openHistoryModal">
-          <span>另有 {{ otherSessionsPendingCount }} 条其他会话的待审批操作</span>
-          <span class="ai-other-pending-link">查看 ›</span>
-        </div>
-
-        <!-- 对话内弹出式待审批面板（直接浮在输入栏上方，无需跳转页面） -->
-        <div v-if="pendingSessionApprovals.length > 0" class="ai-inline-approval-dock">
-          <div class="ai-dock-header" @click="approvalDockCollapsed = !approvalDockCollapsed">
-            <div class="ai-dock-title">
-              <span class="ai-dock-dot"></span>
-              <strong>请求您的授权确认（{{ pendingSessionApprovals.length }} 项待处理）</strong>
-            </div>
-            <button type="button" class="ai-dock-toggle">
-              {{ approvalDockCollapsed ? '展开确认 ▴' : '收起 ▾' }}
-            </button>
-          </div>
-          <div v-if="!approvalDockCollapsed" class="ai-dock-list">
-            <div v-for="ap in pendingSessionApprovals" :key="'dock-ap-' + ap.id" class="ai-dock-item">
-              <div class="ai-approval-head">
-                <div>
-                  <span class="badge" :class="ap.risk_level === 'high' ? 'badge-red' : 'badge-orange'">
-                    {{ ap.risk_level === 'high' ? '高风险授权' : '写操作授权' }}
-                  </span>
-                  <strong style="margin-left: 8px;">#{{ ap.id }} {{ ap.title }}</strong>
-                </div>
-                <span class="ai-muted">发起：{{ ap.requester_username }}</span>
-              </div>
-              <pre class="ai-approval-preview">{{ ap.preview_text }}</pre>
-              <div class="ai-approval-meta">回滚说明：{{ ap.rollback_note }}</div>
-              <div class="ai-approval-actions">
-                <input
-                  v-model="approvalNotes[ap.id]"
-                  class="ai-mini-input"
-                  style="flex: 1; min-width: 140px;"
-                  placeholder="审批备注（可选）"
-                />
-                <button
-                  class="btn btn-sm btn-primary"
-                  :disabled="decidingId === ap.id"
-                  @click="handleApprovalDecision(ap.id, true)"
-                >
-                  {{ decidingId === ap.id ? '处理中...' : '批准执行' }}
-                </button>
-                <button
-                  class="btn btn-sm btn-danger"
-                  :disabled="decidingId === ap.id"
-                  @click="handleApprovalDecision(ap.id, false)"
-                >
-                  拒绝
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div v-if="chatErr" class="ai-err-bar" style="margin: 0 12px 8px;">{{ chatErr }}</div>
+        <div v-if="chatErr" class="ai-err-bar ai-chat-err-bar">{{ chatErr }}</div>
 
         <!-- 权限模式切换条（请求授权 / 无需审批，常驻可见）+ 底部输入栏 -->
         <div class="ai-composer-wrap">
@@ -1514,14 +1718,14 @@ onBeforeUnmount(() => {
                 class="ai-perm-btn auto"
                 :class="{ active: currentChatConfig.approval_mode === 'auto' }"
                 :disabled="!canUseAutoApprove"
-                :title="canUseAutoApprove ? '写操作/QGA 自动审计放行，高危拦截与脱敏红线仍强制生效' : '全局策略已禁止无需审批模式'"
+                :title="canUseAutoApprove ? '写操作/写脚本/QGA 自动审计放行，高危拦截与脱敏红线仍强制生效' : '全局策略已禁止无需审批模式'"
                 @click="setApprovalMode('auto')"
               >
                 ⚡ 无需审批
               </button>
             </div>
             <span class="ai-perm-hint" :class="{ warn: currentChatConfig.approval_mode === 'auto' }">
-              {{ currentChatConfig.approval_mode === 'auto' ? '写操作/QGA 自动审计放行（安全红线仍生效）' : '所有写操作将在对话内弹出确认' }}
+              {{ currentChatConfig.approval_mode === 'auto' ? '写操作/写脚本/QGA 自动审计放行（安全红线仍生效）' : '写操作与写脚本将在对话流与顶部提示中请求确认' }}
             </span>
             <div class="ai-perm-models">
               <AppleSelect
@@ -1734,7 +1938,7 @@ onBeforeUnmount(() => {
             <h3>已安装的 PVE 运维 Skill</h3>
             <div class="ai-muted">
               支持从 GitHub 下载或上传标准 <code>SKILL.md + references/ + scripts/</code> ZIP 包，下载后可随时启用或停用。
-              新导入脚本默认「未定级不可执行」，审核定级为只读并锁定 SHA-256 后即可供 AI 调用。
+              新导入脚本默认「未定级不可执行」，审核定级为只读或写操作并锁定 SHA-256 后即可供 AI 调用。
             </div>
           </div>
           <div class="card-header-actions">
@@ -1785,8 +1989,8 @@ onBeforeUnmount(() => {
                   <div class="ai-script-meta">
                     <code class="ai-script-path">{{ sc.rel_path }}</code>
                     <span class="badge badge-gray no-dot">{{ sc.interpreter }}</span>
-                    <span class="badge" :class="sc.risk_level === 'readonly' ? 'badge-green' : sc.risk_level === 'blocked' ? 'badge-red' : 'badge-orange'">
-                      {{ sc.risk_level === 'readonly' ? '只读可执行' : sc.risk_level === 'blocked' ? '禁止执行' : '未定级' }}
+                    <span class="badge" :class="scriptRiskBadgeClass(sc.risk_level)">
+                      {{ scriptRiskBadgeText(sc.risk_level) }}
                     </span>
                   </div>
                   <span class="ai-script-hash">SHA-256：{{ sc.sha256.slice(0, 12) }}</span>
@@ -1796,11 +2000,7 @@ onBeforeUnmount(() => {
               <div v-if="isAdmin && scriptEdits[sc.id]" class="ai-script-form">
                 <label class="ai-field ai-script-field-risk">
                   <span>执行权限级别</span>
-                  <AppleSelect v-model="scriptEdits[sc.id].risk_level" :options="[
-                    { value: 'unclassified', label: '未定级（不可执行）' },
-                    { value: 'readonly', label: '只读诊断脚本（白名单放行）' },
-                    { value: 'blocked', label: '写操作/高危（禁止 AI 执行）' },
-                  ]" />
+                  <AppleSelect v-model="scriptEdits[sc.id].risk_level" :options="scriptRiskOptions" />
                 </label>
                 <label class="ai-field ai-script-field-sub">
                   <span>允许子命令（逗号分隔，无参留空）</span>
@@ -1816,7 +2016,7 @@ onBeforeUnmount(() => {
                     v-model.number="scriptEdits[sc.id].timeout_secs"
                     type="number"
                     min="10"
-                    max="180"
+                    max="300"
                     class="input"
                   />
                 </label>
@@ -1831,28 +2031,28 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- ==================== 全局执行与灰度记录弹层 ==================== -->
-    <div v-if="historyModalOpen" class="modal-overlay" @click.self="historyModalOpen = false">
-      <div class="modal" style="max-width: 780px; max-height: 85dvh; display: flex; flex-direction: column;">
-        <div class="modal-header">
+    <div v-if="historyModalOpen" class="modal-overlay ai-history-overlay" @click.self="historyModalOpen = false">
+      <div class="modal ai-history-modal">
+        <div class="modal-header ai-history-header">
           <h3>授权执行与多机灰度记录</h3>
           <div style="display: flex; gap: 8px; align-items: center;">
             <button class="btn btn-sm" @click="loadGlobalApprovalsAndRollouts">刷新</button>
             <button class="modal-close" @click="historyModalOpen = false">×</button>
           </div>
         </div>
-        <div class="modal-body" style="overflow-y: auto; display: flex; flex-direction: column; gap: 16px;">
+        <div class="modal-body ai-history-body">
           <div>
             <div class="ai-bar-label" style="margin-bottom: 8px;">写操作与租户授权记录</div>
             <div v-if="globalApprovals.length === 0" class="ai-empty-hint">暂无授权或执行记录</div>
-            <div v-for="ap in globalApprovals" :key="ap.id" class="ai-approval-card" style="margin-bottom: 10px;">
+            <div v-for="ap in globalApprovals" :key="ap.id" class="ai-approval-card" :class="ap.status === 'pending' ? 'pending' : 'done'" style="margin-bottom: 10px;">
               <div class="ai-approval-head">
-                <div>
+                <div class="ai-approval-title-group">
                   <span class="badge" :class="ap.status === 'pending' ? 'badge-orange' : ap.status === 'executed' ? 'badge-green' : ap.status === 'failed' || ap.status === 'rejected' ? 'badge-red' : 'badge-gray'">
                     {{ statusBadgeText(ap.status) }}
                   </span>
-                  <strong style="margin-left: 8px;">#{{ ap.id }} {{ ap.title }}</strong>
+                  <strong class="ai-approval-title">#{{ ap.id }} {{ ap.title }}</strong>
                 </div>
-                <div style="display: flex; gap: 8px; align-items: center;">
+                <div class="ai-approval-head-right">
                   <span class="ai-muted">发起：{{ ap.requester_username }} · {{ formatTime(ap.created_at) }}</span>
                   <button
                     v-if="ap.session_id"
@@ -1863,15 +2063,26 @@ onBeforeUnmount(() => {
                   </button>
                 </div>
               </div>
-              <pre class="ai-approval-preview">{{ ap.preview_text }}</pre>
+              <div class="ai-approval-preview-wrap">
+                <pre class="ai-approval-preview">{{ displayApprovalPreview(ap) }}</pre>
+                <div v-if="isApprovalPreviewLong(ap.preview_text)" class="ai-preview-toggle-row">
+                  <button type="button" class="ai-link-btn" @click="toggleApprovalPreview(ap.id)">
+                    {{ expandedApprovalPreviews[ap.id] ? '收起预览' : '展开全部预览' }}
+                  </button>
+                </div>
+              </div>
               <div class="ai-approval-meta">
                 回滚说明：{{ ap.rollback_note }}
                 <template v-if="ap.result_text"> · 结果：{{ ap.result_text }}</template>
               </div>
               <div v-if="ap.status === 'pending'" class="ai-approval-actions">
-                <input v-model="approvalNotes[ap.id]" class="ai-mini-input" style="flex: 1;" placeholder="审批备注（可选）" />
-                <button class="btn btn-sm btn-primary" :disabled="decidingId === ap.id" @click="handleApprovalDecision(ap.id, true)">批准执行</button>
-                <button class="btn btn-sm btn-danger" :disabled="decidingId === ap.id" @click="handleApprovalDecision(ap.id, false)">拒绝</button>
+                <input v-model="approvalNotes[ap.id]" class="ai-mini-input ai-approval-note-input" placeholder="审批备注（可选）" />
+                <div class="ai-approval-btn-pair">
+                  <button type="button" class="btn btn-sm btn-danger ai-approval-action-btn" :disabled="decidingId === ap.id" @click="handleApprovalDecision(ap.id, false)">拒绝</button>
+                  <button type="button" class="btn btn-sm btn-primary ai-approval-action-btn" :disabled="decidingId === ap.id" @click="handleApprovalDecision(ap.id, true)">
+                    {{ decidingId === ap.id ? '处理中...' : '批准执行' }}
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -2186,6 +2397,119 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
+
+    <!-- ==================== 独立待审批确认弹层（桌面居中 / 移动端底部抽屉） ==================== -->
+    <div
+      v-if="approvalModalOpen && activeModalApproval"
+      class="ai-approval-modal-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-label="授权确认"
+      @click.self="closeApprovalModal"
+    >
+      <div class="ai-approval-sheet">
+        <div class="ai-approval-sheet-header">
+          <div class="ai-approval-sheet-handle" aria-hidden="true"></div>
+          <div class="ai-approval-sheet-top">
+            <h3>授权确认（当前第 {{ activeModalApprovalIndex + 1 }} / {{ pendingSessionApprovals.length }} 项）</h3>
+            <button
+              type="button"
+              class="modal-close"
+              aria-label="关闭授权确认"
+              :disabled="decidingId !== null"
+              @click="closeApprovalModal"
+            >
+              ×
+            </button>
+          </div>
+          <div v-if="pendingSessionApprovals.length > 1" class="ai-approval-sheet-tabs">
+            <button
+              v-for="(item, idx) in pendingSessionApprovals"
+              :key="'sheet-tab-' + item.id"
+              type="button"
+              class="ai-approval-sheet-tab"
+              :class="{ active: item.id === activeModalApproval.id }"
+              @click="approvalModalActiveId = item.id"
+            >
+              <span class="ai-sheet-tab-dot" :class="item.risk_level === 'high' ? 'high' : 'medium'"></span>
+              <span class="ai-sheet-tab-label">#{{ item.id }} {{ item.title }}</span>
+              <span class="ai-sheet-tab-idx">{{ idx + 1 }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="ai-approval-sheet-body">
+          <div class="ai-approval-sheet-title-row">
+            <span class="badge" :class="activeModalApproval.risk_level === 'high' ? 'badge-red' : 'badge-orange'">
+              {{ activeModalApproval.risk_level === 'high' ? '高风险授权' : '写操作授权' }}
+            </span>
+            <strong class="ai-approval-sheet-title">#{{ activeModalApproval.id }} {{ activeModalApproval.title }}</strong>
+          </div>
+
+          <div class="ai-approval-meta-grid">
+            <div v-if="approvalTargetLabel(activeModalApproval)" class="ai-approval-meta-pill">
+              <span class="ai-approval-meta-k">目标</span>
+              <span class="ai-approval-meta-v">{{ approvalTargetLabel(activeModalApproval) }}</span>
+            </div>
+            <div class="ai-approval-meta-pill">
+              <span class="ai-approval-meta-k">类型</span>
+              <span class="ai-approval-meta-v">{{ approvalKindText(activeModalApproval.kind) }}</span>
+            </div>
+            <div class="ai-approval-meta-pill">
+              <span class="ai-approval-meta-k">发起人</span>
+              <span class="ai-approval-meta-v">{{ activeModalApproval.requester_username }}</span>
+            </div>
+            <div v-if="activeModalApproval.created_at" class="ai-approval-meta-pill">
+              <span class="ai-approval-meta-k">时间</span>
+              <span class="ai-approval-meta-v">{{ formatTime(activeModalApproval.created_at) }}</span>
+            </div>
+          </div>
+
+          <div class="ai-approval-sheet-section">
+            <div class="ai-bar-label">命令 / 执行内容预览</div>
+            <pre class="ai-approval-sheet-pre">{{ activeModalApproval.preview_text }}</pre>
+          </div>
+
+          <div v-if="activeModalApproval.evidence_summary" class="ai-approval-sheet-section">
+            <div class="ai-bar-label">诊断依据</div>
+            <div class="ai-approval-sheet-note-box">{{ activeModalApproval.evidence_summary }}</div>
+          </div>
+
+          <div v-if="activeModalApproval.rollback_note" class="ai-approval-sheet-section">
+            <div class="ai-bar-label">回滚说明</div>
+            <div class="ai-approval-sheet-note-box">{{ activeModalApproval.rollback_note }}</div>
+          </div>
+
+          <label class="ai-field">
+            <span>审批备注（可选）</span>
+            <input
+              v-model="approvalNotes[activeModalApproval.id]"
+              class="input"
+              placeholder="填写审批备注或变更说明（可选）"
+            />
+          </label>
+        </div>
+
+        <div class="ai-approval-sheet-footer">
+          <button
+            type="button"
+            class="btn btn-danger ai-sheet-btn"
+            :disabled="decidingId === activeModalApproval.id"
+            @click="handleApprovalDecision(activeModalApproval.id, false)"
+          >
+            {{ decidingId === activeModalApproval.id ? '处理中...' : '拒绝' }}
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary ai-sheet-btn"
+            :disabled="decidingId === activeModalApproval.id"
+            @click="handleApprovalDecision(activeModalApproval.id, true)"
+          >
+            {{ decidingId === activeModalApproval.id ? '处理中...' : '批准执行' }}
+          </button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -2198,7 +2522,7 @@ onBeforeUnmount(() => {
   gap: 16px;
   padding-bottom: 28px;
 }
-.ai-topbar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+.ai-topbar { flex-shrink: 0; display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .ai-pending-count { background: var(--red); color: #fff; font-size: 11px; padding: 1px 6px; border-radius: 999px; font-weight: 600; }
 .ai-usage-pill { font-size: 12px; color: var(--text-secondary); background: rgba(142, 142, 147, 0.12); padding: 5px 11px; border-radius: 999px; white-space: nowrap; }
 .ai-history-btn { border: 1px solid rgba(0,0,0,0.1); background: #fff; color: var(--text-primary); font-size: 12px; font-weight: 500; padding: 5px 12px; border-radius: 999px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
@@ -2356,7 +2680,7 @@ onBeforeUnmount(() => {
   background-position: right 10px center;
 }
 
-.ai-chat-shell { display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 16px; height: calc(100dvh - 122px); min-height: 560px; position: relative; }
+.ai-chat-shell { display: grid; grid-template-columns: 280px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); gap: 16px; height: calc(100dvh - 122px); min-height: 560px; position: relative; }
 .ai-session-pane { background: var(--surface, #fff); border: 1px solid var(--border, rgba(0,0,0,0.08)); border-radius: 16px; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 2px 10px rgba(0,0,0,0.03); }
 .ai-session-head { padding: 11px 14px; border-bottom: 1px solid var(--border, rgba(0,0,0,0.06)); display: flex; gap: 8px; }
 .ai-session-list { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
@@ -2371,7 +2695,7 @@ onBeforeUnmount(() => {
 .ai-icon-btn:hover { background: rgba(0,0,0,0.06); color: var(--text-primary); }
 .ai-icon-btn.danger:hover { color: var(--red); }
 
-.ai-chat-main { background: var(--surface, #fff); border: 1px solid var(--border, rgba(0,0,0,0.08)); border-radius: 16px; display: flex; flex-direction: column; overflow: hidden; min-width: 0; box-shadow: 0 2px 10px rgba(0,0,0,0.03); }
+.ai-chat-main { background: var(--surface, #fff); border: 1px solid var(--border, rgba(0,0,0,0.08)); border-radius: 16px; display: flex; flex-direction: column; overflow: hidden; min-width: 0; min-height: 0; box-shadow: 0 2px 10px rgba(0,0,0,0.03); }
 /* 页面内普通下拉与 .input 输入框同高 */
 .ai-page :deep(.apple-select-trigger) { box-sizing: border-box; height: 40px; min-height: 40px; padding-top: 0; padding-bottom: 0; }
 /* 顶栏下拉与「限定 VMID」输入框保持同一高度、圆角和底色 */
@@ -2383,20 +2707,88 @@ onBeforeUnmount(() => {
 .ai-page .ai-bar-select :deep(.apple-select-trigger:focus-visible) { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(0, 122, 255, 0.14); }
 .ai-context-bar .ai-mini-input { box-sizing: border-box; }
 .ai-perm-models { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.ai-context-bar { padding: 11px 16px; border-bottom: 1px solid var(--border, rgba(0,0,0,0.06)); display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; background: rgba(245, 245, 247, 0.65); }
+.ai-context-bar { flex-shrink: 0; padding: 11px 16px; border-bottom: 1px solid var(--border, rgba(0,0,0,0.06)); display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; background: rgba(245, 245, 247, 0.65); }
 .ai-mobile-sessions-btn { display: none; }
 .ai-session-head .btn, .ai-context-bar .ai-mobile-sessions-btn { box-sizing: border-box; height: 34px; min-height: 34px; padding-top: 0; padding-bottom: 0; align-items: center; justify-content: center; }
 .ai-mini-select, .ai-mini-input { height: 34px; border: 1px solid rgba(0,0,0,0.13); border-radius: 9px; padding: 0 10px; font-size: 13px; background: #fff; color: var(--text-primary); outline: none; transition: border-color 0.15s, box-shadow 0.15s; }
 .ai-mini-select:hover, .ai-mini-input:hover { border-color: rgba(0,0,0,0.24); }
 .ai-mini-select:focus, .ai-mini-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(0, 122, 255, 0.14); }
 .ai-mini-input { width: 142px; }
-.ai-multi-host-bar { padding: 9px 16px; border-bottom: 1px solid var(--border, rgba(0,0,0,0.06)); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.ai-multi-host-bar { flex-shrink: 0; padding: 9px 16px; border-bottom: 1px solid var(--border, rgba(0,0,0,0.06)); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .ai-host-chip { border: 1px solid rgba(0,0,0,0.12); background: #fff; border-radius: 999px; padding: 4px 11px; font-size: 12px; cursor: pointer; transition: all 0.15s; }
 .ai-host-chip:hover { border-color: var(--accent); color: var(--accent); }
 .ai-host-chip.selected { background: var(--accent); color: #fff; border-color: var(--accent); }
-.ai-qga-banner { padding: 9px 16px; background: rgba(255, 149, 0, 0.12); color: #9a5700; font-size: 12.5px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+.ai-qga-banner { flex-shrink: 0; padding: 9px 16px; background: rgba(255, 149, 0, 0.12); color: #9a5700; font-size: 12.5px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
 
-.ai-chat-body { flex: 1; overflow-y: auto; padding: 20px 24px; display: flex; flex-direction: column; gap: 14px; }
+/* 对话区顶部紧凑待授权提示条 */
+.ai-pending-banner {
+  flex-shrink: 0;
+  min-height: 40px;
+  padding: 6px 14px;
+  border-bottom: 1px solid rgba(255, 149, 0, 0.28);
+  background: rgba(255, 149, 0, 0.11);
+  color: #8a4b00;
+  font-size: 12.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.ai-pending-banner-main { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+.ai-pending-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--orange, #ff9500);
+  box-shadow: 0 0 0 3px rgba(255, 149, 0, 0.24);
+  flex-shrink: 0;
+  animation: aiPulse 1.6s infinite;
+}
+.ai-pending-banner-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.ai-pending-banner-ops { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.ai-banner-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(138, 75, 0, 0.25);
+  background: rgba(255, 255, 255, 0.92);
+  color: #8a4b00;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+.ai-banner-btn:hover { background: #fff; border-color: rgba(138, 75, 0, 0.45); }
+.ai-banner-btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.ai-banner-btn.primary:hover { opacity: 0.92; }
+
+.ai-other-pending-bar {
+  flex-shrink: 0;
+  padding: 6px 14px;
+  border-bottom: 1px solid rgba(255, 149, 0, 0.18);
+  background: rgba(255, 149, 0, 0.06);
+  color: #9a5700;
+  font-size: 12px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.ai-other-pending-link { font-weight: 600; white-space: nowrap; }
+
+.ai-chat-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  padding: 20px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
 /* 消息超过一屏时禁止纵向压缩：否则工具卡被挤成 2px 细线、气泡留白异常 */
 .ai-chat-body > * { flex-shrink: 0; }
 .ai-welcome { max-width: 720px; width: 100%; margin: auto; padding: 20px 8px; text-align: center; }
@@ -2429,43 +2821,219 @@ onBeforeUnmount(() => {
 
 .ai-sys-event { text-align: center; font-size: 12px; color: var(--text-secondary); padding: 4px 10px; background: rgba(142,142,147,0.1); border-radius: 999px; align-self: center; }
 
-.ai-approval-card { border: 1px solid rgba(255, 149, 0, 0.45); background: #fffbf2; border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
-.ai-approval-card.done { border-color: rgba(0, 0, 0, 0.08); background: #fafafa; }
-.ai-approval-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
-.ai-approval-preview { margin: 0; padding: 10px; background: #fff; border: 1px solid rgba(0,0,0,0.08); border-radius: 8px; font-size: 12px; white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow: auto; }
-.ai-approval-meta { font-size: 12px; color: var(--text-secondary); }
+.ai-pending-stream-group { display: flex; flex-direction: column; gap: 12px; }
+.ai-approval-card { border: 1px solid rgba(255, 149, 0, 0.45); background: #fffbf2; border-radius: 14px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+.ai-approval-card.pending { border: 1.5px solid rgba(255, 149, 0, 0.55); background: #fffdf6; box-shadow: 0 4px 16px rgba(255, 149, 0, 0.1); }
+.ai-approval-card.done { border-color: rgba(0, 0, 0, 0.08); background: #fafafa; padding: 12px; gap: 6px; }
+.ai-approval-head { display: flex; justify-content: space-between; align-items: center; gap: 8px 12px; flex-wrap: wrap; }
+.ai-approval-title-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; flex: 1 1 200px; }
+.ai-approval-title { font-size: 14px; color: var(--text-primary); word-break: break-word; line-height: 1.4; }
+.ai-approval-head-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ai-approval-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+.ai-approval-chip { font-size: 11.5px; padding: 2px 8px; border-radius: 6px; background: rgba(0, 0, 0, 0.055); color: var(--text-secondary); }
+.ai-approval-preview-wrap { display: flex; flex-direction: column; gap: 4px; }
+.ai-approval-preview {
+  margin: 0;
+  padding: 10px 12px;
+  background: #fff;
+  border: 1px solid rgba(0,0,0,0.08);
+  border-radius: 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-x: auto;
+  overflow-y: visible;
+}
+.ai-preview-toggle-row { display: flex; justify-content: flex-end; }
+.ai-approval-meta { font-size: 12px; color: var(--text-secondary); line-height: 1.5; word-break: break-word; }
 .ai-approval-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.ai-approval-note-input { flex: 1 1 180px; width: auto; min-width: 0; }
+.ai-approval-btn-pair { display: flex; gap: 8px; align-items: center; flex-shrink: 0; }
+.ai-approval-action-btn { min-height: 36px; padding: 0 14px; white-space: nowrap; }
 
-/* 对话内弹出式待审批浮层 */
-.ai-other-pending-bar { margin: 0 12px 6px; padding: 7px 12px; border-radius: 10px; background: rgba(255, 149, 0, 0.12); color: #9a5700; font-size: 12px; display: flex; justify-content: space-between; align-items: center; cursor: pointer; }
-.ai-other-pending-link { font-weight: 600; }
-.ai-inline-approval-dock {
-  margin: 0 12px 8px;
-  border: 1.5px solid rgba(255, 149, 0, 0.55);
-  background: #fffdf7;
-  border-radius: 14px;
-  box-shadow: 0 8px 24px rgba(255, 149, 0, 0.14);
+.ai-chat-err-bar { flex-shrink: 0; margin: 0 12px 8px; }
+
+/* 全局执行与灰度记录弹层 */
+.ai-history-modal {
+  max-width: 780px;
+  max-height: 88dvh;
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
 }
-.ai-dock-header {
-  padding: 9px 12px;
-  background: rgba(255, 149, 0, 0.12);
+.ai-history-header { flex-shrink: 0; }
+.ai-history-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
   display: flex;
-  justify-content: space-between;
-  align-items: center;
-  cursor: pointer;
-  font-size: 13px;
-  color: #8a4b00;
+  flex-direction: column;
+  gap: 16px;
+  padding-bottom: calc(20px + env(safe-area-inset-bottom));
 }
-.ai-dock-title { display: flex; align-items: center; gap: 8px; }
-.ai-dock-dot { width: 8px; height: 8px; border-radius: 50%; background: #ff9500; box-shadow: 0 0 0 3px rgba(255, 149, 0, 0.25); }
-.ai-dock-toggle { border: none; background: transparent; color: #8a4b00; font-size: 12px; font-weight: 600; cursor: pointer; }
-.ai-dock-list { max-height: 320px; overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 10px; }
-.ai-dock-item { display: flex; flex-direction: column; gap: 8px; padding-bottom: 10px; border-bottom: 1px solid rgba(0,0,0,0.06); }
-.ai-dock-item:last-child { padding-bottom: 0; border-bottom: none; }
+
+/* 独立待审批确认弹层（桌面居中 / 移动端底部抽屉） */
+.ai-approval-modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1300;
+  background: rgba(0, 0, 0, 0.38);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.ai-approval-sheet {
+  width: 100%;
+  max-width: 680px;
+  max-height: 88dvh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 18px;
+  background: var(--surface, #fff);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.22);
+}
+.ai-approval-sheet-header {
+  flex-shrink: 0;
+  padding: 14px 20px 12px;
+  border-bottom: 1px solid var(--border, rgba(0, 0, 0, 0.08));
+  background: var(--surface, #fff);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ai-approval-sheet-handle {
+  display: none;
+  width: 36px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.16);
+  margin: 0 auto 2px;
+}
+.ai-approval-sheet-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.ai-approval-sheet-top h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: var(--text-primary);
+}
+.ai-approval-sheet-tabs {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  padding-bottom: 2px;
+}
+.ai-approval-sheet-tab {
+  flex-shrink: 0;
+  max-width: 220px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(0, 0, 0, 0.1);
+  background: #f5f5f7;
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+.ai-approval-sheet-tab.active {
+  background: rgba(0, 122, 255, 0.1);
+  border-color: rgba(0, 122, 255, 0.35);
+  color: #0055b3;
+  font-weight: 600;
+}
+.ai-sheet-tab-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--orange, #ff9500);
+}
+.ai-sheet-tab-dot.high { background: var(--red, #ff3b30); }
+.ai-sheet-tab-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-sheet-tab-idx { font-size: 11px; opacity: 0.7; flex-shrink: 0; }
+.ai-approval-sheet-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  padding: 16px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  background: #fbfbfd;
+}
+.ai-approval-sheet-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ai-approval-sheet-title { font-size: 15px; font-weight: 700; color: var(--text-primary); line-height: 1.4; word-break: break-word; }
+.ai-approval-meta-grid { display: flex; flex-wrap: wrap; gap: 8px; }
+.ai-approval-meta-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: #fff;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  font-size: 12px;
+}
+.ai-approval-meta-k { color: var(--text-secondary); }
+.ai-approval-meta-v { color: var(--text-primary); font-weight: 500; }
+.ai-approval-sheet-section { display: flex; flex-direction: column; gap: 6px; }
+.ai-approval-sheet-pre {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: #1d1d1f;
+  color: #f5f5f7;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-x: auto;
+  overflow-y: visible;
+}
+.ai-approval-sheet-note-box {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #fff;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.ai-approval-sheet-footer {
+  flex-shrink: 0;
+  padding: 12px 20px calc(14px + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--border, rgba(0, 0, 0, 0.08));
+  background: var(--surface, #fff);
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+}
+.ai-sheet-btn { min-height: 42px; min-width: 118px; font-size: 14px; font-weight: 600; }
 
 /* 权限模式切换（请求授权 / 无需审批）+ 输入栏容器 */
-.ai-composer-wrap { border-top: 1px solid var(--border, rgba(0,0,0,0.06)); background: #fff; display: flex; flex-direction: column; }
+.ai-composer-wrap { flex-shrink: 0; border-top: 1px solid var(--border, rgba(0,0,0,0.06)); background: #fff; display: flex; flex-direction: column; }
 .ai-perm-bar { padding: 9px 16px 0; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .ai-perm-segment { display: inline-flex; align-items: stretch; box-sizing: border-box; height: 34px; background: rgba(142, 142, 147, 0.14); padding: 3px; border-radius: 9px; gap: 3px; }
 .ai-perm-btn { display: inline-flex; align-items: center; border: none; background: transparent; padding: 0 11px; border-radius: 7px; font-size: 12px; font-weight: 500; color: var(--text-secondary); cursor: pointer; white-space: nowrap; transition: all 0.15s; }
@@ -2721,13 +3289,31 @@ onBeforeUnmount(() => {
   .ai-model-select { min-width: 0; max-width: 100%; flex: 1; }
   .ai-chat-body { padding: 14px; }
   .ai-composer { padding: 8px 12px calc(12px + env(safe-area-inset-bottom)); }
-  .ai-composer textarea { min-height: 76px; }
+  .ai-composer textarea { min-height: 54px; max-height: 130px; }
   .ai-composer-btns .btn { height: 40px; padding: 0 16px; }
   .ai-page { padding-bottom: calc(96px + env(safe-area-inset-bottom)); }
   .ai-section-stack { padding-bottom: calc(110px + env(safe-area-inset-bottom)); }
   .ai-topbar { justify-content: space-between; }
-  .ai-page:has(.ai-chat-shell) { height: calc(100dvh - 68px); padding-bottom: 12px; }
-  .ai-chat-shell { grid-template-columns: 1fr; flex: 1; height: auto; min-height: 460px; }
+  .ai-page:has(.ai-chat-shell) { height: calc(100dvh - 68px); min-height: 0; padding-bottom: 10px; overflow: hidden; }
+  .ai-chat-shell { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr); flex: 1; height: auto; min-height: 0; }
+  .ai-chat-main { min-height: 0; height: 100%; }
+  .ai-pending-banner { padding: 6px 10px; gap: 6px; min-height: 40px; }
+  .ai-banner-btn { height: 30px; padding: 0 9px; font-size: 12px; }
+  .ai-approval-card.pending { padding: 12px; }
+  .ai-approval-actions { flex-direction: column; align-items: stretch; gap: 8px; }
+  .ai-approval-note-input { flex: 0 0 auto; width: 100%; }
+  .ai-approval-btn-pair { width: 100%; display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .ai-approval-action-btn { width: 100%; min-height: 42px; font-size: 14px; justify-content: center; }
+  .ai-approval-expand-btn { min-height: 32px; }
+  .ai-approval-modal-overlay { padding: 0; align-items: flex-end; }
+  .ai-approval-sheet { max-width: 100%; max-height: 90dvh; border-radius: 20px 20px 0 0; }
+  .ai-approval-sheet-handle { display: block; }
+  .ai-approval-sheet-header { padding: 10px 16px 12px; }
+  .ai-approval-sheet-body { padding: 14px 16px; }
+  .ai-approval-sheet-footer { padding: 12px 16px calc(14px + env(safe-area-inset-bottom)); display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .ai-sheet-btn { width: 100%; min-width: 0; min-height: 44px; justify-content: center; }
+  .ai-history-modal { max-height: 90dvh; border-radius: 20px 20px 0 0; padding-bottom: 0; }
+  .ai-history-body { padding: 14px 14px calc(18px + env(safe-area-inset-bottom)); }
   .ai-form-grid-2 { grid-template-columns: 1fr; }
   .ai-settings-grid { grid-template-columns: 1fr; }
   .ai-session-pane {
@@ -2761,6 +3347,5 @@ onBeforeUnmount(() => {
   .ai-context-bar .ai-mini-input { flex: 1 1 140px; width: auto; min-width: 0; }
   .ai-perm-models { width: 100%; margin-left: 0; flex-wrap: nowrap; }
   .ai-perm-models .ai-bar-select, .ai-perm-models .ai-bar-select.ai-model-select { flex: 1 1 0; min-width: 0; max-width: none; }
-  .ai-dock-list { max-height: 42dvh; }
 }
 </style>

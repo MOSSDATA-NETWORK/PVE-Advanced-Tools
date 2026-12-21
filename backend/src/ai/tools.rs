@@ -11,7 +11,10 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::watch;
 
-use crate::ai::approvals::{CreateApprovalInput, validate_iso_volume, validate_qga_fix_command};
+use crate::ai::approvals::{
+    CreateApprovalInput, validate_host_command, validate_host_file_write, validate_iso_volume,
+    validate_qga_fix_command,
+};
 use crate::ai::provider::{ImageAttachment, ProviderConfig, ToolSpec};
 use crate::ai::redact::{IpMapper, IpMode, SecretVault, filter_qm_config_whitelist, sanitize_for_llm};
 use crate::auth::CurrentUser;
@@ -73,13 +76,13 @@ pub fn build_tool_specs(provider: &ProviderConfig, allow_tenant_screenshot: bool
         },
         ToolSpec {
             name: "skill_read".into(),
-            description: "按需读取已安装 PVE 运维 Skill 的文档（如 SKILL.md 或 references/01-api-qmp-and-panel.md）。不返回脚本源码。".into(),
+            description: "按需读取已安装 PVE 运维 Skill 的全部文件（SKILL.md、references/* 含 .patch 补丁，以及 scripts/* 脚本源码）。".into(),
             parameters: json!({
                 "type": "object",
                 "required": ["skill", "path"],
                 "properties": {
                     "skill": {"type": "string", "description": "Skill 名称，如 pve-high-density-ops"},
-                    "path": {"type": "string", "description": "相对路径，如 SKILL.md 或 references/01-api-qmp-and-panel.md"}
+                    "path": {"type": "string", "description": "相对路径，如 SKILL.md、references/01-api-qmp-and-panel.md、references/QemuServer.pm.9.2.18.patch 或 scripts/apply_pve_api_opt.sh"}
                 }
             }),
         },
@@ -315,6 +318,59 @@ pub fn build_tool_specs(provider: &ProviderConfig, allow_tenant_screenshot: bool
                     "command": {"type": "string", "description": "要在客户机内执行的修复命令（会自动包裹 timeout -k 5 25）"},
                     "reason": {"type": "string"},
                     "rollback_note": {"type": "string"}
+                }
+            }),
+        },
+        ToolSpec {
+            name: "propose_skill_script".into(),
+            description: "发起审批卡（无需审批模式下自动审计放行）：在目标宿主机上执行已定级为 mutating 或 readonly 的 Skill 脚本（如 scripts/apply_pve_api_opt.sh，建议先 --dry-run 再 --apply）。支持多参数数组，执行前实时核验 SHA-256 防篡改。".into(),
+            parameters: json!({
+                "type": "object",
+                "required": ["skill", "script", "reason"],
+                "properties": {
+                    "host_id": {"type": "integer", "description": "宿主机 ID（单主机模式可省略）"},
+                    "skill": {"type": "string", "description": "Skill 名称，如 pve-high-density-ops 或 pve-api-timeout-opt"},
+                    "script": {"type": "string", "description": "脚本相对路径，如 scripts/apply_pve_api_opt.sh"},
+                    "args": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选：传给脚本的参数列表，如 [\"--apply\", \"--fix-dirty-sysctl\"]"
+                    },
+                    "subcommand": {"type": "string", "description": "可选：兼容单参数写法；若 args 为空且 subcommand 非空则自动转为单元素数组"},
+                    "reason": {"type": "string", "description": "执行原因与前置诊断依据"},
+                    "rollback_note": {"type": "string", "description": "可选：回滚方案说明"}
+                }
+            }),
+        },
+        ToolSpec {
+            name: "propose_host_command".into(),
+            description: "发起审批卡（无需审批模式下自动审计放行）：在目标 PVE 宿主机上通过受控通道执行通用运维 Bash 命令或多行脚本（支持 systemctl、sysctl、patch、cp/mv/sed/awk、nft/iptables/ip/bridge、qm、pvesh 等；保留底线防毁盘/防窃密/防远程管道执行拦截）。".into(),
+            parameters: json!({
+                "type": "object",
+                "required": ["command", "reason"],
+                "properties": {
+                    "host_id": {"type": "integer", "description": "宿主机 ID（单主机模式可省略）"},
+                    "command": {"type": "string", "description": "要在宿主机上执行的 Bash 命令或脚本（1~8000 字符）"},
+                    "timeout_secs": {"type": "integer", "description": "可选：超时秒数（10~300，默认 120）"},
+                    "reason": {"type": "string", "description": "执行原因与前置诊断依据"},
+                    "rollback_note": {"type": "string", "description": "可选：回滚方案说明"}
+                }
+            }),
+        },
+        ToolSpec {
+            name: "propose_host_file_write".into(),
+            description: "发起审批卡（无需审批模式下自动审计放行）：向目标 PVE 宿主机原子写入/更新 UTF-8 文本文件（自动 mkdir -p、默认 cp -a 备份为 <path>.bak.<时间戳>、同目录临时文件 chmod 后 mv -f 原子替换并输出 sha256sum）。禁止写入 /dev、/proc、/sys、/boot、/etc/shadow、/etc/passwd、authorized_keys。".into(),
+            parameters: json!({
+                "type": "object",
+                "required": ["path", "content", "reason"],
+                "properties": {
+                    "host_id": {"type": "integer", "description": "宿主机 ID（单主机模式可省略）"},
+                    "path": {"type": "string", "description": "宿主机目标绝对路径，如 /etc/sysctl.d/99-pve-opt.conf"},
+                    "content": {"type": "string", "description": "完整 UTF-8 文本内容（最大 256 KiB）"},
+                    "mode": {"type": "string", "description": "可选：3~4 位八进制文件权限，如 0644 或 0755（默认 0644）"},
+                    "backup": {"type": "boolean", "description": "可选：目标文件已存在时是否先备份（默认 true）"},
+                    "reason": {"type": "string", "description": "写入原因与前置诊断依据"},
+                    "rollback_note": {"type": "string", "description": "可选：回滚方案说明"}
                 }
             }),
         },
@@ -1791,6 +1847,341 @@ printf "load=%s | io_psi10=%s | root=%s | thin_max=%s | kvm=%s | pvestatd_fds=%s
                 format!(
                     "已生成 QGA 客户机修复审批卡 #{}（{} VM {}），命令已通过高危拦截校验并冻结签名，等待用户在对话中确认执行。",
                     approval.id, hname, vmid
+                )
+            };
+            let safe_msg = sanitize_for_llm(&raw_msg, ctx.vault, ip_mapper, ctx.ip_mode, false)?.into_inner();
+            let disp_msg = ip_mapper.restore_for_display(&safe_msg);
+            Ok(ToolExecOutput {
+                redacted_text: safe_msg,
+                display_text: disp_msg,
+                tool_output_id: None,
+                images: vec![],
+                created_approval_id: if auto_exec { None } else { Some(approval.id) },
+            })
+        }
+
+        "propose_skill_script" => {
+            let host_id = resolve_target_host_id(ctx, args.get("host_id").and_then(|v| v.as_i64())).await?;
+            let skill = args["skill"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("缺少 skill 参数"))?;
+            let script = args["script"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("缺少 script 参数"))?;
+            let reason = args["reason"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("缺少 reason 参数"))?;
+            let rollback = args
+                .get("rollback_note")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("脚本执行前自动备份原文件，必要时按备份目录恢复并重启对应服务");
+
+            let mut script_args: Vec<String> = args
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|v| v.as_str().unwrap_or("").trim().to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if script_args.is_empty() {
+                if let Some(sub) = args
+                    .get("subcommand")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    script_args.push(sub.to_string());
+                }
+            }
+
+            let (interpreter, _content, expected_sha256, timeout_secs, script_risk) =
+                crate::ai::skills::load_verified_executable_script(
+                    &ctx.state.db,
+                    skill,
+                    script,
+                    &script_args,
+                    true,
+                )
+                .await?;
+
+            let hname = host_name_by_id(&ctx.state.db, host_id).await;
+            let args_disp = if script_args.is_empty() {
+                "<无参数>".to_string()
+            } else {
+                script_args.join(" ")
+            };
+            let (approval, auto_exec) = crate::ai::approvals::create_and_maybe_auto_execute(
+                ctx.state,
+                ctx.user,
+                CreateApprovalInput {
+                    session_id: ctx.session_id,
+                    requester_user_id: ctx.user.id,
+                    requester_username: ctx.user.username.clone(),
+                    kind: "host.skill_script".into(),
+                    title: format!("宿主机「{}」执行 Skill 脚本 {}", hname, script),
+                    risk_level: "high".into(),
+                    target_host_id: Some(host_id),
+                    target_host_name: Some(hname.clone()),
+                    target_vmid: None,
+                    preview_text: format!(
+                        "宿主机：{} (#{})\nSkill：{}\n脚本：{}（定级：{}，解释器：{}，超时：{}s）\n参数：{}\nSHA-256：{}\n原因：{}",
+                        hname,
+                        host_id,
+                        skill,
+                        script,
+                        script_risk,
+                        interpreter,
+                        timeout_secs,
+                        args_disp,
+                        expected_sha256,
+                        reason
+                    ),
+                    rollback_note: rollback.to_string(),
+                    evidence_summary: reason.to_string(),
+                    frozen_payload: json!({
+                        "host_id": host_id,
+                        "skill": skill,
+                        "script": script,
+                        "args": script_args,
+                        "expected_sha256": expected_sha256,
+                    }),
+                    ttl_minutes: 30,
+                },
+                &ctx.approval_mode,
+            )
+            .await?;
+
+            let raw_msg = if auto_exec {
+                format!(
+                    "⚡ [无需审批已自动执行] Skill 脚本 #{}（{} 执行 {}:{} {}）状态={}：\n{}",
+                    approval.id,
+                    hname,
+                    skill,
+                    script,
+                    args_disp,
+                    approval.status,
+                    approval.result_text.as_deref().unwrap_or("")
+                )
+            } else {
+                format!(
+                    "已生成 Skill 写脚本审批卡 #{}（{} 执行 {}:{} {}），SHA-256 与参数已签名冻结，等待用户在对话中确认执行。",
+                    approval.id, hname, skill, script, args_disp
+                )
+            };
+            let safe_msg = sanitize_for_llm(&raw_msg, ctx.vault, ip_mapper, ctx.ip_mode, false)?.into_inner();
+            let disp_msg = ip_mapper.restore_for_display(&safe_msg);
+            Ok(ToolExecOutput {
+                redacted_text: safe_msg,
+                display_text: disp_msg,
+                tool_output_id: None,
+                images: vec![],
+                created_approval_id: if auto_exec { None } else { Some(approval.id) },
+            })
+        }
+
+        "propose_host_command" => {
+            let host_id = resolve_target_host_id(ctx, args.get("host_id").and_then(|v| v.as_i64())).await?;
+            let raw_cmd = args["command"].as_str().ok_or_else(|| anyhow::anyhow!("缺少 command 参数"))?;
+            let timeout_secs = args
+                .get("timeout_secs")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(120)
+                .clamp(10, 300);
+            let reason = args["reason"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("缺少 reason 参数"))?;
+            let rollback = args
+                .get("rollback_note")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("请按变更步骤与已备份文件回滚");
+
+            let restored_cmd = ip_mapper.restore_strict_for_approval(raw_cmd)?;
+            validate_host_command(&restored_cmd)?;
+
+            let hname = host_name_by_id(&ctx.state.db, host_id).await;
+            let cmd_preview: String = if restored_cmd.chars().count() > 1600 {
+                format!(
+                    "{}\n...[命令预览已截断，总长 {} 字符]",
+                    restored_cmd.chars().take(1600).collect::<String>(),
+                    restored_cmd.chars().count()
+                )
+            } else {
+                restored_cmd.clone()
+            };
+
+            let (approval, auto_exec) = crate::ai::approvals::create_and_maybe_auto_execute(
+                ctx.state,
+                ctx.user,
+                CreateApprovalInput {
+                    session_id: ctx.session_id,
+                    requester_user_id: ctx.user.id,
+                    requester_username: ctx.user.username.clone(),
+                    kind: "host.command".into(),
+                    title: format!("宿主机「{}」执行受控运维命令", hname),
+                    risk_level: "high".into(),
+                    target_host_id: Some(host_id),
+                    target_host_name: Some(hname.clone()),
+                    target_vmid: None,
+                    preview_text: format!(
+                        "宿主机：{} (#{})\n超时上限：{}s\n执行命令（bash -s stdin）：\n{}\n原因：{}",
+                        hname, host_id, timeout_secs, cmd_preview, reason
+                    ),
+                    rollback_note: rollback.to_string(),
+                    evidence_summary: reason.to_string(),
+                    frozen_payload: json!({
+                        "host_id": host_id,
+                        "command": restored_cmd,
+                        "timeout_secs": timeout_secs,
+                    }),
+                    ttl_minutes: 30,
+                },
+                &ctx.approval_mode,
+            )
+            .await?;
+
+            let raw_msg = if auto_exec {
+                format!(
+                    "⚡ [无需审批已自动执行] 宿主机命令 #{}（{}）状态={}：\n{}",
+                    approval.id,
+                    hname,
+                    approval.status,
+                    approval.result_text.as_deref().unwrap_or("")
+                )
+            } else {
+                format!(
+                    "已生成宿主机命令审批卡 #{}（{}），命令已通过底线安全校验并冻结签名，等待用户在对话中确认执行。",
+                    approval.id, hname
+                )
+            };
+            let safe_msg = sanitize_for_llm(&raw_msg, ctx.vault, ip_mapper, ctx.ip_mode, false)?.into_inner();
+            let disp_msg = ip_mapper.restore_for_display(&safe_msg);
+            Ok(ToolExecOutput {
+                redacted_text: safe_msg,
+                display_text: disp_msg,
+                tool_output_id: None,
+                images: vec![],
+                created_approval_id: if auto_exec { None } else { Some(approval.id) },
+            })
+        }
+
+        "propose_host_file_write" => {
+            let host_id = resolve_target_host_id(ctx, args.get("host_id").and_then(|v| v.as_i64())).await?;
+            let path = args["path"]
+                .as_str()
+                .map(str::trim)
+                .ok_or_else(|| anyhow::anyhow!("缺少 path 参数"))?;
+            let raw_content = args["content"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("缺少 content 参数"))?;
+            let mode = args
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("0644");
+            let backup = args.get("backup").and_then(|v| v.as_bool()).unwrap_or(true);
+            let reason = args["reason"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("缺少 reason 参数"))?;
+            let default_rb = if backup {
+                "写入前将自动备份原文件为 <path>.bak.<时间戳>，可直接 cp -a 覆盖回滚"
+            } else {
+                "本次未启用自动备份，请提前核对原文件内容以便回滚"
+            };
+            let rollback = args
+                .get("rollback_note")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(default_rb);
+
+            let restored_content = ip_mapper.restore_strict_for_approval(raw_content)?;
+            validate_host_file_write(path, &restored_content, mode)?;
+
+            let hname = host_name_by_id(&ctx.state.db, host_id).await;
+            let content_chars = restored_content.chars().count();
+            let content_preview: String = if content_chars > 1200 {
+                format!(
+                    "{}\n...[内容预览已截断，完整共 {} 字符 / {} 字节]",
+                    restored_content.chars().take(1200).collect::<String>(),
+                    content_chars,
+                    restored_content.len()
+                )
+            } else {
+                restored_content.clone()
+            };
+
+            let (approval, auto_exec) = crate::ai::approvals::create_and_maybe_auto_execute(
+                ctx.state,
+                ctx.user,
+                CreateApprovalInput {
+                    session_id: ctx.session_id,
+                    requester_user_id: ctx.user.id,
+                    requester_username: ctx.user.username.clone(),
+                    kind: "host.file_write".into(),
+                    title: format!("宿主机「{}」写入文件 {}", hname, path),
+                    risk_level: "high".into(),
+                    target_host_id: Some(host_id),
+                    target_host_name: Some(hname.clone()),
+                    target_vmid: None,
+                    preview_text: format!(
+                        "宿主机：{} (#{})\n目标路径：{}\n文件大小：{} 字节\n权限模式：{}\n自动备份：{}\n原因：{}\n--- 内容预览（前 1200 字符）---\n{}",
+                        hname,
+                        host_id,
+                        path,
+                        restored_content.len(),
+                        mode,
+                        if backup { "是" } else { "否" },
+                        reason,
+                        content_preview
+                    ),
+                    rollback_note: rollback.to_string(),
+                    evidence_summary: reason.to_string(),
+                    frozen_payload: json!({
+                        "host_id": host_id,
+                        "path": path,
+                        "content": restored_content,
+                        "mode": mode,
+                        "backup": backup,
+                    }),
+                    ttl_minutes: 30,
+                },
+                &ctx.approval_mode,
+            )
+            .await?;
+
+            let raw_msg = if auto_exec {
+                format!(
+                    "⚡ [无需审批已自动执行] 宿主机文件写入 #{}（{} -> {}）状态={}：\n{}",
+                    approval.id,
+                    hname,
+                    path,
+                    approval.status,
+                    approval.result_text.as_deref().unwrap_or("")
+                )
+            } else {
+                format!(
+                    "已生成宿主机文件写入审批卡 #{}（{} -> {}，{} 字节），内容已签名冻结，等待用户在对话中确认执行。",
+                    approval.id,
+                    hname,
+                    path,
+                    restored_content.len()
                 )
             };
             let safe_msg = sanitize_for_llm(&raw_msg, ctx.vault, ip_mapper, ctx.ip_mode, false)?.into_inner();

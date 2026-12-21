@@ -218,8 +218,8 @@ async fn test_skill_import_hash_lock_and_boot_reconcile() {
 
     // 未定级脚本不可执行
     assert!(crate::ai::skills::load_verified_readonly_script(&pool, "pve-demo", "scripts/diag.sh", "static").await.is_err());
-    // 禁止读取脚本源码给 LLM
-    assert!(crate::ai::skills::read_skill_doc_for_llm(&pool, "pve-demo", "scripts/diag.sh").await.is_err());
+    // 允许 LLM 按需读取脚本源码（只读查看，仍不可未定级执行）
+    assert!(crate::ai::skills::read_skill_doc_for_llm(&pool, "pve-demo", "scripts/diag.sh").await.unwrap().contains("echo ok"));
     // 文档可正常按需读取
     assert!(crate::ai::skills::read_skill_doc_for_llm(&pool, "pve-demo", "references/01.md").await.unwrap().contains("Ref 1"));
 

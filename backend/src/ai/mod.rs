@@ -8,6 +8,8 @@ pub mod rollout;
 pub mod skills;
 pub mod ssrf;
 pub mod tools;
+#[cfg(test)]
+mod full_access_tests;
 
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;

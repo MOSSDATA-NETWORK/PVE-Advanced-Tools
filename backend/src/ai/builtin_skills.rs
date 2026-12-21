@@ -99,10 +99,10 @@ const BUILTIN_SKILLS: &[BuiltinSkillPack] = &[
             BuiltinScriptPolicy {
                 rel_path: "scripts/apply_pve_api_opt.sh",
                 interpreter: "bash",
-                // 改系统源码与服务的写脚本：默认明确禁止 AI 执行，仅作文档/人工参考
-                risk_level: "blocked",
-                allowed_subcommands: &[],
-                timeout_secs: 60,
+                // 改系统源码与服务的写脚本：定级为 mutating，走 ai_approvals 审批/无需审批受控写通道
+                risk_level: "mutating",
+                allowed_subcommands: &["--dry-run", "--apply", "--with-volatile-journal", "--fix-dirty-sysctl"],
+                timeout_secs: 180,
             },
         ],
     },
@@ -151,9 +151,9 @@ const BUILTIN_SKILLS: &[BuiltinSkillPack] = &[
             BuiltinScriptPolicy {
                 rel_path: "scripts/apply_pve_api_opt.sh",
                 interpreter: "bash",
-                risk_level: "blocked",
-                allowed_subcommands: &[],
-                timeout_secs: 60,
+                risk_level: "mutating",
+                allowed_subcommands: &["--dry-run", "--apply", "--with-volatile-journal", "--fix-dirty-sysctl"],
+                timeout_secs: 180,
             },
         ],
     },
@@ -169,6 +169,7 @@ fn sha256_hex(data: &[u8]) -> String {
 /// - 启动时 force_restore=false：补齐缺失项；若系统内置包内容（如中文说明/文档）有更新，自动同步文本与新版本哈希并保留当前启用状态与管理员对未变更脚本的自定义定级
 /// - 超级管理员点「恢复默认内置 Skill」时 force_restore=true：强制恢复全部文件、默认启用状态与默认安全定级
 pub async fn seed_builtin_skills(pool: &SqlitePool, force_restore: bool, actor: &str) -> anyhow::Result<usize> {
+    crate::ai::skills::ensure_skill_scripts_mutating_schema(pool).await?;
     let mut seeded = 0usize;
 
     for pack in BUILTIN_SKILLS {
@@ -202,8 +203,31 @@ pub async fn seed_builtin_skills(pool: &SqlitePool, force_restore: bool, actor: 
         .fetch_optional(pool)
         .await?;
 
-        if let Some((_, ref existing_hash, ref existing_by, _)) = existing {
+        if let Some((existing_id, ref existing_hash, ref existing_by, _)) = existing {
             if !force_restore && (existing_hash == &version_hash || existing_by != "system-builtin") {
+                // 兼容老库升级：即便整包哈希未变，也将 system-builtin 旧默认 blocked 的 apply_pve_api_opt.sh 自动升级为 mutating
+                // 不覆盖管理员手工修改过的定级（classified_by != 'system-builtin' 保持不动）
+                if !force_restore && existing_by == "system-builtin" {
+                    if let Some(sp) = pack
+                        .scripts
+                        .iter()
+                        .find(|s| s.rel_path == "scripts/apply_pve_api_opt.sh")
+                    {
+                        let allowed_json = serde_json::to_string(sp.allowed_subcommands)?;
+                        sqlx::query(
+                            "UPDATE ai_skill_scripts \
+                             SET risk_level = ?, allowed_subcommands_json = ?, timeout_secs = ?, classified_at = CURRENT_TIMESTAMP \
+                             WHERE skill_id = ? AND rel_path = ? AND risk_level = 'blocked' AND classified_by = 'system-builtin'"
+                        )
+                        .bind(sp.risk_level)
+                        .bind(&allowed_json)
+                        .bind(sp.timeout_secs)
+                        .bind(existing_id)
+                        .bind(sp.rel_path)
+                        .execute(pool)
+                        .await?;
+                    }
+                }
                 continue;
             }
         }
@@ -268,15 +292,31 @@ pub async fn seed_builtin_skills(pool: &SqlitePool, force_restore: bool, actor: 
             let h = sha256_hex(file_entry.content.as_bytes());
             let allowed_json = serde_json::to_string(sp.allowed_subcommands)?;
             if is_soft_upgrade {
-                let existing_sc: Option<(i64, String)> = sqlx::query_as(
-                    "SELECT id, sha256 FROM ai_skill_scripts WHERE skill_id = ? AND rel_path = ?"
+                let existing_sc: Option<(i64, String, String, Option<String>)> = sqlx::query_as(
+                    "SELECT id, sha256, risk_level, classified_by FROM ai_skill_scripts WHERE skill_id = ? AND rel_path = ?"
                 )
                 .bind(skill_id)
                 .bind(sp.rel_path)
                 .fetch_optional(&mut *tx)
                 .await?;
-                if let Some((sc_id, sc_hash)) = existing_sc {
+                if let Some((sc_id, sc_hash, sc_risk, sc_by)) = existing_sc {
                     if sc_hash == h {
+                        if sp.rel_path == "scripts/apply_pve_api_opt.sh"
+                            && sc_risk == "blocked"
+                            && sc_by.as_deref() == Some("system-builtin")
+                        {
+                            sqlx::query(
+                                "UPDATE ai_skill_scripts \
+                                 SET risk_level = ?, allowed_subcommands_json = ?, timeout_secs = ?, classified_at = CURRENT_TIMESTAMP \
+                                 WHERE id = ?"
+                            )
+                            .bind(sp.risk_level)
+                            .bind(&allowed_json)
+                            .bind(sp.timeout_secs)
+                            .bind(sc_id)
+                            .execute(&mut *tx)
+                            .await?;
+                        }
                         continue;
                     }
                     sqlx::query("DELETE FROM ai_skill_scripts WHERE id = ?")
