@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, computed, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
-import { resultsApi, hostsApi } from '../api'
+import { resultsApi, hostsApi, scansApi } from '../api'
 import { formatTime } from '../time'
 import { hasMinRole } from '../auth'
 import axios from 'axios'
@@ -27,7 +27,14 @@ const filterStatus = ref('')
 const needsDiskTotal = ref(0)
 const loadError = ref('')
 const scanningId = ref<number | null>(null)
+const runningScans = ref<any[]>([])
+const liveRefreshing = ref(false)
+let liveScanTimer: number | null = null
+let liveScanInFlight = false
+let isUnmounted = false
+let resultsReqSeq = 0
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
+const primaryScan = computed(() => runningScans.value[0] || null)
 const hostMap = computed(() => {
   const map: Record<number, string> = {}
   hosts.value.forEach((h: any) => { map[h.id] = h.name })
@@ -39,27 +46,116 @@ onMounted(async () => {
   window.addEventListener('keydown', onEscape)
   try {
     const h = await hostsApi.list()
-    if (h.ok) hosts.value = h.data
+    if (!isUnmounted && h.ok) hosts.value = h.data
   } catch {}
+  if (isUnmounted) return
+  checkRunningScans()
   await loadResults()
+  if (isUnmounted) return
   loadNeedsDiskCount()
   refreshBatch()
 })
 
 onUnmounted(() => {
+  isUnmounted = true
+  clearLiveScanTimer()
   if (batchTimer !== null) window.clearTimeout(batchTimer)
   window.removeEventListener('keydown', onEscape)
 })
 
+function clearLiveScanTimer() {
+  if (liveScanTimer !== null) {
+    window.clearTimeout(liveScanTimer)
+    liveScanTimer = null
+  }
+}
+
+function scheduleLiveScanPoll() {
+  if (isUnmounted) return
+  clearLiveScanTimer()
+  liveScanTimer = window.setTimeout(() => {
+    liveScanTimer = null
+    checkRunningScans({ refreshResults: true })
+  }, 4000)
+}
+
+function scanHostLabel(scan: any): string {
+  if (!scan?.host_id) return '全部主机'
+  return hostMap.value[scan.host_id] || scan.host_name || `主机 #${scan.host_id}`
+}
+
+function scanProgressText(scan: any): string {
+  const totalVms = Number(scan?.total_vms) || 0
+  if (totalVms <= 0) return '准备中'
+  const processed = (Number(scan?.ga_count) || 0) + (Number(scan?.disk_count) || 0)
+  return `${processed} / ${totalVms}`
+}
+
+function scanFoundCount(scan: any): number {
+  return Number(scan?.found_count) || 0
+}
+
+async function checkRunningScans(options?: { refreshResults?: boolean }) {
+  if (isUnmounted || liveScanInFlight) return
+  liveScanInFlight = true
+  const refreshResults = Boolean(options?.refreshResults)
+  if (refreshResults) liveRefreshing.value = true
+  const hadRunning = runningScans.value.length > 0
+  let fetchOk = false
+  try {
+    const res = await scansApi.list(10, 0)
+    if (isUnmounted) return
+    if (res?.ok && Array.isArray(res.data)) {
+      fetchOk = true
+      runningScans.value = res.data
+        .filter((s: any) => s.status === 'running' || s.status === 'pending')
+        .sort((a: any, b: any) => (a.status === 'running' ? 0 : 1) - (b.status === 'running' ? 0 : 1))
+    }
+
+    const hasRunning = runningScans.value.length > 0
+    const justFinished = fetchOk && hadRunning && !hasRunning
+
+    if ((hasRunning && refreshResults) || justFinished) {
+      await Promise.all([
+        loadResults({ silent: true }),
+        loadNeedsDiskCount(),
+      ])
+    }
+  } catch {
+    // 瞬时网络异常时保留当前运行态，待下一轮重试
+  } finally {
+    liveScanInFlight = false
+    liveRefreshing.value = false
+    if (!isUnmounted) {
+      if (runningScans.value.length > 0) {
+        scheduleLiveScanPoll()
+      } else {
+        clearLiveScanTimer()
+      }
+    }
+  }
+}
+
+function refreshLiveNow() {
+  if (liveScanInFlight) return
+  clearLiveScanTimer()
+  checkRunningScans({ refreshResults: true })
+}
+
 async function loadNeedsDiskCount() {
   try {
     const res = await resultsApi.list({ status: 'needs_disk_scan', limit: 1 })
-    if (res.ok) needsDiskTotal.value = res.total || 0
+    if (!isUnmounted && res.ok) needsDiskTotal.value = res.total || 0
   } catch {}
 }
 
-async function loadResults() {
-  loading.value = true
+async function loadResults(options?: { silent?: boolean }) {
+  const silent = Boolean(options?.silent)
+  if (silent && loading.value) return
+  const reqSeq = ++resultsReqSeq
+  if (!silent) {
+    loading.value = true
+  }
   loadError.value = ''
   try {
     const offset = (currentPage.value - 1) * pageSize.value
@@ -67,6 +163,7 @@ async function loadResults() {
     if (filterHost.value) params.host_id = filterHost.value
     if (filterStatus.value) params.status = filterStatus.value
     const res = await resultsApi.list(params)
+    if (isUnmounted || reqSeq !== resultsReqSeq) return
     if (res.ok) {
       results.value = res.data
       total.value = res.total || 0
@@ -74,9 +171,12 @@ async function loadResults() {
       loadError.value = res.error || '检测结果加载失败'
     }
   } catch (e: any) {
+    if (isUnmounted || reqSeq !== resultsReqSeq) return
     loadError.value = e.response?.data?.error || '检测结果加载失败'
   } finally {
-    loading.value = false
+    if (reqSeq === resultsReqSeq) {
+      loading.value = false
+    }
   }
 }
 
@@ -513,6 +613,22 @@ function getPageNumbers() {
 
 <template>
   <div>
+    <!-- 运行中扫描实时提示条 -->
+    <div v-if="runningScans.length > 0 && primaryScan" class="live-scan-banner" role="status" aria-live="polite">
+      <div class="live-scan-main">
+        <span class="live-scan-dot" aria-hidden="true"></span>
+        <div class="live-scan-text">
+          正在扫描 <strong class="live-scan-host">{{ scanHostLabel(primaryScan) }}</strong>（<span class="live-scan-progress">{{ scanProgressText(primaryScan) }}</span><template v-if="scanFoundCount(primaryScan) > 0">，<span class="live-scan-found">已发现 {{ scanFoundCount(primaryScan) }} 台</span></template>）<template v-if="runningScans.length > 1"><span class="live-scan-muted">等 {{ runningScans.length }} 项扫描进行中 · 结果实时更新中</span></template><template v-else><span class="live-scan-muted">· 扫描结果实时更新中</span></template>
+        </div>
+      </div>
+      <div class="live-scan-actions">
+        <button type="button" class="btn btn-sm btn-secondary" @click="router.push('/scans')">查看扫描记录</button>
+        <button type="button" class="btn btn-sm btn-secondary" :disabled="liveRefreshing" @click="refreshLiveNow">
+          {{ liveRefreshing ? '刷新中...' : '立即刷新' }}
+        </button>
+      </div>
+    </div>
+
     <div class="page-header" style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px;">
       <div>
         <h1 class="page-title">检测结果</h1>
@@ -774,6 +890,93 @@ function getPageNumbers() {
 </template>
 
 <style scoped>
+.live-scan-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm, 10px);
+  background: var(--accent-soft, rgba(0, 122, 255, 0.08));
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-secondary));
+  border: 1px solid var(--border);
+  border-color: color-mix(in srgb, var(--accent) 22%, var(--border));
+  color: var(--text);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+.live-scan-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+.live-scan-dot {
+  position: relative;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+.live-scan-dot::after {
+  content: '';
+  position: absolute;
+  inset: -4px;
+  border-radius: 50%;
+  background: var(--accent);
+  opacity: 0.35;
+  animation: live-scan-pulse 1.8s ease-out infinite;
+}
+@keyframes live-scan-pulse {
+  0% {
+    transform: scale(0.75);
+    opacity: 0.45;
+  }
+  70% {
+    transform: scale(1.65);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.65);
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .live-scan-dot::after {
+    animation: none;
+    opacity: 0.25;
+  }
+}
+.live-scan-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.live-scan-host {
+  font-weight: 600;
+  color: var(--text);
+}
+.live-scan-progress {
+  font-weight: 500;
+}
+.live-scan-found {
+  color: var(--red);
+  font-weight: 600;
+}
+.live-scan-muted {
+  color: var(--text-secondary);
+}
+.live-scan-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
 .evidence-tag {
   display: inline-block;
   padding: 2px 8px;
@@ -813,6 +1016,22 @@ function getPageNumbers() {
 .page-btn:disabled { opacity: 0.35; cursor: not-allowed; }
 .page-ellipsis { padding: 0 4px; color: var(--text-tertiary); font-size: 13px; }
 @media (max-width: 768px) {
+  .live-scan-banner {
+    align-items: stretch;
+    padding: 10px 12px;
+    gap: 10px;
+  }
+  .live-scan-main {
+    flex: 1 1 100%;
+    align-items: flex-start;
+  }
+  .live-scan-dot {
+    margin-top: 6px;
+  }
+  .live-scan-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
   .pagination { flex-direction: column; align-items: stretch; }
   .pagination-controls { justify-content: space-between; }
 }
