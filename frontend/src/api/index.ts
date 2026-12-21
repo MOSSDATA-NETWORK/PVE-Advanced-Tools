@@ -130,6 +130,85 @@ export const passkeyApi = {
   delete: () => api.post('/passkey/delete').then(r => r.data),
 }
 
+export type NetguardDryRunAction = 'apply' | 'uninstall'
+export type NetguardDryRunVerdict = 'ok' | 'warn' | 'conflict' | 'unknown'
+
+export interface NetguardDryRunParsed {
+  result: NetguardDryRunVerdict
+  hasExplicitResult: boolean
+  changes: string[]
+  conflicts: string[]
+  warns: string[]
+  infos: string[]
+  raw: string
+}
+
+export interface NetguardDryRunHostItem {
+  host_id: number
+  host: string
+  action?: NetguardDryRunAction
+  job_id?: number
+  status: 'running' | 'done' | 'error'
+  jobStatus?: string
+  parsed?: NetguardDryRunParsed
+  error?: string
+}
+
+export function parseNetguardDryRunOutput(rawOutput: string): NetguardDryRunParsed {
+  const raw = rawOutput ?? ''
+  const changes: string[] = []
+  const conflicts: string[] = []
+  const warns: string[] = []
+  const infos: string[] = []
+  let explicitResult: 'ok' | 'warn' | 'conflict' | null = null
+
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const match = trimmed.match(/^(CHANGE|CONFLICT|WARN|INFO|RESULT):\s*(.*)$/)
+    if (!match) continue
+    const prefix = match[1]
+    const content = (match[2] ?? '').trim()
+
+    if (prefix === 'RESULT') {
+      const verdict = content.toLowerCase()
+      if (verdict === 'ok' || verdict === 'warn' || verdict === 'conflict') {
+        explicitResult = verdict
+      }
+      continue
+    }
+
+    if (!content) continue
+    if (prefix === 'CHANGE') changes.push(content)
+    else if (prefix === 'CONFLICT') conflicts.push(content)
+    else if (prefix === 'WARN') warns.push(content)
+    else if (prefix === 'INFO') infos.push(content)
+  }
+
+  let result: NetguardDryRunVerdict
+  if (explicitResult) {
+    result = explicitResult
+  } else if (conflicts.length > 0) {
+    result = 'conflict'
+  } else if (warns.length > 0) {
+    result = 'warn'
+  } else if (changes.length > 0 || infos.length > 0) {
+    result = 'ok'
+  } else {
+    result = 'unknown'
+  }
+
+  return {
+    result,
+    hasExplicitResult: explicitResult !== null,
+    changes,
+    conflicts,
+    warns,
+    infos,
+    raw,
+  }
+}
+
 export const netguardApi = {
   listPorts: () => api.get('/netguard/ports').then(r => r.data),
   addPort: (data: any) => api.post('/netguard/ports', data).then(r => r.data),
@@ -145,6 +224,8 @@ export const netguardApi = {
   addWhitelist: (data: any) => api.post('/netguard/whitelist', data).then(r => r.data),
   delWhitelist: (id: number) => api.delete(`/netguard/whitelist/${id}`).then(r => r.data),
   deploy: () => api.post('/netguard/deploy').then(r => r.data),
+  dryRun: () => api.post('/netguard/dry-run').then(r => r.data),
+  dryRunHost: (hostId: number) => api.post(`/netguard/dry-run/${hostId}`).then(r => r.data),
   detectAll: () => api.post('/netguard/detect').then(r => r.data),
   detectHost: (hostId: number) => api.post(`/netguard/detect/${hostId}`).then(r => r.data),
   logs: (hostId: number) => api.post(`/netguard/logs/${hostId}`).then(r => r.data),

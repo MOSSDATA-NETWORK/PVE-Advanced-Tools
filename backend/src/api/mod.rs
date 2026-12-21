@@ -86,6 +86,8 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .route("/netguard/whitelist", post(netguard::add_whitelist))
         .route("/netguard/whitelist/{id}", axum::routing::delete(netguard::del_whitelist))
         .route("/netguard/deploy", post(netguard::deploy))
+        .route("/netguard/dry-run", post(netguard::dry_run))
+        .route("/netguard/dry-run/{host_id}", post(netguard::dry_run_host))
         .route("/netguard/status", get(netguard::status))
         .route("/netguard/detect", post(netguard::detect_all))
         .route("/netguard/detect/{host_id}", post(netguard::detect_host))

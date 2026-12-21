@@ -390,8 +390,20 @@ async fn run_job(state: &Arc<AppState>, job_id: i64) -> anyhow::Result<()> {
                     .bind(step.seq).bind(job_id).execute(&state.db).await?;
             }
             Ok(Err(e)) => {
-                finish_step(&state.db, step.id, "failed", Some(&e.to_string()), None).await;
-                return handle_step_failure(state, &job, &signed, &steps, step, &e.to_string()).await;
+                let err_msg = e.to_string();
+                if let Some(ssh_err) = e.downcast_ref::<crate::deploy::SshCommandError>() {
+                    let step_output = if ssh_err.stdout.trim().is_empty() {
+                        err_msg.clone()
+                    } else if ssh_err.stderr.trim().is_empty() {
+                        ssh_err.stdout.clone()
+                    } else {
+                        format!("{}\n{}", ssh_err.stdout.trim_end(), ssh_err.stderr.trim())
+                    };
+                    finish_step(&state.db, step.id, "failed", Some(&step_output), ssh_err.code.map(i64::from)).await;
+                } else {
+                    finish_step(&state.db, step.id, "failed", Some(&err_msg), None).await;
+                }
+                return handle_step_failure(state, &job, &signed, &steps, step, &err_msg).await;
             }
             Err(_) => {
                 let msg = format!("步骤超时（{}秒）", signed.timeout_secs);

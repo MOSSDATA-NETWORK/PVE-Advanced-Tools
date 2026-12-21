@@ -1,9 +1,19 @@
 <script setup lang="ts">
 import { appConfirm } from '../dialog'
 import LoadError from '../components/LoadError.vue'
-import { ref, onMounted, computed, watch } from 'vue'
+import NetguardDryRun from '../components/NetguardDryRun.vue'
+import { ref, onMounted, onBeforeUnmount, computed, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { checkResponses, requestError, netguardApi, hostsApi, jobsApi } from '../api'
+import {
+  checkResponses,
+  requestError,
+  netguardApi,
+  hostsApi,
+  jobsApi,
+  parseNetguardDryRunOutput,
+  type NetguardDryRunAction,
+  type NetguardDryRunHostItem,
+} from '../api'
 import AppleSelect from '../components/AppleSelect.vue'
 
 const ports = ref<any[]>([])
@@ -30,7 +40,25 @@ const logOutput = ref('')
 const logLoading = ref(false)
 const detectingAll = ref(false)
 const detectingHost = ref<number | null>(null)
+const dryRunningAll = ref(false)
+const dryRunningHosts = ref<Record<number, boolean>>({})
+const dryRunResults = ref<NetguardDryRunHostItem[]>([])
 const newWl = ref<{ host_id: number | null; vmid: string }>({ host_id: null, vmid: '' })
+
+const DRY_RUN_TERMINAL = ['succeeded', 'failed', 'rolled_back', 'rollback_failed', 'abandoned']
+let dryRunEpoch = 0
+const hostDryRunEpoch: Record<number, number> = {}
+let unmounted = false
+
+const dryRunningAny = computed(() => dryRunningAll.value || Object.keys(dryRunningHosts.value).length > 0)
+const dryRunConflictCount = computed(() =>
+  dryRunResults.value.filter(item => item.status === 'done' && item.parsed?.result === 'conflict').length,
+)
+
+onBeforeUnmount(() => {
+  unmounted = true
+  dryRunEpoch += 1
+})
 
 const hostMap = computed(() => {
   const m: Record<number, string> = {}
@@ -116,12 +144,198 @@ async function delWhitelistRow(id: number) {
 }
 
 async function deployAll() {
-  if (!(await appConfirm('将把当前管控配置下发到所有生效主机，继续？'))) return
+  const conflictCount = dryRunConflictCount.value
+  const confirmText = conflictCount > 0
+    ? `预演发现 ${conflictCount} 台主机存在冲突，仍要下发吗？`
+    : '将把当前管控配置下发到所有生效主机，继续？'
+  if (!(await appConfirm(confirmText))) return
   const res = await netguardApi.deploy()
   if (res.ok) {
     showNotice(true, `已创建 ${res.jobs.length} 个下发任务，详见「任务中心」`)
   } else {
     showNotice(false, res.error || '下发失败')
+  }
+}
+
+function upsertDryRunItem(next: NetguardDryRunHostItem) {
+  const idx = dryRunResults.value.findIndex(item => item.host_id === next.host_id)
+  if (idx >= 0) {
+    dryRunResults.value.splice(idx, 1, next)
+  } else {
+    dryRunResults.value.push(next)
+  }
+}
+
+function patchDryRunItem(hostId: number, patch: Partial<NetguardDryRunHostItem>) {
+  const idx = dryRunResults.value.findIndex(item => item.host_id === hostId)
+  if (idx >= 0) {
+    const current = dryRunResults.value[idx]
+    if (current) {
+      dryRunResults.value.splice(idx, 1, { ...current, ...patch })
+    }
+  }
+}
+
+function clearDryRun() {
+  dryRunEpoch += 1
+  dryRunResults.value = []
+  dryRunningAll.value = false
+  dryRunningHosts.value = {}
+}
+
+async function pollDryRunJob(jobId: number, hostId: number, batchEpoch: number, perHostEpoch: number) {
+  const isStale = () => unmounted || batchEpoch !== dryRunEpoch || hostDryRunEpoch[hostId] !== perHostEpoch
+  try {
+    for (let i = 0; i < 40; i++) {
+      await new Promise(r => setTimeout(r, 1500))
+      if (isStale()) return
+      const j = await jobsApi.get(jobId)
+      if (isStale()) return
+      if (!j?.ok) {
+        patchDryRunItem(hostId, {
+          status: 'error',
+          error: `预演失败：${j?.error || '无法读取任务状态'}`,
+        })
+        return
+      }
+      const st: string = j.data?.job?.status || 'unknown'
+      if (DRY_RUN_TERMINAL.includes(st)) {
+        const out = (j.data?.steps || [])
+          .map((x: any) => x.output || '')
+          .filter(Boolean)
+          .join('\n')
+          .trim()
+        if (out) {
+          patchDryRunItem(hostId, {
+            status: 'done',
+            jobStatus: st,
+            parsed: parseNetguardDryRunOutput(out),
+            error: undefined,
+          })
+        } else {
+          patchDryRunItem(hostId, {
+            status: 'error',
+            jobStatus: st,
+            error: `预演失败：任务状态 ${st}`,
+          })
+        }
+        return
+      }
+    }
+    if (!isStale()) {
+      patchDryRunItem(hostId, {
+        status: 'error',
+        error: '预演超时：任务仍在运行，请前往「任务中心」查看',
+      })
+    }
+  } catch (e) {
+    if (!isStale()) {
+      patchDryRunItem(hostId, {
+        status: 'error',
+        error: `预演失败：${requestError(e)}`,
+      })
+    }
+  }
+}
+
+async function runDryRunAll() {
+  dryRunEpoch += 1
+  const myEpoch = dryRunEpoch
+  dryRunningAll.value = true
+  dryRunningHosts.value = {}
+  try {
+    const res = await netguardApi.dryRun()
+    if (unmounted || myEpoch !== dryRunEpoch) return
+    if (!res?.ok) {
+      showNotice(false, res?.error || '预演启动失败')
+      return
+    }
+    const jobs: any[] = Array.isArray(res.jobs) ? res.jobs : []
+    if (!jobs.length) {
+      dryRunResults.value = []
+      showNotice(false, '当前没有需要预演的生效主机')
+      return
+    }
+
+    const pollTasks: Promise<void>[] = []
+    dryRunResults.value = jobs.map((entry: any) => {
+      const hostId = Number(entry.host_id)
+      const hostName = entry.host || hostMap.value[hostId] || `#${hostId}`
+      const action: NetguardDryRunAction | undefined =
+        entry.action === 'apply' || entry.action === 'uninstall' ? entry.action : undefined
+      if (entry.error || !entry.job_id) {
+        return {
+          host_id: hostId,
+          host: hostName,
+          action,
+          status: 'error' as const,
+          error: entry.error || '未能创建预演任务',
+        }
+      }
+      const nextHostEpoch = (hostDryRunEpoch[hostId] || 0) + 1
+      hostDryRunEpoch[hostId] = nextHostEpoch
+      pollTasks.push(pollDryRunJob(Number(entry.job_id), hostId, myEpoch, nextHostEpoch))
+      return {
+        host_id: hostId,
+        host: hostName,
+        action,
+        job_id: Number(entry.job_id),
+        status: 'running' as const,
+      }
+    })
+
+    await Promise.all(pollTasks)
+  } catch (e) {
+    if (!unmounted && myEpoch === dryRunEpoch) {
+      showNotice(false, `预演请求失败：${requestError(e)}`)
+    }
+  } finally {
+    if (myEpoch === dryRunEpoch) {
+      dryRunningAll.value = false
+    }
+  }
+}
+
+async function runDryRunHost(h: any) {
+  const hostId = Number(h.id)
+  const myBatchEpoch = dryRunEpoch
+  const myHostEpoch = (hostDryRunEpoch[hostId] || 0) + 1
+  hostDryRunEpoch[hostId] = myHostEpoch
+
+  dryRunningHosts.value = { ...dryRunningHosts.value, [hostId]: true }
+  const inferredAction: NetguardDryRunAction = scope.value[hostId] ? 'apply' : 'uninstall'
+  upsertDryRunItem({
+    host_id: hostId,
+    host: h.name,
+    action: inferredAction,
+    status: 'running',
+  })
+
+  try {
+    const res = await netguardApi.dryRunHost(hostId)
+    if (unmounted || myBatchEpoch !== dryRunEpoch || hostDryRunEpoch[hostId] !== myHostEpoch) return
+    if (!res?.ok || !res.job_id) {
+      const errMsg = res?.error || '预演启动失败'
+      patchDryRunItem(hostId, { status: 'error', error: errMsg })
+      showNotice(false, `${h.name} 预演失败：${errMsg}`)
+      return
+    }
+    const action: NetguardDryRunAction =
+      res.action === 'apply' || res.action === 'uninstall' ? res.action : inferredAction
+    patchDryRunItem(hostId, { job_id: Number(res.job_id), action })
+    await pollDryRunJob(Number(res.job_id), hostId, myBatchEpoch, myHostEpoch)
+  } catch (e) {
+    if (!unmounted && myBatchEpoch === dryRunEpoch && hostDryRunEpoch[hostId] === myHostEpoch) {
+      const errMsg = requestError(e)
+      patchDryRunItem(hostId, { status: 'error', error: `预演失败：${errMsg}` })
+      showNotice(false, `${h.name} 预演失败：${errMsg}`)
+    }
+  } finally {
+    if (hostDryRunEpoch[hostId] === myHostEpoch) {
+      const next = { ...dryRunningHosts.value }
+      delete next[hostId]
+      dryRunningHosts.value = next
+    }
   }
 }
 
@@ -227,6 +441,9 @@ async function fetchLogs() {
         <button class="btn btn-secondary" @click="detectAll" :disabled="loading || !!loadError || detectingAll">
           {{ detectingAll ? '检测中...' : '检测节点状态' }}
         </button>
+        <button class="btn btn-secondary" @click="runDryRunAll" :disabled="loading || !!loadError || dryRunningAll">
+          {{ dryRunningAll ? '预演中...' : '预演（不生效）' }}
+        </button>
         <button class="btn btn-primary" @click="deployAll" :disabled="loading || !!loadError">下发到生效主机</button>
       </div>
     </div>
@@ -236,6 +453,13 @@ async function fetchLogs() {
       <span style="font-size: 14px; flex: 1;">{{ notice.text }}</span>
       <button class="btn btn-sm btn-secondary" @click="notice = null">关闭</button>
     </div>
+
+    <NetguardDryRun
+      v-if="!loadError && dryRunResults.length"
+      :items="dryRunResults"
+      :running="dryRunningAny"
+      @clear="clearDryRun"
+    />
 
     <LoadError v-if="loadError" :message="loadError" @retry="loadAll" />
     <!-- 页签 -->
@@ -258,7 +482,10 @@ async function fetchLogs() {
               </td>
               <td class="m-card-block" :class="{ 'm-card-hide': !components[h.id]?.netguard?.detail }" data-label="明细" style="font-size: 13px; color: var(--text-secondary);">{{ components[h.id]?.netguard?.detail || '—' }}</td>
               <td class="m-card-actions" style="text-align: right;">
-                <div>
+                <div style="display: inline-flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end;">
+                  <button class="btn btn-sm btn-secondary" @click="runDryRunHost(h)" :disabled="dryRunningAll || !!dryRunningHosts[h.id]">
+                    {{ dryRunningHosts[h.id] ? '预演中...' : '预演' }}
+                  </button>
                   <button class="btn btn-sm btn-secondary" @click="detectOne(h)" :disabled="detectingHost === h.id || detectingAll">
                     {{ detectingHost === h.id ? '检测中...' : '检测' }}
                   </button>
@@ -313,9 +540,12 @@ async function fetchLogs() {
                   </button>
                 </td>
                 <td class="m-card-actions" style="text-align: right;">
-                  <div>
+                  <div style="display: inline-flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end;">
                     <button class="btn btn-sm m-only-badge" :class="scope[h.id] ? 'btn-primary' : 'btn-secondary'" @click="toggleScope(h)">
                       {{ scope[h.id] ? '已纳入管控' : '未纳入管控' }}
+                    </button>
+                    <button class="btn btn-sm btn-secondary" @click="runDryRunHost(h)" :disabled="dryRunningAll || !!dryRunningHosts[h.id]">
+                      {{ dryRunningHosts[h.id] ? '预演中...' : '预演' }}
                     </button>
                     <button class="btn btn-sm btn-secondary" @click="detectOne(h)" :disabled="detectingHost === h.id || detectingAll">
                       {{ detectingHost === h.id ? '检测中...' : '检测' }}

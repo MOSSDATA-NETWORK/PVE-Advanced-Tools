@@ -80,6 +80,41 @@ echo '预检通过'"#.to_string(), None)
 /// 新脚本和新配置先放在这里，规则应用成功后才由脚本换成正式文件
 const NETGUARD_NEW: &str = "/usr/local/sbin/vm-netguard.sh.new";
 const NETGUARD_CONF_NEW: &str = "/etc/vm-netguard.conf.new";
+/// 预演专用临时路径（不碰正式脚本与 /etc 配置，结束即删）
+const NETGUARD_CHECK_SCRIPT: &str = "/tmp/vm-netguard.check.sh";
+const NETGUARD_CHECK_CONF: &str = "/tmp/vm-netguard.conf.check";
+
+/// netguard 只读预演与冲突检测：上传到 /tmp 后执行 check，无论成败都清理并保留原始退出码
+pub async fn netguard_check(state: &Arc<AppState>, host_id: i64) -> anyhow::Result<JobSpec> {
+    let conf = netguard_conf(&state.db, host_id).await?;
+    let cmd = format!(
+        "rc=0; ({} && echo '{}' | base64 -d > {NETGUARD_CHECK_CONF} && bash {NETGUARD_CHECK_SCRIPT} check {NETGUARD_CHECK_CONF}) || rc=$?; rm -f {NETGUARD_CHECK_SCRIPT} {NETGUARD_CHECK_SCRIPT}.tmp {NETGUARD_CHECK_CONF}; exit $rc",
+        upload_cmd(NETGUARD_SCRIPT, NETGUARD_CHECK_SCRIPT),
+        b64(&conf),
+    );
+    Ok(JobSpec {
+        kind: "netguard.check".into(),
+        failure_policy: POLICY_FAIL_OPEN.into(),
+        timeout_secs: 90,
+        queue_ttl_secs: 600,
+        steps: vec![step("预演与冲突检测", cmd, None)],
+    })
+}
+
+/// 范围外但已装主机的预演任务：只读提示将卸载，不修改节点状态
+pub fn netguard_check_uninstall() -> JobSpec {
+    JobSpec {
+        kind: "netguard.check".into(),
+        failure_policy: POLICY_FAIL_OPEN.into(),
+        timeout_secs: 90,
+        queue_ttl_secs: 600,
+        steps: vec![step(
+            "预演与冲突检测",
+            "echo 'CHANGE: 将卸载出网管控（该主机不在生效范围）' && echo 'RESULT: warn'".into(),
+            None,
+        )],
+    }
+}
 
 /// netguard 安装与更新共用，每次都带上脚本。配置被 iptables 拒绝时，节点上的规则和文件保持原样
 pub async fn netguard_install(state: &Arc<AppState>, host_id: i64) -> anyhow::Result<JobSpec> {

@@ -61,6 +61,7 @@ open vm103 $other 25; open vm103 $other6 25; open vm102 $other 25; open net 10.0
 conf() { printf 'BLOCK_DOMAINS="%s"\nDROP_PORTS="25,26,465,587,6880:6999"\nWHITELIST_VMIDS="%s"\nENABLE_LOG="1"\n' "$1" "$2" > /etc/vm-netguard.conf.new; cp "$script" /usr/local/sbin/vm-netguard.sh.new; }
 install() { bash /usr/local/sbin/vm-netguard.sh.new install /etc/vm-netguard.conf.new; }
 state() { iptables-save -t filter | grep -v '^#' | sed 's/\[.*//'; ip6tables-save -t filter | grep -v '^#' | sed 's/\[.*//'; cat /usr/local/sbin/vm-netguard.sh /etc/vm-netguard.conf 2>/dev/null; }
+check_snap() { state; find /etc /run -maxdepth 3 2>/dev/null | LC_ALL=C sort; }
 
 # PVE-shell 留下的规则：默认端口、旧脚本里改过的端口、新配置已覆盖的端口、两个域名、Gmail 放行；再加三条别人的规则和旧版切换中断留下的链
 echo 'DROP_PORTS="25,26,465,587,2525"  # 改过' > /usr/local/sbin/vm-netguard.sh
@@ -78,6 +79,26 @@ for b in iptables ip6tables; do
 done
 iptables -I FORWARD -d $gmail/32 -p tcp -m multiport --dports 465,587 -m comment --comment vm-netguard-gmail-smtp -j ACCEPT
 iptables -A FORWARD -p tcp -m multiport --dports 460:590,3389 -j DROP   # 不在新配置里：来源不明，不能删
+
+# check 预演用例 1：存在上游版规则 + 外部端口重叠，且 check 前后 iptables-save、/etc、/run 完全一致
+printf 'BLOCK_DOMAINS="shlii.io"\nDROP_PORTS="25,26,465,587,6880:6999"\nWHITELIST_VMIDS="101 102"\nENABLE_LOG="1"\n' > "$t/check-ok.conf"
+snap=$(check_snap)
+chk_out=$(bash "$script" check "$t/check-ok.conf"); chk_rc=$?
+[ "$chk_rc" -eq 0 ] || bad "正常配置 check 退出码应为 0，实际 $chk_rc: $chk_out"
+[[ "$chk_out" == *"INFO: 将接管并移除上游 PVE-shell 版规则"* ]] || bad "check 缺少上游版规则接管提示: $chk_out"
+[[ "$chk_out" == *"WARN: 已有外部规则处理相同端口"* ]] || bad "check 缺少外部端口重叠告警: $chk_out"
+[ "$(tail -n 1 <<< "$chk_out")" = "RESULT: warn" ] || bad "check 最后一行应为 RESULT: warn: $chk_out"
+[ "$snap" = "$(check_snap)" ] || bad "正常配置 check 修改了规则或 /etc、/run 文件"
+
+# check 预演用例 2：非法端口配置应返回 RESULT: conflict 且退出码 2，不改任何规则/文件
+printf 'BLOCK_DOMAINS="shlii.io"\nDROP_PORTS="99999"\nWHITELIST_VMIDS=""\nENABLE_LOG="0"\n' > "$t/check-bad.conf"
+snap=$(check_snap)
+chk_out=$(bash "$script" check "$t/check-bad.conf"); chk_rc=$?
+[ "$chk_rc" -eq 2 ] || bad "非法端口 check 退出码应为 2，实际 $chk_rc: $chk_out"
+[[ "$chk_out" == *"CONFLICT: 规则校验失败"* ]] || bad "非法端口 check 缺少规则校验失败 CONFLICT: $chk_out"
+[ "$(tail -n 1 <<< "$chk_out")" = "RESULT: conflict" ] || bad "非法端口 check 最后一行应为 RESULT: conflict: $chk_out"
+[ "$snap" = "$(check_snap)" ] || bad "非法端口 check 修改了规则或 /etc、/run 文件"
+rm -f "$t/check-ok.conf" "$t/check-bad.conf"
 
 before=$(state) long="$(printf 'x%.0s' {1..130}).example"
 conf "$long" ""
@@ -100,6 +121,13 @@ want=$(printf '%s\n' "-P FORWARD ACCEPT" "-A FORWARD -j VMNETGUARD" "-A FORWARD 
 [ "$(sed 's/ --to [0-9]*//' <<< "$left")" = "$want"$'\n'"-A FORWARD -p tcp -m multiport --dports 460:590,3389 -j DROP"$'\n'"${want/VMNETGUARD/VMNETGUARD6}" ] || bad "FORWARD 里该删的没删或删多了:"$'\n'"$left"
 [ ! -e /run/vm-netguard.partial ] && cmp -s "$script" /usr/local/sbin/vm-netguard.sh && grep -q 'VMIDS="101 102"' /etc/vm-netguard.conf || bad "脚本或配置没有换成新的"
 iptables -D FORWARD -p tcp -m multiport --dports 460:590,3389 -j DROP
+
+# check 预演用例 3：安装后对相同配置再次 check 应为 无变化 且不修改规则/文件
+snap=$(check_snap)
+chk_out=$(bash /usr/local/sbin/vm-netguard.sh check); chk_rc=$?
+[ "$chk_rc" -eq 0 ] || bad "无变化 check 退出码应为 0，实际 $chk_rc: $chk_out"
+[[ "$chk_out" == *"CHANGE: 无变化"* ]] || bad "无变化 check 应输出 CHANGE: 无变化: $chk_out"
+[ "$snap" = "$(check_snap)" ] || bad "无变化 check 修改了规则或 /etc、/run 文件"
 
 for a in "$gmail $other" "$gmail6 $other6"; do
   read -r g o <<< "$a"

@@ -275,6 +275,38 @@ pub async fn del_whitelist(State(state): State<Arc<AppState>>, jar: CookieJar, P
 
 // ---- 下发与状态 ----
 
+/// 主机在 netguard 下发/预演中的动作判定
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetguardHostAction {
+    Apply,
+    Uninstall,
+}
+
+impl NetguardHostAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Apply => "apply",
+            Self::Uninstall => "uninstall",
+        }
+    }
+}
+
+/// 根据生效范围与已安装状态决定单台主机动作：
+/// 范围内 → Apply；范围外但已装 → Uninstall；其余 → None（跳过）
+pub fn select_host_action(
+    scope: &std::collections::HashMap<i64, bool>,
+    installed: &std::collections::HashSet<i64>,
+    host_id: i64,
+) -> Option<NetguardHostAction> {
+    if scope.get(&host_id).copied().unwrap_or(false) {
+        Some(NetguardHostAction::Apply)
+    } else if installed.contains(&host_id) {
+        Some(NetguardHostAction::Uninstall)
+    } else {
+        None
+    }
+}
+
 /// 把当前管控配置下发到所有生效主机（范围内的装/更新，范围外但已装的卸载）
 pub async fn deploy(State(state): State<Arc<AppState>>, jar: CookieJar) -> Json<Value> {
     let actor = crate::audit::actor_from_cookie(&state.db, &jar).await;
@@ -293,14 +325,10 @@ pub async fn deploy(State(state): State<Arc<AppState>>, jar: CookieJar) -> Json<
 
     let mut jobs_created: Vec<Value> = Vec::new();
     for host in &hosts {
-        let in_scope = scope.get(&host.id).copied().unwrap_or(false);
-        let has_component = installed.contains(&host.id);
-        let spec = if in_scope {
-            Some(crate::tasks::netguard_install(&state, host.id).await)
-        } else if has_component {
-            Some(Ok(crate::tasks::netguard_uninstall()))
-        } else {
-            None
+        let spec = match select_host_action(&scope, &installed, host.id) {
+            Some(NetguardHostAction::Apply) => Some(crate::tasks::netguard_install(&state, host.id).await),
+            Some(NetguardHostAction::Uninstall) => Some(Ok(crate::tasks::netguard_uninstall())),
+            None => None,
         };
         if let Some(Ok(spec)) = spec {
             match crate::jobs::create_and_enqueue(&state, host.id, spec, &actor).await {
@@ -313,6 +341,95 @@ pub async fn deploy(State(state): State<Arc<AppState>>, jar: CookieJar) -> Json<
     crate::audit::log(&state.db, &actor, "netguard.deploy", None, None,
         Some(&format!("{} 个任务", jobs_created.len())), None).await;
     Json(json!({"ok": true, "jobs": jobs_created}))
+}
+
+/// 批量预演：按与 deploy() 相同的主机筛选规则，为范围内主机创建只读 check 任务，
+/// 为范围外但已装主机创建「将卸载」提示任务，其余跳过
+pub async fn dry_run(State(state): State<Arc<AppState>>, jar: CookieJar) -> Json<Value> {
+    let actor = crate::audit::actor_from_cookie(&state.db, &jar).await;
+    let hosts = match crate::db::list_hosts(&state.db).await {
+        Ok(h) => h,
+        Err(e) => return Json(json!({"ok": false, "error": e.to_string()})),
+    };
+    let scope: std::collections::HashMap<i64, bool> =
+        sqlx::query_as::<_, (i64, bool)>("SELECT host_id, enabled FROM netguard_scope")
+            .fetch_all(&state.db).await.unwrap_or_default()
+            .into_iter().collect();
+    let installed: std::collections::HashSet<i64> =
+        sqlx::query_as::<_, (i64,)>("SELECT host_id FROM host_components WHERE component='netguard'")
+            .fetch_all(&state.db).await.unwrap_or_default()
+            .into_iter().map(|r| r.0).collect();
+
+    let mut jobs_created: Vec<Value> = Vec::new();
+    for host in &hosts {
+        let Some(action) = select_host_action(&scope, &installed, host.id) else {
+            continue;
+        };
+        let spec = match action {
+            NetguardHostAction::Apply => crate::tasks::netguard_check(&state, host.id).await,
+            NetguardHostAction::Uninstall => Ok(crate::tasks::netguard_check_uninstall()),
+        };
+        match spec {
+            Ok(spec) => match crate::jobs::create_and_enqueue(&state, host.id, spec, &actor).await {
+                Ok(id) => jobs_created.push(json!({
+                    "host": host.name,
+                    "host_id": host.id,
+                    "job_id": id,
+                    "action": action.as_str(),
+                })),
+                Err(e) => jobs_created.push(json!({
+                    "host": host.name,
+                    "host_id": host.id,
+                    "error": e.to_string(),
+                })),
+            },
+            Err(e) => jobs_created.push(json!({
+                "host": host.name,
+                "host_id": host.id,
+                "error": e.to_string(),
+            })),
+        }
+    }
+
+    crate::audit::log(&state.db, &actor, "netguard.dry_run", None, None,
+        Some(&format!("{} 个任务", jobs_created.len())), None).await;
+    Json(json!({"ok": true, "jobs": jobs_created}))
+}
+
+/// 单台主机预演：按范围/安装状态创建只读 check 任务；不在范围且未安装返回错误
+pub async fn dry_run_host(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    Path(host_id): Path<i64>,
+) -> Json<Value> {
+    let actor = crate::audit::actor_from_cookie(&state.db, &jar).await;
+    let scope: std::collections::HashMap<i64, bool> =
+        sqlx::query_as::<_, (i64, bool)>("SELECT host_id, enabled FROM netguard_scope WHERE host_id = ?")
+            .bind(host_id).fetch_all(&state.db).await.unwrap_or_default()
+            .into_iter().collect();
+    let installed: std::collections::HashSet<i64> =
+        sqlx::query_as::<_, (i64,)>("SELECT host_id FROM host_components WHERE host_id = ? AND component='netguard'")
+            .bind(host_id).fetch_all(&state.db).await.unwrap_or_default()
+            .into_iter().map(|r| r.0).collect();
+
+    let Some(action) = select_host_action(&scope, &installed, host_id) else {
+        return Json(json!({"ok": false, "error": "该主机不在生效范围且未安装"}));
+    };
+    let spec = match action {
+        NetguardHostAction::Apply => match crate::tasks::netguard_check(&state, host_id).await {
+            Ok(s) => s,
+            Err(e) => return Json(json!({"ok": false, "error": e.to_string()})),
+        },
+        NetguardHostAction::Uninstall => crate::tasks::netguard_check_uninstall(),
+    };
+    match crate::jobs::create_and_enqueue(&state, host_id, spec, &actor).await {
+        Ok(id) => {
+            crate::audit::log(&state.db, &actor, "netguard.dry_run", Some("host"), Some(host_id),
+                Some("1 个任务"), None).await;
+            Json(json!({"ok": true, "job_id": id}))
+        }
+        Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
+    }
 }
 
 /// 拉取指定主机的拦截日志（异步任务，前端轮询任务结果）

@@ -497,3 +497,181 @@ async fn schedule_disk_fallback_crud() {
     assert_eq!(c2["ok"], true);
     assert_eq!(c2["data"]["disk_fallback"], true);
 }
+
+#[test]
+fn netguard_select_host_action() {
+    use std::collections::{HashMap, HashSet};
+    use crate::api::netguard::{select_host_action, NetguardHostAction};
+
+    let scope: HashMap<i64, bool> = [(1, true), (2, false), (3, true), (4, false)].into_iter().collect();
+    let installed: HashSet<i64> = [2, 3, 5].into_iter().collect();
+
+    // in-scope（未装 / 已装）→ Apply
+    assert_eq!(select_host_action(&scope, &installed, 1), Some(NetguardHostAction::Apply));
+    assert_eq!(select_host_action(&scope, &installed, 3), Some(NetguardHostAction::Apply));
+    // out-of-scope 但已装（scope=false 或 scope 表无记录）→ Uninstall
+    assert_eq!(select_host_action(&scope, &installed, 2), Some(NetguardHostAction::Uninstall));
+    assert_eq!(select_host_action(&scope, &installed, 5), Some(NetguardHostAction::Uninstall));
+    // 其它（不在范围且未装）→ None
+    assert_eq!(select_host_action(&scope, &installed, 4), None);
+    assert_eq!(select_host_action(&scope, &installed, 99), None);
+}
+
+#[tokio::test]
+async fn netguard_check_job_spec_and_dry_run_api() {
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::{Request, StatusCode};
+    use serde_json::Value;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let pool = memory_db().await;
+    sql(&pool, "INSERT INTO hosts (id, name, host) VALUES \
+        (1, 'in-scope', '10.0.0.1'), \
+        (2, 'out-installed', '10.0.0.2'), \
+        (3, 'out-uninstalled', '10.0.0.3')").await;
+    sql(&pool, "INSERT INTO netguard_scope (host_id, enabled) VALUES (1, 1), (2, 0), (3, 0)").await;
+    sql(&pool, "INSERT INTO host_components (host_id, component, status, detail) VALUES (2, 'netguard', 'installed', 'netguard.install')").await;
+    sql(&pool, "INSERT INTO netguard_whitelist (host_id, vmid, note) VALUES (1, 101, 'test')").await;
+    sql(&pool, "INSERT OR REPLACE INTO settings (key, value) VALUES ('netguard_log_enabled', '1')").await;
+
+    let state = Arc::new(crate::AppState {
+        db: pool.clone(),
+        master_key: vec![0u8; 32],
+        tls_enabled: false,
+        login_limiter: crate::ratelimit::RateLimiter::new(50, 300),
+        static_dir: "static".into(),
+        known_hosts_path: "data/known_hosts".into(),
+        job_locks: crate::jobs::HostLocks::default(),
+        ai: crate::ai::AiRuntime::new(),
+    });
+
+    // 1. netguard_check JobSpec 验证
+    let spec = crate::tasks::netguard_check(&state, 1).await.unwrap();
+    assert_eq!(spec.kind, "netguard.check");
+    assert_eq!(spec.failure_policy, crate::jobs::POLICY_FAIL_OPEN);
+    assert_eq!(spec.timeout_secs, 90);
+    assert_eq!(spec.queue_ttl_secs, 600);
+    assert_eq!(spec.steps.len(), 1);
+    let cmd = &spec.steps[0].command;
+    assert!(cmd.len() <= 65536, "步骤命令超过 64KB 上限: {}", cmd.len());
+    assert!(cmd.contains("/tmp/vm-netguard.check.sh"), "应使用临时脚本路径");
+    assert!(cmd.contains("/tmp/vm-netguard.conf.check"), "应使用临时配置路径");
+    assert!(cmd.contains("bash /tmp/vm-netguard.check.sh check /tmp/vm-netguard.conf.check"));
+    assert!(cmd.contains("rm -f /tmp/vm-netguard.check.sh"), "应清理临时脚本");
+    assert!(cmd.contains("/tmp/vm-netguard.conf.check") && cmd.contains("exit $rc"), "应清理配置并保留退出码");
+    assert!(!cmd.contains("/usr/local/sbin/vm-netguard.sh"), "不得写入或覆盖正式脚本路径");
+    assert!(!cmd.contains("/etc/vm-netguard.conf"), "不得写入或覆盖正式配置路径");
+
+    // 2. netguard_check_uninstall JobSpec 验证
+    let un_spec = crate::tasks::netguard_check_uninstall();
+    assert_eq!(un_spec.kind, "netguard.check");
+    assert_eq!(un_spec.failure_policy, crate::jobs::POLICY_FAIL_OPEN);
+    assert_eq!(un_spec.timeout_secs, 90);
+    assert_eq!(un_spec.queue_ttl_secs, 600);
+    assert_eq!(un_spec.steps.len(), 1);
+    assert!(un_spec.steps[0].command.contains("CHANGE: 将卸载出网管控（该主机不在生效范围）"));
+    assert!(un_spec.steps[0].command.contains("RESULT: warn"));
+
+    // 3. post_job_hook 不得把 netguard.check 映射成安装或卸载
+    let fake_job = |host_id: i64| crate::jobs::Job {
+        id: 999,
+        host_id,
+        kind: "netguard.check".into(),
+        payload: "{}".into(),
+        signature: String::new(),
+        seq: 1,
+        status: "succeeded".into(),
+        failure_policy: crate::jobs::POLICY_FAIL_OPEN.into(),
+        checkpoint_step: 1,
+        timeout_secs: 90,
+        queue_ttl_secs: 600,
+        error: None,
+        created_by: None,
+        created_at: None,
+        started_at: None,
+        finished_at: None,
+    };
+    crate::tasks::post_job_hook(&state, &fake_job(1)).await.unwrap();
+    crate::tasks::post_job_hook(&state, &fake_job(2)).await.unwrap();
+    let comps: Vec<i64> = sqlx::query_scalar("SELECT host_id FROM host_components WHERE component='netguard' ORDER BY host_id")
+        .fetch_all(&pool).await.unwrap();
+    assert_eq!(comps, vec![2], "netguard.check 不得改写 host_components");
+
+    // 4. API 端到端：POST /netguard/dry-run 与 POST /netguard/dry-run/{host_id}
+    let app = crate::api::routes(state.clone());
+    let uid = crate::auth::setup_admin(&pool, "ng_admin", "Password123!").await.unwrap();
+    let tok = crate::auth::create_session(&pool, uid, true, None).await.unwrap();
+
+    let post = |path: &str| {
+        let app = app.clone();
+        let tok = tok.clone();
+        let path = path.to_string();
+        async move {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri(&path)
+                .header("cookie", format!("session={}", tok))
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 4321))));
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, v)
+        }
+    };
+
+    let (st, bulk) = post("/netguard/dry-run").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bulk["ok"], true, "{}", bulk);
+    let jobs = bulk["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 2, "应只为 in-scope 与 out-installed 创建任务: {}", bulk);
+    let mut actions: Vec<(i64, String)> = jobs.iter()
+        .map(|j| (j["host_id"].as_i64().unwrap(), j["action"].as_str().unwrap().to_string()))
+        .collect();
+    actions.sort_by_key(|x| x.0);
+    assert_eq!(actions, vec![(1, "apply".to_string()), (2, "uninstall".to_string())]);
+
+    // 审计记录只记任务数，不含配置内容
+    let audit_detail: String = sqlx::query_scalar(
+        "SELECT detail FROM audit_log WHERE action='netguard.dry_run' ORDER BY id DESC LIMIT 1"
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(audit_detail, "2 个任务");
+
+    // 单台：不在范围且未安装
+    let (st, r3) = post("/netguard/dry-run/3").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(r3["ok"], false);
+    assert_eq!(r3["error"], "该主机不在生效范围且未安装");
+
+    // 单台：in-scope 与 out-installed 均成功返回 job_id
+    let (st, r1) = post("/netguard/dry-run/1").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(r1["ok"], true, "{}", r1);
+    assert!(r1["job_id"].as_i64().unwrap() > 0);
+
+    let (st, r2) = post("/netguard/dry-run/2").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(r2["ok"], true, "{}", r2);
+    assert!(r2["job_id"].as_i64().unwrap() > 0);
+
+    // 5. SshCommandError Display 兼容 is_transport_error 且保留原始输出与退出码
+    let err255 = crate::deploy::SshCommandError {
+        code: Some(255),
+        stdout: String::new(),
+        stderr: "ssh: connect to host 10.0.0.1: Connection refused".into(),
+    };
+    assert!(crate::deploy::is_transport_error(&err255.to_string()));
+    let err2 = crate::deploy::SshCommandError {
+        code: Some(2),
+        stdout: "CHANGE: 新增域名 a.com\nCONFLICT: 规则校验失败(v4): bad port\nRESULT: conflict\n".into(),
+        stderr: String::new(),
+    };
+    assert_eq!(err2.code, Some(2));
+    assert!(err2.stdout.contains("RESULT: conflict"));
+    assert!(err2.to_string().starts_with("命令退出码 Some(2):"));
+}

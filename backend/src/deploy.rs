@@ -108,19 +108,40 @@ pub fn host_known_hosts<'a>(known_hosts_path: &'a str, host: &crate::db::Host) -
     }
 }
 
+/// 严格模式下远端命令非零退出的结构化错误：保留完整输出与退出码，
+/// Display 维持历史格式，确保 is_transport_error 与既有错误展示兼容
+#[derive(Debug)]
+pub struct SshCommandError {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl std::fmt::Display for SshCommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let detail: String = if self.stderr.trim().is_empty() {
+            self.stdout.trim().chars().take(500).collect()
+        } else {
+            self.stderr.trim().chars().take(500).collect()
+        };
+        write!(f, "命令退出码 {:?}: {}", self.code, detail)
+    }
+}
+
+impl std::error::Error for SshCommandError {}
+
 /// SSH 执行结果判定
 fn check_output(output: &std::process::Output, strict: bool) -> anyhow::Result<String> {
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     if strict {
         // 严格模式（任务框架）：非零退出即失败，避免「失败但有输出」被误判成功
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let detail: String = if stderr.trim().is_empty() {
-                stdout.trim().chars().take(500).collect()
-            } else {
-                stderr.trim().chars().take(500).collect()
-            };
-            return Err(anyhow::anyhow!("命令退出码 {:?}: {}", output.status.code(), detail));
+            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            return Err(anyhow::Error::new(SshCommandError {
+                code: output.status.code(),
+                stdout,
+                stderr,
+            }));
         }
         return Ok(stdout);
     }
