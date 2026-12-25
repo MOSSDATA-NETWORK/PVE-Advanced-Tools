@@ -10,6 +10,7 @@ import os
 import re
 import socket
 import subprocess
+import sys
 import time
 
 
@@ -88,10 +89,10 @@ def main():
         if m and int(m.group(1)) > 0:
             balloon_vms.append(os.path.basename(cf))
     netdev_lines = len(read_text("/proc/net/dev").splitlines())
-    print(f"  VM configs: {len(confs)} | Running (.pid): {len(pids)} | /proc/net/dev lines: {netdev_lines}")
+    print(f"  VM configs: {len(confs)} | PID files (estimate): {len(pids)} | /proc/net/dev lines: {netdev_lines}")
     print(f"  VMs with explicit balloon > 0: {len(balloon_vms)} (AutoBalloon safe if 0)")
     if len(pids) >= 850:
-        print(f"  [!] FD_SETSIZE CLIFF ALERT: {len(pids)} running VMs approaches POSIX select() 1024 FD limit if QMP is unbatched!")
+        print(f"  [!] FD_SETSIZE CLIFF ALERT: {len(pids)} PID files (estimate) approaches POSIX select() 1024 FD limit if QMP is unbatched!")
 
     qs = read_text("/usr/share/perl5/PVE/QemuServer.pm")
     has_batch = "$qmp_batch_size" in qs
@@ -115,6 +116,7 @@ def main():
 
     # 4. pvestatd journal warnings (last 2 hours + current PID since restart)
     print("\n[4. PVESTATD RECENT JOURNAL (2h & CURRENT PID)]")
+    print("  'status update time' threshold: full update_status() cycle >5 seconds")
     jout, _, _ = run(["journalctl", "-u", "pvestatd", "--since", "2 hours ago", "--no-pager"], timeout=30)
     wb_warns = sum(1 for l in jout.splitlines() if "closing with write buffer" in l)
     slow_lines = [l for l in jout.splitlines() if "status update time" in l]
@@ -130,18 +132,15 @@ def main():
 
     # 5. Direct Perl micro-benchmark of vmstatus() (no password needed!)
     print("\n[5. LIVE PERL VMSTATUS MICRO-BENCHMARK]")
-    sample_vmid = ""
-    for pf in sorted(pids):
-        m = re.search(r"/(\d+)\.pid$", pf)
-        if m:
-            sample_vmid = m.group(1)
-            break
     perl_code = r'''
 use strict; use warnings;
 use Time::HiRes qw(gettimeofday tv_interval);
 use PVE::Cluster;
 use PVE::QemuServer;
 use PVE::ProcFSTools;
+use PVE::INotify;
+use PVE::QMPClient;
+use JSON::PP qw(decode_json);
 
 PVE::Cluster::cfs_update();
 my $t0 = [gettimeofday];
@@ -152,38 +151,157 @@ $t0 = [gettimeofday];
 my $nd = PVE::ProcFSTools::read_proc_net_dev();
 printf "  read_proc_net_dev() : %.1f ms (devs=%d)\n", tv_interval($t0)*1000, scalar(keys %$nd);
 
-my $vmid = $ARGV[0];
-if ($vmid) {
-    my @times;
-    my $qmp_ok = 0;
-    for (1..5) {
-        $t0 = [gettimeofday];
-        my $r = PVE::QemuServer::vmstatus($vmid, 1);
-        push @times, tv_interval($t0)*1000;
-        $qmp_ok++ if $r->{$vmid} && defined($r->{$vmid}->{qmpstatus});
+my $node = PVE::INotify::nodename();
+my $task_json = qx{pvesh get /nodes/$node/tasks --limit 200 --output-format json 2>/dev/null};
+my $tasks = eval { decode_json($task_json) };
+my ($lifecycle_known, %lifecycle, $lifecycle_total) = (0);
+if (ref($tasks) eq 'ARRAY') {
+    $lifecycle_known = 1;
+    my $now = time();
+    for my $task (@$tasks) {
+        my $type = $task->{type} // '';
+        next if $type !~ /^(qmstart|qmreboot|qmstop)$/;
+        next if $task->{endtime} && $task->{endtime} < $now - 300;
+        $lifecycle{$type}++;
+        $lifecycle_total++;
     }
-    @times = sort { $a <=> $b } @times;
-    printf "  vmstatus(%s, 1) x5 : min=%.1fms med=%.1fms max=%.1fms (qmp_ok=%d/5)\n",
-        $vmid, $times[0], $times[2], $times[-1], $qmp_ok;
+    print '  lifecycle_tasks=' . (%lifecycle
+        ? join(',', map { "$_:$lifecycle{$_}" } sort keys %lifecycle)
+        : 'none') . " (active_or_last_5m)\n";
+} else {
+    print "  lifecycle_tasks=unavailable\n";
+}
+
+my @inactive_services;
+for my $svc (qw(pvestatd pvedaemon pveproxy systemd-journald)) {
+    system("systemctl is-active --quiet $svc");
+    push @inactive_services, $svc if $? != 0;
+}
+print '  service_inactive=' . (@inactive_services ? join(',', @inactive_services) : 'none') . "\n";
+my $recent_journal = qx{journalctl -u pvestatd --since '-5 min' --no-pager -o cat 2>/dev/null};
+my $journal_rc = $? >> 8;
+my $journal_unavailable = $journal_rc != 0;
+my $recent_warns = () = $recent_journal =~ /closing with write buffer/g;
+print '  recent_write_buffer_warnings_5m=' . ($journal_unavailable ? 'unavailable' : $recent_warns) . "\n";
+sub running_ids {
+    my ($list) = @_;
+    return join(',', sort { $a <=> $b } grep { $list->{$_}->{pid} } keys %$list);
+}
+my $before_ids = running_ids($vz);
+my ($vmid, $sample_age);
+for my $id (sort { $a <=> $b } keys %$vz) {
+    next if !$vz->{$id}->{pid};
+    my $age = qx{ps -p $vz->{$id}->{pid} -o etimes= 2>/dev/null};
+    chomp($age);
+    $age =~ s/\s+//g;
+    next if $age !~ /^\d+$/ || $age < 300;
+    ($vmid, $sample_age) = ($id, $age);
+    last;
+}
+if ($vmid) {
+    printf "  sample_vmid=%d process_age=%ds\n", $vmid, $sample_age;
+} else {
+    print "  sample_vmid=none (no VM with a live process older than 300s)\n";
+}
+
+sub has_core_qmp {
+    my ($d) = @_;
+    return $d
+        && defined($d->{'running-machine'})
+        && defined($d->{'running-qemu'})
+        && defined($d->{'proxmox-support'});
+}
+
+my %qmp_errors;
+my $original_queue_execute = \&PVE::QMPClient::queue_execute;
+{
+    no warnings 'redefine';
+    *PVE::QMPClient::queue_execute = sub {
+        my ($self, @args) = @_;
+        my $saved = $self->{queue_info};
+        my @ret = $original_queue_execute->($self, @args);
+        for my $queue (values %$saved) {
+            next if !defined($queue->{error});
+            my $error = $queue->{error};
+            my $kind = $error =~ /No balloon device has been activated/ ? 'balloon_unavailable'
+                : $error =~ /timeout/i ? 'timeout'
+                : $error =~ /Connection refused/i ? 'connection_refused'
+                : 'other';
+            $qmp_errors{$kind}++;
+        }
+        return @ret;
+    };
 }
 
 my $warns = 0;
 local $SIG{__WARN__} = sub { $warns++ if $_[0] =~ /closing with write buffer/; };
+my $single_ok = 0;
+my @times;
+if ($vmid) {
+    for (1..5) {
+        my $t0 = [gettimeofday];
+        my $r = PVE::QemuServer::vmstatus($vmid, 1);
+        push @times, tv_interval($t0) * 1000;
+        $single_ok++ if has_core_qmp($r->{$vmid});
+    }
+    @times = sort { $a <=> $b } @times;
+    printf "  single_vmstatus_ms_min_med_max=%.1f/%.1f/%.1f full_qmp_ok=%d/5\n",
+        $times[0], $times[2], $times[-1], $single_ok;
+} else {
+    print "  single_vmstatus=SKIP\n";
+}
+
 $t0 = [gettimeofday];
 my $all = PVE::QemuServer::vmstatus(undef, 1);
 my $dt = tv_interval($t0);
-my ($running, $qmp_ok) = (0, 0);
+my ($run, $core_ok, $blockstat_ok, $balloon_ok) = (0, 0, 0, 0);
 for my $id (keys %$all) {
-    if ($all->{$id}->{pid}) {
-        $running++;
-        $qmp_ok++ if defined($all->{$id}->{qmpstatus});
-    }
+    next if !$all->{$id}->{pid};
+    $run++;
+    $core_ok++ if has_core_qmp($all->{$id});
+    $blockstat_ok++ if defined($all->{$id}->{blockstat});
+    $balloon_ok++ if defined($all->{$id}->{ballooninfo});
 }
-printf "  vmstatus(ALL, 1)    : %.3f s (running=%d, qmp_ok=%d/%d, write_buf_warns=%d)\n",
-    $dt, $running, $qmp_ok, $running, $warns;
+printf "  vmstatus_all=%.3fs running=%d core_qmp_ok=%d/%d blockstat=%d/%d ballooninfo=%d/%d write_buf_warns=%d\n",
+    $dt, $run, $core_ok, $run, $blockstat_ok, $run, $balloon_ok, $run, $warns;
+my $after_vz = PVE::QemuServer::vzlist();
+my $running_set_changed = $before_ids ne running_ids($after_vz);
+print '  running_set=' . ($running_set_changed ? 'changed' : 'stable') . "\n";
+print '  qmp_errors=' . (%qmp_errors
+    ? join(',', map { "$_:$qmp_errors{$_}" } sort keys %qmp_errors)
+    : 'none') . "\n";
+
+my $command_errors = ($qmp_errors{timeout} // 0)
+    + ($qmp_errors{connection_refused} // 0) + ($qmp_errors{other} // 0);
+my @reasons;
+push @reasons, 'core_qmp_incomplete' if $core_ok != $run;
+push @reasons, 'single_qmp_incomplete' if $vmid && $single_ok < 5;
+push @reasons, 'qmp_command_errors' if $command_errors;
+push @reasons, 'write_buffer_warnings' if $warns;
+push @reasons, 'recent_write_buffer_warnings' if $recent_warns;
+push @reasons, 'journal_unavailable' if $journal_unavailable;
+push @reasons, 'service_inactive' if @inactive_services;
+push @reasons, 'single_latency_high' if $vmid && $times[2] > 50;
+push @reasons, 'full_latency_high' if $dt > 10;
+push @reasons, 'running_set_changed' if $running_set_changed;
+push @reasons, 'no_stable_sample' if !$vmid;
+if (@reasons) {
+    my $hard_failure = @inactive_services || $warns || $recent_warns || ($qmp_errors{other} // 0);
+    my $transition_issue = $core_ok != $run || ($vmid && $single_ok < 5)
+        || ($qmp_errors{timeout} // 0) || ($qmp_errors{connection_refused} // 0)
+        || ($vmid && $times[2] > 50) || $dt > 10;
+    my $inconclusive = !$hard_failure && ($journal_unavailable || !$vmid || $running_set_changed
+        || (!$lifecycle_known && @reasons) || ($lifecycle_total && $transition_issue));
+    my $result = $inconclusive ? 'INCONCLUSIVE' : 'FAIL';
+    printf "  result=%s reasons=%s\n", $result, join(',', @reasons);
+    exit($inconclusive ? 10 : 1);
+}
+print "  result=PASS scope=qmp_health\n";
 '''
-    pout, perr, prc = run(["perl", "-e", perl_code, sample_vmid], timeout=45)
+    pout, perr, prc = run(["perl", "-e", perl_code], timeout=120)
     print(pout or f"  [err rc={prc}] {perr}")
+    if pout and perr:
+        print(f"  [perl rc={prc}] {perr}", file=sys.stderr)
 
     # 6. pveproxy access.log analysis (today)
     print("\n[6. PVEPROXY ACCESS.LOG SUMMARY (CURRENT FILE)]")
@@ -225,7 +343,8 @@ printf "  vmstatus(ALL, 1)    : %.3f s (running=%d, qmp_ok=%d/%d, write_buf_warn
             print("  Top ALL 401 IPs:", all401.most_common(5))
     else:
         print("  /var/log/pveproxy/access.log not found")
+    return prc if prc in (0, 10) else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

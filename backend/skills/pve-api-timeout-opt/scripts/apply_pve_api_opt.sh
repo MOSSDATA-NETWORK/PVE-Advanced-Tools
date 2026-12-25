@@ -4,6 +4,7 @@
 # Usage (run on target PVE 9 host as root):
 #   bash apply_pve_api_opt.sh --dry-run
 #   bash apply_pve_api_opt.sh --apply [--with-volatile-journal] [--fix-dirty-sysctl]
+#   bash apply_pve_api_opt.sh --verify-only
 set -euo pipefail
 
 MODE="dry-run"
@@ -14,10 +15,11 @@ for arg in "$@"; do
     case "$arg" in
         --dry-run) MODE="dry-run" ;;
         --apply) MODE="apply" ;;
+        --verify-only) MODE="verify-only" ;;
         --with-volatile-journal) WITH_VOLATILE_JOURNAL=1 ;;
         --fix-dirty-sysctl) FIX_DIRTY_SYSCTL=1 ;;
         -h|--help)
-            echo "Usage: $0 [--dry-run | --apply] [--with-volatile-journal] [--fix-dirty-sysctl]"
+            echo "Usage: $0 [--dry-run | --apply | --verify-only] [--with-volatile-journal] [--fix-dirty-sysctl]"
             exit 0
             ;;
         *)
@@ -33,6 +35,21 @@ BACKUP_DIR="/root/pve-opt-backups/${DATE_TAG}"
 TARGET="/usr/share/perl5/PVE/QemuServer.pm"
 
 echo "=== PVE 9 High-Density API Optimizer ($HOST, mode=$MODE) ==="
+
+perl_syntax_check() {
+    local file=$1 log
+    log=$(mktemp /tmp/pve-perl-c.XXXXXX)
+    if perl -c "$file" >"$log" 2>&1; then
+        grep -Ev 'Subroutine .* redefined| syntax OK$' "$log" || true
+        rm -f "$log"
+        return 0
+    fi
+    grep -v 'Subroutine .* redefined' "$log" >&2 || true
+    rm -f "$log"
+    return 1
+}
+
+if [ "$MODE" != "verify-only" ]; then
 
 # 1. Verify sysfs vs /proc/net/dev parity on one active VM tap device
 python3 - << 'PY'
@@ -194,11 +211,10 @@ with open(dst_path, "w") as f:
 print("[CHECK] All 3 QemuServer.pm hunks matched cleanly.")
 PY
 
-if ! perl -c "$TMP_FILE" 2>&1 | grep -v "Subroutine .* redefined"; then
+if ! perl_syntax_check "$TMP_FILE"; then
     echo "[ERROR] perl -c syntax check FAILED on candidate QemuServer.pm!" >&2
     exit 1
 fi
-perl -c "$TMP_FILE" >/dev/null 2>&1
 echo "[CHECK] perl -c syntax check PASSED on candidate QemuServer.pm."
 
 if [ "$MODE" = "dry-run" ]; then
@@ -216,7 +232,7 @@ fi
 
 if ! cmp -s "$TARGET" "$TMP_FILE"; then
     cp "$TMP_FILE" "$TARGET"
-    if ! perl -c "$TARGET"; then
+    if ! perl_syntax_check "$TARGET"; then
         echo "[ERROR] perl -c failed after write! Rolling back immediately..." >&2
         cp -a "${BACKUP_DIR}/QemuServer.pm.orig" "$TARGET"
         exit 1
@@ -280,6 +296,10 @@ PVE 9 API Performance Optimization Backup & Rollback (${HOST}, ${DATE_TAG})
      patch -p0 /usr/share/perl5/PVE/QemuServer.pm < ${BACKUP_DIR}/QemuServer.pm.patch
      perl -c /usr/share/perl5/PVE/QemuServer.pm && systemctl restart pvestatd && systemctl reload pvedaemon
 
+   Verify without patching or restarting services:
+     bash apply_pve_api_opt.sh --verify-only
+   Exit 10 means inconclusive lifecycle/journal data, a changed running-VM set, or no stable sample; inspect reasons and rerun in a quiet window.
+
 2. /etc/systemd/journald.conf.d/99-volatile.conf (if enabled):
    Rollback:
      rm -f /etc/systemd/journald.conf.d/99-volatile.conf && systemctl restart systemd-journald
@@ -295,44 +315,187 @@ systemctl reload pvedaemon
 echo "[WAIT] Sleeping 5s for pvedaemon workers to finish graceful reload..."
 sleep 5
 
-# 9. Post-apply verification
-echo "=== POST-APPLY VERIFICATION ==="
+fi
+
+# 9. Post-apply or standalone verification
+echo "=== PVE API VERIFICATION ==="
 for svc in systemd-journald pvestatd pvedaemon pveproxy; do
     echo "  $svc: $(systemctl is-active "$svc")"
 done
 PVESTATD_PID=$(pgrep -xo pvestatd || true)
 if [ -n "$PVESTATD_PID" ]; then
     echo "  pvestatd pid=$PVESTATD_PID open_fds=$(ls "/proc/${PVESTATD_PID}/fd" | wc -l)"
+    echo "  write_buf_warns_last_1m=$(journalctl -u pvestatd --since '-1 min' --no-pager -o cat | grep -c 'closing with write buffer' || true)"
+    echo "  write_buf_warns_last_5m=$(journalctl -u pvestatd --since '-5 min' --no-pager -o cat | grep -c 'closing with write buffer' || true)"
+    echo "  write_buf_warns_since_restart=$(journalctl _PID="$PVESTATD_PID" --no-pager -o cat | grep -c 'closing with write buffer' || true)"
 fi
 
-SAMPLE_VMID=$(ls /run/qemu-server/*.pid 2>/dev/null | head -n1 | grep -oE '[0-9]+' || true)
-perl -e '
-use strict; use warnings;
+set +e
+perl - <<'PL'
+use strict;
+use warnings;
 use Time::HiRes qw(gettimeofday tv_interval);
+use JSON::PP qw(decode_json);
 use PVE::Cluster;
+use PVE::INotify;
 use PVE::QemuServer;
+use PVE::QMPClient;
 
 PVE::Cluster::cfs_update();
-my $vmid = $ARGV[0];
+my $node = PVE::INotify::nodename();
+my $task_json = qx{pvesh get /nodes/$node/tasks --limit 200 --output-format json 2>/dev/null};
+my $tasks = eval { decode_json($task_json) };
+my ($lifecycle_known, %lifecycle, $lifecycle_total) = (0);
+if (ref($tasks) eq 'ARRAY') {
+    $lifecycle_known = 1;
+    my $now = time();
+    for my $task (@$tasks) {
+        my $type = $task->{type} // '';
+        next if $type !~ /^(qmstart|qmreboot|qmstop)$/;
+        next if $task->{endtime} && $task->{endtime} < $now - 300;
+        $lifecycle{$type}++;
+        $lifecycle_total++;
+    }
+    print '  lifecycle_tasks=' . (%lifecycle
+        ? join(',', map { "$_:$lifecycle{$_}" } sort keys %lifecycle)
+        : 'none') . " (active_or_last_5m)\n";
+} else {
+    print "  lifecycle_tasks=unavailable\n";
+}
+
+my @inactive_services;
+for my $svc (qw(pvestatd pvedaemon pveproxy systemd-journald)) {
+    system("systemctl is-active --quiet $svc");
+    push @inactive_services, $svc if $? != 0;
+}
+print '  service_inactive=' . (@inactive_services ? join(',', @inactive_services) : 'none') . "\n";
+my $recent_journal = qx{journalctl -u pvestatd --since '-5 min' --no-pager -o cat 2>/dev/null};
+my $journal_rc = $? >> 8;
+my $journal_unavailable = $journal_rc != 0;
+my $recent_warns = () = $recent_journal =~ /closing with write buffer/g;
+print '  recent_write_buffer_warnings_5m=' . ($journal_unavailable ? 'unavailable' : $recent_warns) . "\n";
+
+my $vz = PVE::QemuServer::vzlist();
+sub running_ids {
+    my ($list) = @_;
+    return join(',', sort { $a <=> $b } grep { $list->{$_}->{pid} } keys %$list);
+}
+my $before_ids = running_ids($vz);
+my ($vmid, $sample_age);
+for my $id (sort { $a <=> $b } keys %$vz) {
+    next if !$vz->{$id}->{pid};
+    my $age = qx{ps -p $vz->{$id}->{pid} -o etimes= 2>/dev/null};
+    chomp($age);
+    $age =~ s/\s+//g;
+    next if $age !~ /^\d+$/ || $age < 300;
+    ($vmid, $sample_age) = ($id, $age);
+    last;
+}
 if ($vmid) {
-    my @t; my $ok = 0;
+    printf "  sample_vmid=%d process_age=%ds\n", $vmid, $sample_age;
+} else {
+    print "  sample_vmid=none (no VM with a live process older than 300s)\n";
+}
+
+sub has_core_qmp {
+    my ($d) = @_;
+    return $d
+        && defined($d->{'running-machine'})
+        && defined($d->{'running-qemu'})
+        && defined($d->{'proxmox-support'});
+}
+
+my %qmp_errors;
+my $original_queue_execute = \&PVE::QMPClient::queue_execute;
+{
+    no warnings 'redefine';
+    *PVE::QMPClient::queue_execute = sub {
+        my ($self, @args) = @_;
+        my $saved = $self->{queue_info};
+        my @ret = $original_queue_execute->($self, @args);
+        for my $queue (values %$saved) {
+            next if !defined($queue->{error});
+            my $error = $queue->{error};
+            my $kind = $error =~ /No balloon device has been activated/ ? 'balloon_unavailable'
+                : $error =~ /timeout/i ? 'timeout'
+                : $error =~ /Connection refused/i ? 'connection_refused'
+                : 'other';
+            $qmp_errors{$kind}++;
+        }
+        return @ret;
+    };
+}
+
+my $warns = 0;
+local $SIG{__WARN__} = sub { $warns++ if $_[0] =~ /closing with write buffer/; };
+my $single_ok = 0;
+my @times;
+if ($vmid) {
     for (1..5) {
         my $t0 = [gettimeofday];
         my $r = PVE::QemuServer::vmstatus($vmid, 1);
-        push @t, tv_interval($t0)*1000;
-        $ok++ if $r->{$vmid} && defined($r->{$vmid}->{qmpstatus});
+        push @times, tv_interval($t0) * 1000;
+        $single_ok++ if has_core_qmp($r->{$vmid});
     }
-    @t = sort { $a <=> $b } @t;
-    printf "  [AFTER] vmstatus(%s, 1) x5 : min=%.1fms med=%.1fms max=%.1fms (qmp_ok=%d/5)\n", $vmid, $t[0], $t[2], $t[-1], $ok;
+    @times = sort { $a <=> $b } @times;
+    printf "  single_vmstatus_ms_min_med_max=%.1f/%.1f/%.1f full_qmp_ok=%d/5\n",
+        $times[0], $times[2], $times[-1], $single_ok;
+} else {
+    print "  single_vmstatus=SKIP\n";
 }
-my $warns = 0;
-local $SIG{__WARN__} = sub { $warns++ if $_[0] =~ /closing with write buffer/; };
+
 my $t0 = [gettimeofday];
 my $all = PVE::QemuServer::vmstatus(undef, 1);
 my $dt = tv_interval($t0);
-my ($run, $ok) = (0, 0);
+my ($run, $core_ok, $blockstat_ok, $balloon_ok) = (0, 0, 0, 0);
 for my $id (keys %$all) {
-    if ($all->{$id}->{pid}) { $run++; $ok++ if defined($all->{$id}->{qmpstatus}); }
+    next if !$all->{$id}->{pid};
+    $run++;
+    $core_ok++ if has_core_qmp($all->{$id});
+    $blockstat_ok++ if defined($all->{$id}->{blockstat});
+    $balloon_ok++ if defined($all->{$id}->{ballooninfo});
 }
-printf "  [AFTER] vmstatus(ALL, 1)    : %.3f s (running=%d, qmp_ok=%d/%d, write_buf_warns=%d)\n", $dt, $run, $ok, $run, $warns;
-' "$SAMPLE_VMID"
+printf "  vmstatus_all=%.3fs running=%d core_qmp_ok=%d/%d blockstat=%d/%d ballooninfo=%d/%d write_buf_warns=%d\n",
+    $dt, $run, $core_ok, $run, $blockstat_ok, $run, $balloon_ok, $run, $warns;
+my $after_vz = PVE::QemuServer::vzlist();
+my $running_set_changed = $before_ids ne running_ids($after_vz);
+print '  running_set=' . ($running_set_changed ? 'changed' : 'stable') . "\n";
+print '  qmp_errors=' . (%qmp_errors
+    ? join(',', map { "$_:$qmp_errors{$_}" } sort keys %qmp_errors)
+    : 'none') . "\n";
+
+my $command_errors = ($qmp_errors{timeout} // 0)
+    + ($qmp_errors{connection_refused} // 0) + ($qmp_errors{other} // 0);
+my @reasons;
+push @reasons, 'core_qmp_incomplete' if $core_ok != $run;
+push @reasons, 'single_qmp_incomplete' if $vmid && $single_ok < 5;
+push @reasons, 'qmp_command_errors' if $command_errors;
+push @reasons, 'write_buffer_warnings' if $warns;
+push @reasons, 'recent_write_buffer_warnings' if $recent_warns;
+push @reasons, 'journal_unavailable' if $journal_unavailable;
+push @reasons, 'service_inactive' if @inactive_services;
+push @reasons, 'single_latency_high' if $vmid && $times[2] > 50;
+push @reasons, 'full_latency_high' if $dt > 10;
+push @reasons, 'running_set_changed' if $running_set_changed;
+push @reasons, 'no_stable_sample' if !$vmid;
+if (@reasons) {
+    my $hard_failure = @inactive_services || $warns || $recent_warns || ($qmp_errors{other} // 0);
+    my $transition_issue = $core_ok != $run || ($vmid && $single_ok < 5)
+        || ($qmp_errors{timeout} // 0) || ($qmp_errors{connection_refused} // 0)
+        || ($vmid && $times[2] > 50) || $dt > 10;
+    my $inconclusive = !$hard_failure && ($journal_unavailable || !$vmid || $running_set_changed
+        || (!$lifecycle_known && @reasons) || ($lifecycle_total && $transition_issue));
+    my $result = $inconclusive ? 'INCONCLUSIVE' : 'FAIL';
+    printf "  result=%s reasons=%s\n", $result, join(',', @reasons);
+    exit($inconclusive ? 10 : 1);
+}
+print "  result=PASS scope=qmp_health\n";
+PL
+VERIFY_RC=$?
+set -e
+case "$VERIFY_RC" in
+    0) echo "[VERIFY] QMP health checks passed; complete the external API and FD checks in the runbook." ;;
+    10) echo "[VERIFY] Inconclusive; inspect reasons and rerun --verify-only with a stable VM set in a quiet window." ;;
+    *) VERIFY_RC=1; echo "[VERIFY] Verification failed; inspect the QMP errors above." >&2 ;;
+esac
+exit "$VERIFY_RC"

@@ -85,7 +85,43 @@ Share these with the user's management-panel engineering team for multiplicative
 
 ---
 
-## 4. Production Before/After Benchmarks (3 High-Density PVE 9 Nodes)
+## 4. Verification Correctness, Package Upgrades & VM Lifecycle Noise
+
+### Package upgrades
+
+`apt upgrade qemu-server` replaces `/usr/share/perl5/PVE/QemuServer.pm`, including previously applied local patches. A post-upgrade return of `closing with write buffer`, rising QMP FD counts, or degraded `status/current` responses should trigger a package-version and patch-marker check. Confirm all three anchors with `apply_pve_api_opt.sh --dry-run`; the dry-run must match the new package version before re-applying.
+
+### Required QMP evidence
+
+`qmpstatus` is not a reliable success counter: near the end of `vmstatus()`, PVE fills missing values from the process-level `status` field. A result can therefore report `qmp_ok=N/N` while QMP timed out and detailed fields are absent.
+
+Count core QMP success only when `running-machine`, `running-qemu`, and `proxmox-support` are present. Report `blockstat` separately and expect it for disk-equipped VMs. `ballooninfo` is optional: `No balloon device has been activated` means the guest has no active balloon device and must not be counted as a core QMP failure. Preserve the counts of `timeout`, `connection_refused`, `balloon_unavailable`, and other QMP errors instead of letting `queue_execute(undef, 2)` hide them.
+
+For single-VM latency checks, do not select the first `/run/qemu-server/*.pid` file. The file can be stale or belong to a VM in a lifecycle transition. Select from `vzlist()`, verify the PID exists, and require a process at least 300 seconds old. If none exists, report the single-VM check as inconclusive.
+
+### Lifecycle-aware interpretation
+
+Aggregate active and recently completed `qmstart`, `qmreboot`, and `qmstop` tasks without printing users or VM metadata. Use task end time for completed operations; a long operation that just finished can still explain recent QMP transitions. Also compare running-VM counts across measurements.
+
+During these operations, `Connection refused`, missing sockets, stale pid files, and short `got timeout` bursts can reflect QMP endpoints being replaced. An incomplete result is **inconclusive** while relevant activity is active or recent. Wait for a quiet window and rerun:
+
+```bash
+bash apply_pve_api_opt.sh --verify-only
+```
+
+Exit codes are `0` for pass, `10` for inconclusive activity, unavailable lifecycle/journal data, a changed running-VM set, or no stable sample, and `1` for verification failure. Only QMP completeness, connection/timeout errors, and latency can be downgraded by lifecycle activity. Inactive services, current/recent write-buffer warnings, and unknown QMP errors always return `1`; independent hard failures take precedence over inconclusive conditions.
+
+`PASS scope=qmp_health` requires active services, no non-balloon QMP errors, no current/recent write-buffer warnings, a stable running-VM set, single-VM median latency `<=50ms`, and full `vmstatus` time `<=10s`. The 10-second full-scan value is a conservative fault limit; use the node-specific quiet-window baseline for performance comparisons. External `status/current` responses and FD targets remain separate runbook checks.
+
+Do not increase QMP timeouts or change batch size solely to absorb lifecycle transitions. Persistent failures in a quiet window remain a real fault and require further diagnosis.
+
+### Journal interpretation
+
+`pvestatd` emits `status update time` only when the complete `update_status()` cycle exceeds **5 seconds**. The cycle includes node, QEMU, LXC, storage, network, and metric updates, so it is broader than `vmstatus(ALL, 1)`. Missing log lines can mean faster cycles rather than no cycles. Report `closing with write buffer` over the last 1 minute, last 5 minutes, and since the current process started; keep historical counts separate from current-window health.
+
+---
+
+## 5. Production Before/After Benchmarks (3 High-Density PVE 9 Nodes)
 
 | Node Profile | Metric | Before | After |
 | :--- | :--- | :--- | :--- |
