@@ -30,6 +30,16 @@ use tokio::{
     task::JoinSet,
 };
 
+fn transition_message(vmid: u32, resource: &str, previous: u8, score: &Score) -> Option<String> {
+    if previous == score.stage {
+        return None;
+    }
+    Some(format!(
+        "vmid={vmid} resource={resource} stage={} previous_stage={} points={:.3}",
+        score.stage, previous, score.points
+    ))
+}
+
 struct Meter {
     order: (i64, ReportTarget),
     sampler: Sampler,
@@ -83,6 +93,7 @@ impl Meter {
         let leave = rule.leave_points;
         for (name, &rate) in &ports {
             let score = self.network.entry(name.clone()).or_default();
+            let previous_stage = score.stage;
             score.align(enter, leave);
             let ceiling = cap
                 .and_then(|c| c.network.get(name))
@@ -97,12 +108,16 @@ impl Meter {
                 true,
                 elapsed,
             );
+            if let Some(message) = transition_message(vmid, &name, previous_stage, score) {
+                eprintln!("{message}");
+            }
             desired.network.insert(
                 name.clone(),
                 (rate, level(score, &bands(rule.bandwidth_percent))),
             );
         }
         if let Some(cores) = cores {
+            let previous_stage = self.cpu.stage;
             self.cpu.align(enter, leave);
             if slow && (sample.cpu.is_some() || now.saturating_sub(self.cpu_scored) > 60) {
                 let capacity = cores;
@@ -117,12 +132,16 @@ impl Meter {
                 );
                 self.cpu_scored = now;
             }
+            if let Some(message) = transition_message(vmid, "cpu", previous_stage, &self.cpu) {
+                eprintln!("{message}");
+            }
             desired.cpu = Some((cores, level(&self.cpu, &bands(rule.cpu_percent))));
         } else {
             self.cpu = Score::default();
             self.cpu_scored = now;
         }
         if let Some(plan) = disk {
+            let previous_stage = self.disk.stage;
             self.disk.align(enter, leave);
             if slow && (sample.disk.is_some() || now.saturating_sub(self.disk_scored) > 60) {
                 let limits = cap.and_then(|c| c.disk).unwrap_or(plan);
@@ -141,6 +160,9 @@ impl Meter {
                     now.saturating_sub(self.disk_scored),
                 );
                 self.disk_scored = now;
+            }
+            if let Some(message) = transition_message(vmid, "disk", previous_stage, &self.disk) {
+                eprintln!("{message}");
             }
             desired.disk = Some((plan, level(&self.disk, &bands(rule.disk_percent))));
         } else {
@@ -592,6 +614,19 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn transition_messages_include_resource_stage_and_points() {
+        let mut score = Score::default();
+        assert!(transition_message(200, "net0", 0, &score).is_none());
+        score.points = -10.25;
+        score.stage = 1;
+        let message = transition_message(200, "net0", 0, &score).unwrap();
+        assert!(message.contains("vmid=200"));
+        assert!(message.contains("resource=net0"));
+        assert!(message.contains("stage=1"));
+        assert!(message.contains("points=-10.250"));
+    }
+
     #[test]
     fn custom_percent_changes_the_enforcement_target_without_changing_credits() {
         let mut network = Score::default();

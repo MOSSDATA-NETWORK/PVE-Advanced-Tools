@@ -11,6 +11,7 @@ pub mod notifications;
 pub mod optimize;
 pub mod passkey;
 pub mod qos_service;
+pub mod qos_inventory;
 pub mod qos;
 pub mod results;
 pub mod scans;
@@ -45,6 +46,7 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .route("/invites/{token}/accept", post(team::accept_invite))
         .route("/version", get(version::current))
         .route("/v1/native-qos/control", get(qos_service::control))
+        .route("/v1/native-qos/inventory", get(qos_inventory::inventory))
         .route("/v1/native-qos/{*unknown}", axum::routing::any(qos_service::not_found))
         // 仍使用 vmqos 的主机沿用原节点接口和凭据。
         .route("/v1/vmqos/snapshot", get(vmqos::snapshot))
@@ -116,6 +118,7 @@ pub fn routes(state: Arc<AppState>) -> Router {
         // Historical vmqos settings and events remain readable.
         .route("/qos/templates", get(qos::list_templates))
         .route("/qos/policies", get(qos::list_policies))
+        .route("/qos/policies/import", post(qos_inventory::import))
         .route("/qos/events", get(qos::list_events))
         .route("/qos/nodes", get(qos::list_nodes))
         .route("/qos/hosts/{id}/tokens", get(qos::list_tokens))

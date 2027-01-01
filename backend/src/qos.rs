@@ -55,8 +55,8 @@ pub fn node_ip_matches(host_addr: &str, node_ip: &str) -> bool {
 
 /// 按契约 §2.2 生成 schema v2 快照
 pub async fn build_snapshot(state: &Arc<AppState>, host: &crate::db::Host) -> anyhow::Result<Value> {
-    let policies = sqlx::query_as::<_, (i64, String, String, i64, Option<i64>)>(
-        "SELECT id, vmid, origin, initial_mbps, net2_mbps FROM qos_policies WHERE host_id=? AND enabled=1 ORDER BY id"
+    let policies = sqlx::query_as::<_, (i64, String, String, i64, Option<i64>, Option<f64>, Option<f64>, Option<f64>, Option<f64>, Option<f64>)>(
+        "SELECT id, vmid, origin, initial_mbps, net2_mbps, cpu_cores, mbps_rd, mbps_wr, iops_rd, iops_wr FROM qos_policies WHERE host_id=? AND enabled=1 ORDER BY id"
     )
     .bind(host.id).fetch_all(&state.db).await?;
 
@@ -65,7 +65,7 @@ pub async fn build_snapshot(state: &Arc<AppState>, host: &crate::db::Host) -> an
 
     let mut domestic: Vec<Value> = Vec::new();
     let mut intl: Vec<Value> = Vec::new();
-    for (pid, vmid, origin, mbps, net2) in policies {
+    for (pid, vmid, origin, mbps, net2, cpu_cores, mbps_rd, mbps_wr, iops_rd, iops_wr) in policies {
         let Ok(vmid_num) = vmid.parse::<u32>() else { continue };
         let mut ports = vec![json!({"name": "net0", "initial_mbps": mbps, "mac": Value::Null})];
         // net2 为国内专线最终值（契约 §2.2）
@@ -74,7 +74,7 @@ pub async fn build_snapshot(state: &Arc<AppState>, host: &crate::db::Host) -> an
                 ports.push(json!({"name": "net2", "initial_mbps": n2, "mac": Value::Null}));
             }
         }
-        let svc = json!({
+        let mut svc = json!({
             "service_id": pid,
             "vmid": vmid_num,
             "cluster_id": cluster_id,
@@ -87,6 +87,14 @@ pub async fn build_snapshot(state: &Arc<AppState>, host: &crate::db::Host) -> an
             },
             "ports": ports,
         });
+        if let Some(cores) = cpu_cores.filter(|v| v.is_finite() && *v > 0.0) {
+            svc["cpu"] = json!({"cores": cores});
+        }
+        if let (Some(rd), Some(wr), Some(ird), Some(iwr)) = (mbps_rd, mbps_wr, iops_rd, iops_wr) {
+            if [rd, wr, ird, iwr].iter().all(|v| v.is_finite() && *v > 0.0) {
+                svc["disk"] = json!({"mbps_rd": rd, "mbps_wr": wr, "iops_rd": ird, "iops_wr": iwr});
+            }
+        }
         if origin == "domestic" { domestic.push(svc) } else { intl.push(svc) }
     }
 

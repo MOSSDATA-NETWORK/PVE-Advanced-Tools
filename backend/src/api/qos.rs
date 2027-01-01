@@ -25,18 +25,19 @@ pub struct PolicyQuery {
 
 pub async fn list_policies(State(state): State<Arc<AppState>>, Query(q): Query<PolicyQuery>) -> Json<Value> {
     let rows = if let Some(hid) = q.host_id {
-        sqlx::query_as::<_, (i64, i64, Option<String>, String, String, i64, Option<i64>, i64)>(
-            "SELECT id, host_id, vm_uuid, vmid, origin, initial_mbps, net2_mbps, enabled FROM qos_policies WHERE host_id=? ORDER BY vmid"
+        sqlx::query_as::<_, (i64, i64, Option<String>, String, String, i64, Option<i64>, i64, Option<f64>, Option<f64>, Option<f64>, Option<f64>, Option<f64>)>(
+            "SELECT id, host_id, vm_uuid, vmid, origin, initial_mbps, net2_mbps, enabled, cpu_cores, mbps_rd, mbps_wr, iops_rd, iops_wr FROM qos_policies WHERE host_id=? ORDER BY vmid"
         ).bind(hid).fetch_all(&state.db).await
     } else {
-        sqlx::query_as::<_, (i64, i64, Option<String>, String, String, i64, Option<i64>, i64)>(
-            "SELECT id, host_id, vm_uuid, vmid, origin, initial_mbps, net2_mbps, enabled FROM qos_policies ORDER BY host_id, vmid"
+        sqlx::query_as::<_, (i64, i64, Option<String>, String, String, i64, Option<i64>, i64, Option<f64>, Option<f64>, Option<f64>, Option<f64>, Option<f64>)>(
+            "SELECT id, host_id, vm_uuid, vmid, origin, initial_mbps, net2_mbps, enabled, cpu_cores, mbps_rd, mbps_wr, iops_rd, iops_wr FROM qos_policies ORDER BY host_id, vmid"
         ).fetch_all(&state.db).await
     };
     match rows {
-        Ok(r) => Json(json!({"ok": true, "data": r.iter().map(|(id, hid, uuid, vmid, origin, mbps, net2, enabled)| json!({
+        Ok(r) => Json(json!({"ok": true, "data": r.iter().map(|(id, hid, uuid, vmid, origin, mbps, net2, enabled, cpu_cores, mbps_rd, mbps_wr, iops_rd, iops_wr)| json!({
             "id": id, "host_id": hid, "vm_uuid": uuid, "vmid": vmid, "origin": origin,
-            "initial_mbps": mbps, "net2_mbps": net2, "enabled": *enabled == 1
+            "initial_mbps": mbps, "net2_mbps": net2, "enabled": *enabled == 1,
+            "cpu_cores": cpu_cores, "mbps_rd": mbps_rd, "mbps_wr": mbps_wr, "iops_rd": iops_rd, "iops_wr": iops_wr
         })).collect::<Vec<_>>()})),
         Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
     }

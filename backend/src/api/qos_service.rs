@@ -61,7 +61,7 @@ fn resource_switches(row: &sqlx::sqlite::SqliteRow) -> ResourceSwitches {
 pub async fn not_found() -> Error {
     Error(StatusCode::NOT_FOUND, "QoS 接口不存在")
 }
-fn token(headers: &HeaderMap) -> Result<String, Error> {
+pub(crate) fn token(headers: &HeaderMap) -> Result<String, Error> {
     headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
