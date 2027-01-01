@@ -676,7 +676,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
 
-    const CA: &str = "-----BEGIN CERTIFICATE-----
+    pub(crate) const CA: &str = "-----BEGIN CERTIFICATE-----
 MIIDBzCCAe+gAwIBAgIUIT50HO7pI6DgWbYLW8qNa/PjhtowDQYJKoZIhvcNAQEL
 BQAwEzERMA8GA1UEAwwIcHZlLXRlc3QwHhcNMjYxMjA5MTAyMDI3WhcNMjYxMjEw
 MTAyMDI3WjATMREwDwYDVQQDDAhwdmUtdGVzdDCCASIwDQYJKoZIhvcNAQEBBQAD

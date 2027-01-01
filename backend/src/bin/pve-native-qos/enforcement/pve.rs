@@ -63,7 +63,7 @@ pub(crate) struct Pve {
 
 impl Pve {
     pub(crate) fn new(node: &str, token: &str, ca_file: &Path) -> anyhow::Result<Self> {
-        let node = node.to_ascii_lowercase();
+        let node = node.to_string();
         if !valid_node(&node) {
             anyhow::bail!("node name must be a hostname");
         }
@@ -313,6 +313,25 @@ fn classify(status: StatusCode, message: &str) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_names_keep_pve_case() {
+        let dir = std::env::temp_dir().join(format!(
+            "qos-node-case-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let ca = dir.join("ca.pem");
+        std::fs::write(&ca, super::super::tests::CA).unwrap();
+        let pve = Pve::new("LAX1-SRV23", "user@pam!id=secret", &ca).unwrap();
+        assert_eq!(pve.node, "LAX1-SRV23");
+        assert_eq!(probe_path(&pve.node), "nodes/LAX1-SRV23/status");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn requests_stay_on_the_local_api_port() {
