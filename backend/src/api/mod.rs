@@ -51,13 +51,15 @@ async fn api_not_found() -> Response {
         .into_response()
 }
 
-/// 强制为 /integration-keys* 与 /integration/v1* 的所有响应（含 401/403/400/422/404/405）附 Cache-Control: no-store
-async fn integration_no_store_middleware(request: Request, next: Next) -> Response {
+/// 敏感接口的所有响应（包括鉴权失败、参数错误和不支持的方法）均禁止缓存。
+async fn no_store_middleware(request: Request, next: Next) -> Response {
     let path = request.uri().path();
     let sensitive = path == "/integration-keys"
         || path.starts_with("/integration-keys/")
         || path == "/integration/v1"
-        || path.starts_with("/integration/v1/");
+        || path.starts_with("/integration/v1/")
+        || path == "/qos/policies"
+        || path.starts_with("/qos/policies/");
     let mut resp = next.run(request).await;
     if sensitive {
         resp.headers_mut()
@@ -164,6 +166,10 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .route("/qos/templates", get(qos::list_templates))
         .route("/qos/policies", get(qos::list_policies))
         .route("/qos/policies/import", post(qos_inventory::import))
+        .route("/qos/policies/item", put(qos_inventory::upsert_item))
+        .route("/qos/policies/whitelist", post(qos_inventory::add_whitelist))
+        .route("/qos/policies/{id}", axum::routing::delete(qos_inventory::delete_item))
+        .route("/qos/policies/{id}/enabled", put(qos_inventory::set_enabled))
         .route("/qos/events", get(qos::list_events))
         .route("/qos/nodes", get(qos::list_nodes))
         .route("/qos/hosts/{id}/tokens", get(qos::list_tokens))
@@ -263,5 +269,5 @@ pub fn routes(state: Arc<AppState>) -> Router {
     public
         .merge(protected)
         .fallback(api_not_found)
-        .layer(middleware::from_fn(integration_no_store_middleware))
+        .layer(middleware::from_fn(no_store_middleware))
 }

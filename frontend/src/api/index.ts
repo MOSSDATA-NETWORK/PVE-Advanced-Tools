@@ -322,6 +322,58 @@ export interface QosVmStatesParams {
   offset?: number
 }
 
+export interface QosPolicyItem {
+  id: number
+  host_id: number
+  host_name: string
+  vm_uuid: string | null
+  vmid: string
+  vm_name: string | null
+  origin: 'domestic' | 'international' | string
+  initial_mbps: number
+  net2_mbps: number | null
+  enabled: boolean
+  cpu_cores: number | null
+  mbps_rd: number | null
+  mbps_wr: number | null
+  iops_rd: number | null
+  iops_wr: number | null
+}
+
+export interface UpsertQosPolicyPayload {
+  host_id: number
+  vmid: string
+  origin?: 'domestic' | 'international'
+  initial_mbps: number
+  net2_mbps?: number | null
+  enabled: boolean
+  cpu_cores?: number | null
+  mbps_rd?: number | null
+  mbps_wr?: number | null
+  iops_rd?: number | null
+  iops_wr?: number | null
+}
+
+export interface AddQosWhitelistPayload {
+  host_id: number
+  vmids: string[]
+  origin?: 'domestic' | 'international' | null
+}
+
+export interface AddQosWhitelistResult {
+  host_id: number
+  updated: number
+  inserted: number
+  vmids: string[]
+}
+
+export interface DeleteQosPolicyResult {
+  id: number
+  host_id: number
+  vmid: string
+  origin: string
+}
+
 export const qosApi = {
   settings: () => api.get('/qos/native/settings').then(r => r.data),
   saveSettings: (data: QosSettingsUpdate) =>
@@ -329,6 +381,16 @@ export const qosApi = {
   nodes: () => api.get('/qos/native/nodes').then(r => r.data),
   nativeVmStates: (params?: QosVmStatesParams) =>
     api.get<{ ok: boolean; data?: QosVmStatesData; error?: string }>('/qos/native/vm-states', { params }).then(r => r.data),
+  policies: (params?: { host_id?: number; enabled?: boolean }) =>
+    api.get<{ ok: boolean; data?: QosPolicyItem[]; error?: string }>('/qos/policies', { params }).then(r => r.data),
+  upsertPolicy: (data: UpsertQosPolicyPayload) =>
+    api.put<{ ok: boolean; data?: QosPolicyItem; error?: string }>('/qos/policies/item', data).then(r => r.data),
+  setPolicyEnabled: (id: number, enabled: boolean) =>
+    api.put<{ ok: boolean; data?: QosPolicyItem; error?: string }>(`/qos/policies/${id}/enabled`, { enabled }).then(r => r.data),
+  addWhitelist: (data: AddQosWhitelistPayload) =>
+    api.post<{ ok: boolean; data?: AddQosWhitelistResult; error?: string }>('/qos/policies/whitelist', data).then(r => r.data),
+  deletePolicy: (id: number) =>
+    api.delete<{ ok: boolean; data?: DeleteQosPolicyResult; error?: string }>(`/qos/policies/${id}`).then(r => r.data),
   install: (hostId: number, body: { panel_url: string; pve_token?: string }) =>
     api.post(`/qos/native/nodes/${hostId}/install`, body).then(r => r.data),
   setEnabled: (hostId: number, enabled: boolean) =>

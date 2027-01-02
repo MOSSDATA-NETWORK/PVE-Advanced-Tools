@@ -21,26 +21,67 @@ pub async fn list_templates(State(state): State<Arc<AppState>>) -> Json<Value> {
 #[derive(Deserialize)]
 pub struct PolicyQuery {
     pub host_id: Option<i64>,
+    pub enabled: Option<bool>,
 }
 
-pub async fn list_policies(State(state): State<Arc<AppState>>, Query(q): Query<PolicyQuery>) -> Json<Value> {
-    let rows = if let Some(hid) = q.host_id {
-        sqlx::query_as::<_, (i64, i64, Option<String>, String, String, i64, Option<i64>, i64, Option<f64>, Option<f64>, Option<f64>, Option<f64>, Option<f64>)>(
-            "SELECT id, host_id, vm_uuid, vmid, origin, initial_mbps, net2_mbps, enabled, cpu_cores, mbps_rd, mbps_wr, iops_rd, iops_wr FROM qos_policies WHERE host_id=? ORDER BY vmid"
-        ).bind(hid).fetch_all(&state.db).await
-    } else {
-        sqlx::query_as::<_, (i64, i64, Option<String>, String, String, i64, Option<i64>, i64, Option<f64>, Option<f64>, Option<f64>, Option<f64>, Option<f64>)>(
-            "SELECT id, host_id, vm_uuid, vmid, origin, initial_mbps, net2_mbps, enabled, cpu_cores, mbps_rd, mbps_wr, iops_rd, iops_wr FROM qos_policies ORDER BY host_id, vmid"
-        ).fetch_all(&state.db).await
-    };
-    match rows {
-        Ok(r) => Json(json!({"ok": true, "data": r.iter().map(|(id, hid, uuid, vmid, origin, mbps, net2, enabled, cpu_cores, mbps_rd, mbps_wr, iops_rd, iops_wr)| json!({
-            "id": id, "host_id": hid, "vm_uuid": uuid, "vmid": vmid, "origin": origin,
-            "initial_mbps": mbps, "net2_mbps": net2, "enabled": *enabled == 1,
-            "cpu_cores": cpu_cores, "mbps_rd": mbps_rd, "mbps_wr": mbps_wr, "iops_rd": iops_rd, "iops_wr": iops_wr
-        })).collect::<Vec<_>>()})),
-        Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
+#[derive(sqlx::FromRow, serde::Serialize)]
+pub(super) struct Policy {
+    pub id: i64,
+    pub host_id: i64,
+    host_name: String,
+    vm_uuid: Option<String>,
+    pub vmid: String,
+    vm_name: Option<String>,
+    pub origin: String,
+    initial_mbps: i64,
+    net2_mbps: Option<i64>,
+    pub enabled: bool,
+    cpu_cores: Option<f64>,
+    mbps_rd: Option<f64>,
+    mbps_wr: Option<f64>,
+    iops_rd: Option<f64>,
+    iops_wr: Option<f64>,
+}
+
+const POLICY_SELECT: &str =
+    "SELECT p.id,p.host_id,h.name AS host_name,p.vm_uuid,p.vmid,v.name AS vm_name,p.origin,
+            p.initial_mbps,p.net2_mbps,p.enabled=1 AS enabled,p.cpu_cores,p.mbps_rd,p.mbps_wr,p.iops_rd,p.iops_wr
+     FROM qos_policies p JOIN hosts h ON h.id=p.host_id
+     LEFT JOIN vms v ON v.host_id=p.host_id AND v.vmid=CAST(p.vmid AS INTEGER)
+        AND CAST(v.vmid AS TEXT)=p.vmid AND v.status='active'";
+
+pub(super) async fn policy_by_id(
+    conn: &mut sqlx::SqliteConnection,
+    id: i64,
+) -> Result<Policy, super::qos_service::Error> {
+    sqlx::query_as(&format!("{POLICY_SELECT} WHERE p.id=?"))
+        .bind(id)
+        .fetch_optional(conn)
+        .await?
+        .ok_or(super::qos_service::Error(
+            axum::http::StatusCode::NOT_FOUND,
+            "策略不存在",
+        ))
+}
+
+pub async fn list_policies(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<PolicyQuery>,
+) -> Result<Json<Value>, super::qos_service::Error> {
+    let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(POLICY_SELECT);
+    query.push(" WHERE 1=1");
+    if let Some(host_id) = q.host_id {
+        query.push(" AND p.host_id=").push_bind(host_id);
     }
+    if let Some(enabled) = q.enabled {
+        query.push(" AND p.enabled=").push_bind(enabled);
+    }
+    query.push(" ORDER BY p.host_id,CAST(p.vmid AS INTEGER),p.origin");
+    let rows = query
+        .build_query_as::<Policy>()
+        .fetch_all(&state.db)
+        .await?;
+    Ok(Json(json!({"ok":true, "data":rows})))
 }
 
 #[derive(Deserialize)]

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import QosNodes from '../components/QosNodes.vue'
+import QosPolicies from '../components/QosPolicies.vue'
 import QosRules from '../components/QosRules.vue'
 import QosVmStates from '../components/QosVmStates.vue'
 import { computed } from 'vue'
@@ -10,6 +11,7 @@ const route = useRoute()
 const tab = computed(() => {
   if (route.query.tab === 'templates') return 'templates'
   if (route.query.tab === 'states') return 'states'
+  if (route.query.tab === 'policies') return 'policies'
   return 'nodes'
 })
 const canControl = computed(() => hasMinRole('super_admin'))
@@ -29,7 +31,11 @@ const canControl = computed(() => hasMinRole('super_admin'))
     </div>
 
     <div v-else-if="tab === 'states'" class="card">
-      <QosVmStates />
+      <QosVmStates :can-control="canControl" />
+    </div>
+
+    <div v-else-if="tab === 'policies'" class="card">
+      <QosPolicies :can-control="canControl" />
     </div>
 
     <div v-else class="card">

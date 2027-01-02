@@ -1,10 +1,10 @@
-use super::qos_service::Error;
-use crate::{audit, crypto, AppState};
+use super::{qos::policy_by_id, qos_service::Error};
+use crate::{audit, auth::CurrentUser, crypto, AppState};
 use axum::{
-    extract::{Query, State},
+    extract::{rejection::JsonRejection, FromRequest, Path, Query, Request, State},
     http::{header::CACHE_CONTROL, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    Json,
+    Extension, Json,
 };
 use axum_extra::extract::cookie::CookieJar;
 use serde::Deserialize;
@@ -22,7 +22,14 @@ fn unauthorized() -> Error {
     Error(StatusCode::UNAUTHORIZED, "清单凭据或节点地址无效")
 }
 
-pub(crate) fn validate_input(input: &PolicyInput) -> Result<(String, String), Error> {
+fn validate_origin(origin: &str) -> Result<(), Error> {
+    if !matches!(origin, "domestic" | "international") {
+        return Err(bad("来源只支持 domestic 或 international"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_input<H>(input: &PolicyInput<H>) -> Result<(String, String), Error> {
     let vmid = input
         .vmid
         .parse::<u32>()
@@ -31,9 +38,7 @@ pub(crate) fn validate_input(input: &PolicyInput) -> Result<(String, String), Er
         return Err(bad("VMID 必须是正整数"));
     }
     let origin = input.origin.as_deref().unwrap_or("domestic");
-    if !matches!(origin, "domestic" | "international") {
-        return Err(bad("来源只支持 domestic 或 international"));
-    }
+    validate_origin(origin)?;
     if !(0..=u32::MAX as i64).contains(&input.initial_mbps)
         || input
             .net2_mbps
@@ -65,8 +70,8 @@ pub(crate) fn validate_input(input: &PolicyInput) -> Result<(String, String), Er
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PolicyInput {
-    pub host_id: Option<i64>,
+pub struct PolicyInput<H = Option<i64>> {
+    pub host_id: H,
     pub vmid: String,
     pub origin: Option<String>,
     pub initial_mbps: i64,
@@ -77,6 +82,42 @@ pub struct PolicyInput {
     pub mbps_wr: Option<f64>,
     pub iops_rd: Option<f64>,
     pub iops_wr: Option<f64>,
+}
+
+// 批量导入从外层取得主机 ID，单条写入必须在请求体中指定。
+pub type UpsertPolicyRequest = PolicyInput<i64>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetPolicyEnabledRequest {
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddWhitelistRequest {
+    host_id: i64,
+    vmids: Vec<String>,
+    origin: Option<String>,
+}
+
+pub struct PolicyJson<T>(T);
+
+impl<S: Send + Sync, T> FromRequest<S> for PolicyJson<T>
+where
+    Json<T>: FromRequest<S, Rejection = JsonRejection>,
+{
+    type Rejection = Error;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Error> {
+        Json::<T>::from_request(req, state)
+            .await
+            .map(|Json(body)| Self(body))
+            .map_err(|e| match e.status() {
+                StatusCode::PAYLOAD_TOO_LARGE => Error(e.status(), "请求体过大"),
+                _ => bad("策略请求体格式或字段无效"),
+            })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -197,23 +238,11 @@ pub(crate) async fn replace_host_policies_tx(
     Ok(policies.len())
 }
 
-/// 原子替换指定主机的全量 QoS 策略，保留未删 VM 的 id（即 service_id）
-pub(crate) async fn replace_host_policies(
-    db: &sqlx::SqlitePool,
-    host_id: i64,
-    policies: &[PolicyInput],
-) -> Result<usize, Error> {
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    let count = replace_host_policies_tx(&mut tx, host_id, policies).await?;
-    tx.commit().await?;
-    Ok(count)
-}
-
 /// 在调用方事务内执行单台 VM 额度 upsert，保留已有行的 id（即 service_id）
-pub(crate) async fn upsert_single_policy_tx(
+pub(crate) async fn upsert_single_policy_tx<H>(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     host_id: i64,
-    input: &PolicyInput,
+    input: &PolicyInput<H>,
 ) -> Result<i64, Error> {
     let (vmid, origin) = validate_input(input)?;
     let number = vmid.parse::<u32>().expect("validated VMID");
@@ -274,25 +303,226 @@ pub(crate) async fn upsert_single_policy_tx(
     Ok(id)
 }
 
+async fn require_host(tx: &mut sqlx::SqliteConnection, host_id: i64) -> Result<(), Error> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM hosts WHERE id=?)")
+        .bind(host_id)
+        .fetch_one(tx)
+        .await?;
+    if !exists {
+        return Err(Error(StatusCode::NOT_FOUND, "主机不存在"));
+    }
+    Ok(())
+}
+
+fn policy_vmid(raw: &str) -> Result<u32, Error> {
+    if raw.trim() != raw {
+        return Err(bad("VMID 必须是正整数"));
+    }
+    crate::integration::validate_vmid(raw).map_err(|_| bad("VMID 必须为 1-999999999 之间的正整数"))
+}
+
+async fn commit_policy_change(
+    mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+    actor: &str,
+    action: &str,
+    host_id: i64,
+    detail: Value,
+) -> Result<(), Error> {
+    audit::log_strict_tx(
+        &mut tx,
+        actor,
+        action,
+        Some("host"),
+        Some(host_id),
+        Some(&detail.to_string()),
+        None,
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(host_id, action, "QoS 策略审计失败: {e}");
+        Error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "审计日志写入失败，已阻断操作",
+        )
+    })?;
+    tx.commit().await?;
+    Ok(())
+}
+
 pub async fn import(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
     Json(request): Json<ImportRequest>,
 ) -> Result<Json<Value>, Error> {
     let actor = audit::actor_from_cookie(&state.db, &jar).await;
-    let count = replace_host_policies(&state.db, request.host_id, &request.policies).await?;
-    audit::log(
-        &state.db,
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let count = replace_host_policies_tx(&mut tx, request.host_id, &request.policies).await?;
+    commit_policy_change(
+        tx,
         &actor,
         "qos.inventory.import",
-        Some("host"),
-        Some(request.host_id),
-        Some(&json!({"policies": count}).to_string()),
-        None,
+        request.host_id,
+        json!({"policies": count}),
     )
-    .await;
+    .await?;
     Ok(Json(
         json!({"ok": true, "data": {"host_id": request.host_id, "policies": count}}),
+    ))
+}
+
+pub async fn upsert_item(
+    State(state): State<Arc<AppState>>,
+    Extension(actor): Extension<CurrentUser>,
+    PolicyJson(input): PolicyJson<UpsertPolicyRequest>,
+) -> Result<Json<Value>, Error> {
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    require_host(&mut tx, input.host_id).await?;
+    policy_vmid(&input.vmid)?;
+    let id = upsert_single_policy_tx(&mut tx, input.host_id, &input).await?;
+    let policy = policy_by_id(&mut tx, id).await?;
+    commit_policy_change(
+        tx,
+        &actor.username,
+        "qos.policy.upsert",
+        input.host_id,
+        json!(policy),
+    )
+    .await?;
+    Ok(Json(json!({"ok":true, "data":policy})))
+}
+
+pub async fn set_enabled(
+    State(state): State<Arc<AppState>>,
+    Extension(actor): Extension<CurrentUser>,
+    Path(id): Path<i64>,
+    PolicyJson(input): PolicyJson<SetPolicyEnabledRequest>,
+) -> Result<Json<Value>, Error> {
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut policy = policy_by_id(&mut tx, id).await?;
+    sqlx::query("UPDATE qos_policies SET enabled=?,updated_at=CURRENT_TIMESTAMP WHERE id=?")
+        .bind(input.enabled)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    policy.enabled = input.enabled;
+    let action = if input.enabled {
+        "qos.policy.enable"
+    } else {
+        "qos.policy.whitelist"
+    };
+    commit_policy_change(tx, &actor.username, action, policy.host_id, json!(policy)).await?;
+    Ok(Json(json!({"ok":true, "data":policy})))
+}
+
+pub async fn delete_item(
+    State(state): State<Arc<AppState>>,
+    Extension(actor): Extension<CurrentUser>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, Error> {
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let policy = policy_by_id(&mut tx, id).await?;
+    sqlx::query("DELETE FROM qos_policies WHERE id=?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let data =
+        json!({"id":id, "host_id":policy.host_id, "vmid":policy.vmid, "origin":policy.origin});
+    commit_policy_change(
+        tx,
+        &actor.username,
+        "qos.policy.delete",
+        policy.host_id,
+        data.clone(),
+    )
+    .await?;
+    Ok(Json(json!({"ok":true, "data":data})))
+}
+
+pub async fn add_whitelist(
+    State(state): State<Arc<AppState>>,
+    Extension(actor): Extension<CurrentUser>,
+    PolicyJson(input): PolicyJson<AddWhitelistRequest>,
+) -> Result<Json<Value>, Error> {
+    let host_id = input.host_id;
+    if !(1..=200).contains(&input.vmids.len()) {
+        return Err(bad("白名单每次须提交 1 到 200 个 VMID"));
+    }
+    if let Some(origin) = input.origin.as_deref() {
+        validate_origin(origin)?;
+    }
+    let mut seen = BTreeSet::new();
+    let mut numbers = Vec::new();
+    for raw in &input.vmids {
+        let number = policy_vmid(raw)?;
+        if seen.insert(number) {
+            numbers.push(number);
+        }
+    }
+
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    require_host(&mut tx, host_id).await?;
+    let rows = sqlx::query_as::<_, (i64, String, String)>(
+        "SELECT id,vmid,origin FROM qos_policies WHERE host_id=?",
+    )
+    .bind(host_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut existing = BTreeMap::new();
+    for (id, vmid, origin) in &rows {
+        if let Ok(number) = vmid.parse::<u32>() {
+            if existing.insert((number, origin.as_str()), *id).is_some() {
+                return Err(bad("旧策略存在同数值 VMID 别名，无法安全合并"));
+            }
+        }
+    }
+
+    // updated 按匹配的策略行计数，同一 VM 的两条线路各计一次。
+    let mut updated = 0;
+    let mut inserted = 0;
+    let mut vmids = Vec::with_capacity(numbers.len());
+    for number in numbers {
+        let vmid = number.to_string();
+        let mut matched = false;
+        for origin in ["domestic", "international"] {
+            if input
+                .origin
+                .as_deref()
+                .is_some_and(|wanted| wanted != origin)
+            {
+                continue;
+            }
+            if let Some(id) = existing.get(&(number, origin)) {
+                sqlx::query("UPDATE qos_policies SET vmid=?,enabled=0,updated_at=CURRENT_TIMESTAMP WHERE id=?")
+                    .bind(&vmid)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                matched = true;
+                updated += 1;
+            }
+        }
+        if !matched {
+            sqlx::query("INSERT INTO qos_policies(host_id,vmid,origin,initial_mbps,enabled) VALUES(?,?,?,0,0)")
+                .bind(host_id)
+                .bind(&vmid)
+                .bind(input.origin.as_deref().unwrap_or("domestic"))
+                .execute(&mut *tx)
+                .await?;
+            inserted += 1;
+        }
+        vmids.push(vmid);
+    }
+    commit_policy_change(
+        tx,
+        &actor.username,
+        "qos.policy.whitelist_add",
+        host_id,
+        json!({"vmids_count":vmids.len(), "vmids_sample":&vmids[..vmids.len().min(10)],
+               "origin":input.origin, "updated":updated, "inserted":inserted}),
+    )
+    .await?;
+    Ok(Json(
+        json!({"ok":true, "data":{"host_id":host_id, "updated":updated, "inserted":inserted, "vmids":vmids}}),
     ))
 }
 
@@ -371,8 +601,10 @@ pub async fn inventory(
 mod tests {
     use super::*;
     use crate::auth::{required_role, Role};
+    use axum::body::{to_bytes, Body};
     use axum::http::{header::AUTHORIZATION, HeaderValue, Method};
     use axum::response::IntoResponse;
+    use tower::ServiceExt;
 
     fn state(db: &sqlx::SqlitePool) -> Arc<AppState> {
         Arc::new(AppState {
@@ -426,6 +658,463 @@ mod tests {
             mbps_wr: Some(80.0),
             iops_rd: Some(2000.0),
             iops_wr: Some(1000.0),
+        }
+    }
+
+    struct Panel {
+        app: axum::Router,
+        session: String,
+    }
+
+    impl Panel {
+        async fn new(db: &sqlx::SqlitePool, role: Role) -> Self {
+            let user_id = sqlx::query(
+                "INSERT INTO users(username,password_hash,role,enabled) VALUES(?,'fixture',?,1)",
+            )
+            .bind(role.as_str())
+            .bind(role.as_str())
+            .execute(db)
+            .await
+            .unwrap()
+            .last_insert_rowid();
+            Self {
+                app: axum::Router::new().nest("/api", crate::api::routes(state(db))),
+                session: crate::auth::create_session(db, user_id, true, None)
+                    .await
+                    .unwrap(),
+            }
+        }
+
+        async fn request(
+            &self,
+            method: Method,
+            path: &str,
+            body: Value,
+            expected: StatusCode,
+        ) -> Value {
+            let req = Request::builder()
+                .method(method)
+                .uri(format!("/api/qos/policies{path}"))
+                .header("cookie", format!("session={}", self.session))
+                .header("content-type", "application/json")
+                .body(if body.is_null() {
+                    Body::empty()
+                } else {
+                    Body::from(body.to_string())
+                })
+                .unwrap();
+            let response = self.app.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), expected, "{path}");
+            assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+            let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            let mut json: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["ok"], expected.is_success(), "{path}");
+            json["data"].take()
+        }
+
+        async fn list(&self, filter: &str) -> Value {
+            self.request(Method::GET, filter, Value::Null, StatusCode::OK)
+                .await
+        }
+
+        async fn services(&self) -> Value {
+            let req = Request::builder()
+                .uri("/api/v1/native-qos/inventory?node_ip=64.178.127.254")
+                .header(AUTHORIZATION, "Bearer secret")
+                .body(Body::empty())
+                .unwrap();
+            let response = self.app.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            let mut snapshot: Value = serde_json::from_slice(&bytes).unwrap();
+            snapshot["sources"]["domestic"]["services"].take()
+        }
+    }
+
+    fn item() -> Value {
+        json!({
+            "host_id":1, "vmid":"00200", "initial_mbps":1000, "net2_mbps":200, "enabled":true,
+            "cpu_cores":4, "mbps_rd":100, "mbps_wr":80, "iops_rd":2000, "iops_wr":1000
+        })
+    }
+
+    #[tokio::test]
+    async fn policy_list_filters_active_names_and_orders_vmids_numerically() {
+        let db = crate::mfa_tests::memory_db().await;
+        host(&db).await;
+        host_at(&db, 2, "node2", "10.0.0.2").await;
+        sqlx::raw_sql(
+            "INSERT INTO vms(host_id,vmid,name,status) VALUES
+                (1,200,'old','deleted'),(1,200,'web','active'),(2,200,'other','active');
+             INSERT INTO qos_policies(host_id,vmid,origin,initial_mbps,enabled) VALUES
+                (2,'200','domestic',400,0),(1,'1000','domestic',0,0),
+                (1,'200','international',300,1),(1,'200','domestic',100,1);",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let op = Panel::new(&db, Role::Operator).await;
+        let rows = op.list("").await;
+        assert_eq!(rows.as_array().unwrap().len(), 4);
+        assert_eq!(rows[0]["host_name"], "LAX1-SRV23");
+        assert_eq!(rows[0]["vm_name"], "web");
+        assert_eq!(rows[0]["vmid"], "200");
+        assert_eq!(rows[0]["origin"], "domestic");
+        assert_eq!(rows[1]["origin"], "international");
+        assert_eq!(rows[2]["vmid"], "1000");
+        assert_eq!(rows[2]["vm_name"], Value::Null);
+        assert_eq!(rows[3]["vm_name"], "other");
+        assert_eq!(op.list("?enabled=true").await, json!([rows[0], rows[1]]));
+        assert_eq!(op.list("?enabled=false").await, json!([rows[2], rows[3]]));
+        assert_eq!(op.list("?host_id=2&enabled=false").await, json!([rows[3]]));
+    }
+
+    #[tokio::test]
+    async fn policy_writes_require_super_admin_before_mutation_or_audit() {
+        let db = crate::mfa_tests::memory_db().await;
+        host(&db).await;
+        assert_eq!(required_role(&Method::GET, "/qos/policies"), Role::Operator);
+        for role in [Role::Operator, Role::Admin] {
+            let panel = Panel::new(&db, role).await;
+            for (method, path, body) in [
+                (Method::PUT, "/item", item()),
+                (Method::PUT, "/1/enabled", json!({"enabled":false})),
+                (
+                    Method::POST,
+                    "/whitelist",
+                    json!({"host_id":1,"vmids":["200"]}),
+                ),
+                (Method::DELETE, "/1", Value::Null),
+            ] {
+                assert_eq!(
+                    required_role(&method, &format!("/qos/policies{path}")),
+                    Role::SuperAdmin
+                );
+                panel
+                    .request(method, path, body, StatusCode::FORBIDDEN)
+                    .await;
+            }
+            assert_eq!(panel.list("").await, json!([]));
+        }
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn policy_item_toggle_and_delete_preserve_service_identity_and_audit() {
+        let db = crate::mfa_tests::memory_db().await;
+        host(&db).await;
+        sqlx::query("INSERT INTO vms(host_id,vmid,name) VALUES(1,200,'web')")
+            .execute(&db)
+            .await
+            .unwrap();
+        let panel = Panel::new(&db, Role::SuperAdmin).await;
+        let created = panel
+            .request(Method::PUT, "/item", item(), StatusCode::OK)
+            .await;
+        let id = created["id"].as_i64().unwrap();
+        assert_eq!(created["vmid"], "200");
+        assert_eq!(created["origin"], "domestic");
+        assert_eq!(created["host_name"], "LAX1-SRV23");
+        assert_eq!(created["vm_name"], "web");
+        let mut body = item();
+        body["vmid"] = json!("200");
+        body["initial_mbps"] = json!(750);
+        let updated = panel
+            .request(Method::PUT, "/item", body, StatusCode::OK)
+            .await;
+        assert_eq!(updated["id"], id);
+        assert_eq!(updated["initial_mbps"], 750);
+        assert_eq!(panel.list("").await, json!([updated]));
+        let services = panel.services().await;
+        assert_eq!(services[0]["service_id"], id);
+        assert_eq!(services[0]["ports"][0]["initial_mbps"], 750);
+        assert_eq!(services[0]["ports"][1]["initial_mbps"], 200);
+        assert_eq!(services[0]["cpu"]["cores"], 4.0);
+        assert_eq!(services[0]["disk"]["iops_wr"], 1000.0);
+        let toggle = format!("/{id}/enabled");
+        let mut disabled = panel
+            .request(
+                Method::PUT,
+                &toggle,
+                json!({"enabled":false}),
+                StatusCode::OK,
+            )
+            .await;
+        assert_eq!(disabled["enabled"], false);
+        disabled["enabled"] = json!(true);
+        assert_eq!(disabled, updated);
+        assert_eq!(panel.services().await, json!([]));
+        let restored = panel
+            .request(
+                Method::PUT,
+                &toggle,
+                json!({"enabled":true}),
+                StatusCode::OK,
+            )
+            .await;
+        assert_eq!(restored, updated);
+        assert_eq!(panel.services().await, services);
+        let path = format!("/{id}");
+        let deleted = panel
+            .request(Method::DELETE, &path, Value::Null, StatusCode::OK)
+            .await;
+        assert_eq!(
+            deleted,
+            json!({"id":id,"host_id":1,"vmid":"200","origin":"domestic"})
+        );
+        assert_eq!(panel.list("").await, json!([]));
+        panel
+            .request(Method::DELETE, &path, Value::Null, StatusCode::NOT_FOUND)
+            .await;
+        panel
+            .request(
+                Method::PUT,
+                &toggle,
+                json!({"enabled":true}),
+                StatusCode::NOT_FOUND,
+            )
+            .await;
+        let actions: Vec<String> = sqlx::query_scalar(
+            "SELECT action FROM audit_log WHERE actor='super_admin' AND target_type='host' AND target_id='1' ORDER BY id",
+        ).fetch_all(&db).await.unwrap();
+        assert_eq!(
+            actions,
+            [
+                "qos.policy.upsert",
+                "qos.policy.upsert",
+                "qos.policy.whitelist",
+                "qos.policy.enable",
+                "qos.policy.delete"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn whitelist_canonicalizes_all_origins_preserves_quotas_and_adds_placeholders() {
+        let db = crate::mfa_tests::memory_db().await;
+        host(&db).await;
+        host_at(&db, 2, "node2", "10.0.0.2").await;
+        sqlx::raw_sql(
+            "INSERT INTO qos_policies(id,host_id,vmid,vm_uuid,origin,initial_mbps,net2_mbps,
+                cpu_cores,mbps_rd,mbps_wr,iops_rd,iops_wr,enabled) VALUES
+             (31,1,'0200','uuid1','domestic',1000,200,4,100,80,2000,1000,1),
+             (32,1,'200','uuid2','international',500,NULL,2,50,40,900,800,1),
+             (33,2,'200',NULL,'domestic',300,NULL,NULL,NULL,NULL,NULL,NULL,1);",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let panel = Panel::new(&db, Role::SuperAdmin).await;
+        let mut before = panel.list("").await;
+        let result = panel
+            .request(
+                Method::POST,
+                "/whitelist",
+                json!({"host_id":1,"vmids":["0200","200","00301","301"]}),
+                StatusCode::OK,
+            )
+            .await;
+        assert_eq!(
+            result,
+            json!({"host_id":1,"updated":2,"inserted":1,"vmids":["200","301"]})
+        );
+        let after = panel.list("").await;
+        before[0]["vmid"] = json!("200");
+        for idx in [0, 1] {
+            before[idx]["enabled"] = json!(false);
+            assert_eq!(after[idx], before[idx]);
+        }
+        assert_eq!(after[2]["vmid"], "301");
+        assert_eq!(after[2]["origin"], "domestic");
+        assert_eq!(after[2]["initial_mbps"], 0);
+        assert_eq!(after[2]["enabled"], false);
+        assert_eq!(after[3], before[2]);
+        let detail: String = sqlx::query_scalar(
+            "SELECT detail FROM audit_log WHERE action='qos.policy.whitelist_add'
+             AND actor='super_admin' AND target_type='host' AND target_id='1'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        let detail: Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(detail["vmids_count"], 2);
+        assert_eq!(detail["vmids_sample"], json!(["200", "301"]));
+    }
+
+    #[tokio::test]
+    async fn whitelist_with_origin_does_not_exempt_the_other_line() {
+        let db = crate::mfa_tests::memory_db().await;
+        host(&db).await;
+        let panel = Panel::new(&db, Role::SuperAdmin).await;
+        let domestic = panel
+            .request(Method::PUT, "/item", item(), StatusCode::OK)
+            .await;
+        let body = json!({"host_id":1,"vmids":["200"],"origin":"international"});
+        let first = panel
+            .request(Method::POST, "/whitelist", body.clone(), StatusCode::OK)
+            .await;
+        assert_eq!(first["inserted"], 1);
+        let second = panel
+            .request(Method::POST, "/whitelist", body, StatusCode::OK)
+            .await;
+        assert_eq!(second["inserted"], 0);
+        assert_eq!(second["updated"], 1);
+        assert_eq!(panel.list("?enabled=true").await, json!([domestic]));
+        let exempt = panel.list("?enabled=false").await;
+        assert_eq!(exempt.as_array().unwrap().len(), 1);
+        assert_eq!(exempt[0]["origin"], "international");
+        assert_eq!(exempt[0]["initial_mbps"], 0);
+    }
+
+    #[tokio::test]
+    async fn invalid_policy_requests_and_missing_hosts_leave_no_changes() {
+        let db = crate::mfa_tests::memory_db().await;
+        host(&db).await;
+        let panel = Panel::new(&db, Role::SuperAdmin).await;
+        for (field, value) in [
+            ("vmid", json!("0")),
+            ("vmid", json!("+200")),
+            ("vmid", json!("1000000000")),
+            ("initial_mbps", json!(-1)),
+            ("cpu_cores", json!(1.5)),
+            ("mbps_rd", Value::Null),
+            ("origin", json!("international")),
+            ("origin", json!("other")),
+            ("extra", json!(true)),
+            ("host_id", Value::Null),
+        ] {
+            let mut invalid = item();
+            invalid[field] = value;
+            panel
+                .request(Method::PUT, "/item", invalid, StatusCode::BAD_REQUEST)
+                .await;
+        }
+        panel
+            .request(
+                Method::PUT,
+                "/item",
+                json!({"vmid":"200","initial_mbps":20,"enabled":true}),
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+        panel
+            .request(
+                Method::PUT,
+                "/1/enabled",
+                json!({"enabled":true,"extra":1}),
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+        for vmids in [
+            json!([]),
+            json!(vec!["1"; 201]),
+            json!(["200", "0"]),
+            json!(["-1"]),
+            json!(["1.5"]),
+            json!([" 2"]),
+            json!(["+3"]),
+            json!(["1000000000"]),
+            json!([1]),
+        ] {
+            panel
+                .request(
+                    Method::POST,
+                    "/whitelist",
+                    json!({"host_id":1,"vmids":vmids}),
+                    StatusCode::BAD_REQUEST,
+                )
+                .await;
+        }
+        for body in [
+            json!({"host_id":1,"vmids":["200"],"origin":"other"}),
+            json!({"host_id":1,"vmids":["200"],"unexpected":1}),
+        ] {
+            panel
+                .request(Method::POST, "/whitelist", body, StatusCode::BAD_REQUEST)
+                .await;
+        }
+        let mut missing = item();
+        missing["host_id"] = json!(999);
+        panel
+            .request(Method::PUT, "/item", missing, StatusCode::NOT_FOUND)
+            .await;
+        panel
+            .request(
+                Method::POST,
+                "/whitelist",
+                json!({"host_id":999,"vmids":["200"]}),
+                StatusCode::NOT_FOUND,
+            )
+            .await;
+        assert_eq!(panel.list("").await, json!([]));
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn legacy_policy_aliases_block_whole_whitelist_and_ambiguous_upsert() {
+        let db = crate::mfa_tests::memory_db().await;
+        host(&db).await;
+        sqlx::query(
+            "INSERT INTO qos_policies(host_id,vmid,origin,initial_mbps) VALUES
+            (1,'200','domestic',300),(1,'00200','domestic',100)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let panel = Panel::new(&db, Role::SuperAdmin).await;
+        let before = panel.list("").await;
+        panel
+            .request(
+                Method::POST,
+                "/whitelist",
+                json!({"host_id":1,"vmids":["301","200"]}),
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+        panel
+            .request(Method::PUT, "/item", item(), StatusCode::BAD_REQUEST)
+            .await;
+        assert_eq!(panel.list("").await, before);
+    }
+
+    #[tokio::test]
+    async fn policy_writes_and_import_roll_back_if_strict_audit_fails() {
+        let db = crate::mfa_tests::memory_db().await;
+        host(&db).await;
+        sqlx::raw_sql(
+            "INSERT INTO qos_policies(id,host_id,vmid,origin,initial_mbps)
+             VALUES(1,1,'200','domestic',500);
+             CREATE TRIGGER fail_policy_audit BEFORE INSERT ON audit_log
+             BEGIN SELECT RAISE(ABORT,'audit failed'); END;",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let panel = Panel::new(&db, Role::SuperAdmin).await;
+        let before = panel.list("").await;
+        for (method, path, body) in [
+            (Method::PUT, "/item", item()),
+            (Method::PUT, "/1/enabled", json!({"enabled":false})),
+            (
+                Method::POST,
+                "/whitelist",
+                json!({"host_id":1,"vmids":["301","200"]}),
+            ),
+            (Method::DELETE, "/1", Value::Null),
+            (Method::POST, "/import", json!({"host_id":1,"policies":[]})),
+        ] {
+            panel
+                .request(method, path, body, StatusCode::INTERNAL_SERVER_ERROR)
+                .await;
+            assert_eq!(panel.list("").await, before, "{path}");
         }
     }
 

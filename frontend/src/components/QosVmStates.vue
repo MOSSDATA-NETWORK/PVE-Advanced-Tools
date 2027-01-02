@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import AppleSelect, { type AppleSelectOption } from './AppleSelect.vue'
 import LoadError from './LoadError.vue'
+import { appConfirm } from '../dialog'
 import {
   checkResponses,
   qosApi,
@@ -14,6 +16,9 @@ import {
   type QosVmStatesSummary,
 } from '../api'
 import { timeAgo } from '../time'
+
+const props = withDefaults(defineProps<{ canControl?: boolean }>(), { canControl: false })
+const router = useRouter()
 
 interface HostChoice {
   host_id: number
@@ -72,6 +77,8 @@ const refreshing = ref(false)
 const loaded = ref(false)
 const loadError = ref('')
 const refreshError = ref('')
+const actionNotice = ref('')
+const exemptingKey = ref<string | null>(null)
 const autoRefresh = ref(true)
 const clock = ref(Date.now())
 
@@ -385,6 +392,34 @@ function onVisibilityChange() {
   }
 }
 
+async function exemptVm(item: QosVmStateItem) {
+  if (!props.canControl || exemptingKey.value != null) return
+  const key = `${item.host_id}-${item.vmid}`
+  const confirmed = await appConfirm(
+    `确认将 VM ${item.vmid}（${item.host_name}）加入 QoS 白名单免限速？原有额度会保留，节点将在 30 秒内自动释放该 VM 的限速。`,
+    { title: '加入 QoS 白名单', confirmText: '确认免限速' },
+  )
+  if (!confirmed || !alive) return
+
+  exemptingKey.value = key
+  actionNotice.value = ''
+  refreshError.value = ''
+  try {
+    const res = await qosApi.addWhitelist({ host_id: item.host_id, vmids: [item.vmid] })
+    if (!alive) return
+    checkResponses(res)
+    actionNotice.value = `已将 VM ${item.vmid} 加入 QoS 白名单（原额度已保留，节点 30 秒内自动释放限速）`
+    await fetchStates({ background: true })
+  } catch (error) {
+    if (!alive) return
+    refreshError.value = requestError(error)
+  } finally {
+    if (alive && exemptingKey.value === key) {
+      exemptingKey.value = null
+    }
+  }
+}
+
 onMounted(() => {
   clockTimer = setInterval(() => {
     clock.value = Date.now()
@@ -432,6 +467,11 @@ onUnmounted(() => {
           </span>
           <span class="qos-auto-label">自动刷新 30s</span>
         </button>
+        <button
+          type="button"
+          class="btn btn-secondary qos-refresh-btn"
+          @click="router.push('/qos?tab=policies')"
+        >管理白名单</button>
         <button
           type="button"
           class="btn btn-secondary qos-refresh-btn"
@@ -562,6 +602,14 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <div v-if="actionNotice" class="qos-inline-success" role="status">
+      <span>{{ actionNotice }}</span>
+      <div class="qos-inline-success-actions">
+        <router-link class="qos-quiet-link" to="/qos?tab=policies">查看白名单</router-link>
+        <button type="button" class="qos-banner-close" aria-label="关闭提示" @click="actionNotice = ''">×</button>
+      </div>
+    </div>
+
     <p v-if="refreshError && loaded" class="qos-inline-alert" role="alert">
       <span>{{ refreshError }}</span>
       <button type="button" class="qos-text-btn" @click="fetchStates({ background: false })">重试</button>
@@ -599,6 +647,7 @@ onUnmounted(() => {
               <th class="col-cpu">CPU</th>
               <th class="col-disk">磁盘</th>
               <th class="col-updated">更新时间</th>
+              <th v-if="canControl" class="col-action">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -769,6 +818,16 @@ onUnmounted(() => {
                   {{ updated.ago }}
                 </time>
                 <span v-else class="res-empty">—</span>
+              </td>
+
+              <!-- 快捷免限速列 -->
+              <td v-if="canControl" class="col-action">
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm qos-exempt-btn"
+                  :disabled="exemptingKey !== null"
+                  @click="exemptVm(item)"
+                >{{ exemptingKey === `${item.host_id}-${item.vmid}` ? '处理中…' : '免限速' }}</button>
               </td>
             </tr>
           </tbody>
@@ -1068,6 +1127,36 @@ html[data-theme="console"] .qos-search-input.form-input {
   color: var(--text);
 }
 
+.qos-inline-success {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border-radius: var(--radius-xs);
+  background: var(--qos-tone-ok-bg);
+  color: var(--qos-tone-ok);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.qos-inline-success-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.qos-banner-close {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 6px;
+}
+
 .qos-inline-alert {
   display: flex;
   flex-wrap: wrap;
@@ -1234,6 +1323,22 @@ html[data-theme="console"] .qos-search-input.form-input {
 
 .qos-vm-table th.col-updated {
   text-align: right;
+}
+
+.col-action {
+  width: 88px;
+  white-space: nowrap;
+  text-align: right;
+}
+
+.qos-vm-table th.col-action {
+  text-align: right;
+}
+
+.qos-exempt-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+  min-height: 28px;
 }
 
 /* VM 标识 */

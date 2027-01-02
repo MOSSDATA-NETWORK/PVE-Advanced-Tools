@@ -69,6 +69,7 @@ const navGroups: NavGroup[] = [
     children: [
       { label: '节点接入', path: '/qos?tab=nodes' },
       { label: 'VM 实时积分', path: '/qos?tab=states' },
+      { label: 'VM 策略与白名单', path: '/qos?tab=policies' },
       { label: '资源规则', path: '/qos?tab=templates' },
     ],
   },

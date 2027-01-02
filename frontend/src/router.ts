@@ -10,7 +10,7 @@ const sectionTabs: Record<string, string[]> = {
   'host-detail': ['overview', 'components', 'vms', 'jobs', 'rollback'],
   netguard: ['overview', 'scope', 'ports', 'domains', 'logs'],
   arp: ['mode', 'whitelist', 'stats'],
-  qos: ['nodes', 'states', 'templates'],
+  qos: ['nodes', 'states', 'policies', 'templates'],
   optimize: ['init', 'tune', 'rollback'],
   alerts: ['inspect', 'rules', 'history'],
   settings: ['account', 'notify', 'integration', 'about'],
@@ -65,7 +65,7 @@ const router = createRouter({
 })
 
 router.beforeEach(async (to, _from, next) => {
-  if (to.name === 'qos' && (to.query.tab === 'access' || to.query.tab === 'policies' || to.hash === '#access' || to.hash === '#policies')) {
+  if (to.name === 'qos' && (to.query.tab === 'access' || to.hash === '#access')) {
     next({ path: to.path, query: { ...to.query, tab: 'nodes' }, hash: '', replace: true })
     return
   }
