@@ -341,3 +341,91 @@ export const aiApi = {
   getRollout: (id: number) => api.get(`/ai/rollouts/${id}`).then(r => r.data),
   abortRollout: (id: number) => api.post(`/ai/rollouts/${id}/abort`).then(r => r.data),
 }
+
+export type IntegrationScopeRisk = 'read' | 'write' | 'high'
+
+export interface IntegrationScopeDef {
+  id: string
+  group: string
+  label: string
+  description: string
+  risk: IntegrationScopeRisk
+}
+
+export interface IntegrationKeyPreset {
+  id: string
+  label: string
+  description: string
+  scopes: string[]
+  stop_requires_abuse: boolean
+}
+
+export interface IntegrationApiKey {
+  id: number
+  name: string
+  description: string
+  key_prefix: string
+  scopes: string[]
+  allowed_host_ids: number[]
+  allowed_vmids: string[]
+  allowed_cidrs: string[]
+  stop_requires_abuse: boolean
+  rate_limit_per_min: number
+  enabled: boolean
+  expires_at: string | null
+  last_used_at: string | null
+  last_used_ip: string | null
+  created_by: string
+  created_at: string | null
+  updated_at: string | null
+  revoked_at: string | null
+}
+
+export interface IntegrationKeysListData {
+  keys: IntegrationApiKey[]
+  available_scopes: IntegrationScopeDef[]
+  presets: IntegrationKeyPreset[]
+}
+
+export interface IntegrationKeySecretData {
+  key: IntegrationApiKey
+  api_key: string
+}
+
+export interface CreateIntegrationKeyPayload {
+  name: string
+  description?: string
+  scopes: string[]
+  allowed_host_ids?: number[]
+  allowed_vmids?: string[]
+  allowed_cidrs?: string[]
+  stop_requires_abuse?: boolean
+  rate_limit_per_min?: number
+  expires_in_days?: number | null
+}
+
+export interface UpdateIntegrationKeyPayload {
+  name?: string
+  description?: string
+  scopes?: string[]
+  allowed_host_ids?: number[]
+  allowed_vmids?: string[]
+  allowed_cidrs?: string[]
+  stop_requires_abuse?: boolean
+  rate_limit_per_min?: number
+  expires_in_days?: number | null
+  enabled?: boolean
+  clear_expiry?: boolean
+}
+
+export const integrationKeysApi = {
+  list: () => api.get<{ ok: boolean; data?: IntegrationKeysListData; error?: string }>('/integration-keys').then(r => r.data),
+  create: (data: CreateIntegrationKeyPayload) =>
+    api.post<{ ok: boolean; data?: IntegrationKeySecretData; error?: string }>('/integration-keys', data).then(r => r.data),
+  update: (id: number, data: UpdateIntegrationKeyPayload) =>
+    api.put<{ ok: boolean; data?: IntegrationApiKey; error?: string }>(`/integration-keys/${id}`, data).then(r => r.data),
+  rotate: (id: number) =>
+    api.post<{ ok: boolean; data?: IntegrationKeySecretData; error?: string }>(`/integration-keys/${id}/rotate`).then(r => r.data),
+  revoke: (id: number) =>
+    api.delete<{ ok: boolean; data?: IntegrationApiKey; error?: string }>(`/integration-keys/${id}`).then(r => r.data),
+}

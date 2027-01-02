@@ -5,6 +5,8 @@ pub mod audit;
 pub mod auth;
 pub mod dashboard;
 pub mod hosts;
+pub mod integration;
+pub mod integration_keys;
 pub mod jobs;
 pub mod netguard;
 pub mod notifications;
@@ -23,9 +25,46 @@ pub mod version;
 pub mod vmqos;
 pub mod vms;
 
-use axum::{Router, middleware, routing::{get, post, put}};
+use axum::{
+    extract::Request,
+    http::{header, HeaderValue, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post, put},
+    Json, Router,
+};
 use std::sync::Arc;
 use crate::AppState;
+
+/// 显式 API 兜底 404：确保 api::routes 的 default_fallback = false，
+/// 使外层 .nest("/api", ...) 保留内层 fallback_router（包含 /integration/v1 的 auth_middleware 与 404），
+/// 防止未匹配的 /api/* 子路径落入前端 SPA 200 HTML
+async fn api_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({
+            "ok": false,
+            "error": "接口不存在",
+            "code": "NOT_FOUND",
+        })),
+    )
+        .into_response()
+}
+
+/// 强制为 /integration-keys* 与 /integration/v1* 的所有响应（含 401/403/400/422/404/405）附 Cache-Control: no-store
+async fn integration_no_store_middleware(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    let sensitive = path == "/integration-keys"
+        || path.starts_with("/integration-keys/")
+        || path == "/integration/v1"
+        || path.starts_with("/integration/v1/");
+    let mut resp = next.run(request).await;
+    if sensitive {
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    resp
+}
 
 pub fn routes(state: Arc<AppState>) -> Router {
     // 公开路由
@@ -47,6 +86,11 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .route("/version", get(version::current))
         .route("/v1/native-qos/control", get(qos_service::control))
         .route("/v1/native-qos/inventory", get(qos_inventory::inventory))
+        .route(
+            "/v1/native-qos/telemetry",
+            post(qos_service::telemetry)
+                .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024)),
+        )
         .route("/v1/native-qos/{*unknown}", axum::routing::any(qos_service::not_found))
         // 仍使用 vmqos 的主机沿用原节点接口和凭据。
         .route("/v1/vmqos/snapshot", get(vmqos::snapshot))
@@ -54,7 +98,8 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .route("/v1/vmqos/qos/", get(vmqos::qos_entry).post(vmqos::qos_entry))
         .route("/v1/vmqos/intl", get(vmqos::intl_entry).post(vmqos::intl_entry))
         .route("/v1/vmqos/agent/{version}/{file}", get(vmqos::agent_download))
-        .with_state(state.clone());
+        .with_state(state.clone())
+        .nest("/integration/v1", integration::router(state.clone()));
 
     // 需要认证的路由
     let protected = Router::new()
@@ -137,6 +182,12 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .route("/alerts/history", get(alerts::history))
         .route("/inspect/settings", get(alerts::get_inspect_settings).put(alerts::put_inspect_settings))
         .route("/settings", get(settings::get).put(settings::put))
+        .route("/integration-keys", get(integration_keys::list).post(integration_keys::create))
+        .route(
+            "/integration-keys/{id}",
+            put(integration_keys::update).delete(integration_keys::revoke),
+        )
+        .route("/integration-keys/{id}/rotate", post(integration_keys::rotate))
         .route("/inspect/{host_id}", post(alerts::inspect_now))
         .route("/signatures", get(signatures::list).post(signatures::create))
         .route("/signatures/{id}", axum::routing::delete(signatures::delete))
@@ -208,5 +259,8 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .with_state(state.clone())
         .layer(middleware::from_fn_with_state(state.clone(), crate::auth::auth_middleware));
 
-    public.merge(protected)
+    public
+        .merge(protected)
+        .fallback(api_not_found)
+        .layer(middleware::from_fn(integration_no_store_middleware))
 }

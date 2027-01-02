@@ -68,6 +68,8 @@ pub fn required_role(method: &Method, path: &str) -> Role {
         || (*method == Method::PUT && path == "/qos/native/settings")
         || (*method != Method::GET && path.starts_with("/qos/native/nodes/"))
         || (*method != Method::GET && path.starts_with("/qos/policies"))
+        || path == "/integration-keys"
+        || path.starts_with("/integration-keys/")
         || is_ai_super_admin
     {
         return Role::SuperAdmin;

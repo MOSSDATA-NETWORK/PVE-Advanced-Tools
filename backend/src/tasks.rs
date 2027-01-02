@@ -38,21 +38,21 @@ fn step(name: &str, command: String, rollback: Option<String>) -> StepSpec {
 
 // ==================== netguard ====================
 
-async fn get_setting(pool: &SqlitePool, key: &str) -> Option<String> {
+async fn get_setting(conn: &mut sqlx::SqliteConnection, key: &str) -> Option<String> {
     sqlx::query_scalar("SELECT value FROM settings WHERE key=?")
-        .bind(key).fetch_optional(pool).await.ok().flatten()
+        .bind(key).fetch_optional(conn).await.ok().flatten()
 }
 
-/// 从 DB 组装一台主机的 /etc/vm-netguard.conf 内容
-async fn netguard_conf(pool: &SqlitePool, host_id: i64) -> anyhow::Result<String> {
-    let log_enabled = get_setting(pool, "netguard_log_enabled").await
+/// 从连接或事务组装一台主机的 /etc/vm-netguard.conf 内容
+async fn netguard_conf_conn(conn: &mut sqlx::SqliteConnection, host_id: i64) -> anyhow::Result<String> {
+    let log_enabled = get_setting(conn, "netguard_log_enabled").await
         .map(|v| v == "1" || v == "true").unwrap_or(false);
     let ports: Vec<(String,)> = sqlx::query_as("SELECT ports FROM netguard_ports WHERE enabled = 1 ORDER BY id")
-        .fetch_all(pool).await?;
+        .fetch_all(&mut *conn).await?;
     let domains: Vec<(String,)> = sqlx::query_as("SELECT domain FROM netguard_domains WHERE enabled = 1 ORDER BY id")
-        .fetch_all(pool).await?;
+        .fetch_all(&mut *conn).await?;
     let whitelist: Vec<(i64,)> = sqlx::query_as("SELECT vmid FROM netguard_whitelist WHERE host_id = ? ORDER BY vmid")
-        .bind(host_id).fetch_all(pool).await?;
+        .bind(host_id).fetch_all(&mut *conn).await?;
 
     let drop_ports = ports.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(",");
     // iptables multiport 单规则最多 15 个元素（合并所有启用条目后校验）
@@ -69,6 +69,11 @@ async fn netguard_conf(pool: &SqlitePool, host_id: i64) -> anyhow::Result<String
         "# 由 PVE-Advanced-Tools 平台生成，请勿手工编辑\nBLOCK_DOMAINS=\"{}\"\nDROP_PORTS=\"{}\"\nWHITELIST_VMIDS=\"{}\"\nENABLE_LOG=\"{}\"\n",
         block_domains, drop_ports, wl, if log_enabled { "1" } else { "0" }
     ))
+}
+
+async fn netguard_conf(pool: &SqlitePool, host_id: i64) -> anyhow::Result<String> {
+    let mut conn = pool.acquire().await?;
+    netguard_conf_conn(&mut conn, host_id).await
 }
 
 fn netguard_precheck() -> StepSpec {
@@ -116,9 +121,12 @@ pub fn netguard_check_uninstall() -> JobSpec {
     }
 }
 
-/// netguard 安装与更新共用，每次都带上脚本。配置被 iptables 拒绝时，节点上的规则和文件保持原样
-pub async fn netguard_install(state: &Arc<AppState>, host_id: i64) -> anyhow::Result<JobSpec> {
-    let conf = netguard_conf(&state.db, host_id).await?;
+/// 在调用方事务/连接内构建 netguard 安装任务（读取当前事务内的最新白名单）
+pub(crate) async fn netguard_install_conn(
+    conn: &mut sqlx::SqliteConnection,
+    host_id: i64,
+) -> anyhow::Result<JobSpec> {
+    let conf = netguard_conf_conn(conn, host_id).await?;
     Ok(JobSpec {
         kind: "netguard.install".into(),
         failure_policy: POLICY_FAIL_CLOSED.into(),
@@ -135,6 +143,12 @@ pub async fn netguard_install(state: &Arc<AppState>, host_id: i64) -> anyhow::Re
             ))),
         ],
     })
+}
+
+/// netguard 安装与更新共用，每次都带上脚本。配置被 iptables 拒绝时，节点上的规则和文件保持原样
+pub async fn netguard_install(state: &Arc<AppState>, host_id: i64) -> anyhow::Result<JobSpec> {
+    let mut conn = state.db.acquire().await?;
+    netguard_install_conn(&mut conn, host_id).await
 }
 
 /// 用平台自带的脚本卸载：节点上可能是旧版脚本，清不掉 PVE-shell 留下的规则

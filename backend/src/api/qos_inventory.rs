@@ -22,7 +22,7 @@ fn unauthorized() -> Error {
     Error(StatusCode::UNAUTHORIZED, "清单凭据或节点地址无效")
 }
 
-fn validate_input(input: &PolicyInput) -> Result<(String, String), Error> {
+pub(crate) fn validate_input(input: &PolicyInput) -> Result<(String, String), Error> {
     let vmid = input
         .vmid
         .parse::<u32>()
@@ -91,24 +91,25 @@ pub struct InventoryQuery {
     pub node_ip: String,
 }
 
-pub async fn import(
-    State(state): State<Arc<AppState>>,
-    jar: CookieJar,
-    Json(request): Json<ImportRequest>,
-) -> Result<Json<Value>, Error> {
-    if request.policies.len() > 2000 {
+/// 在调用方事务内原子替换指定主机的全量 QoS 策略，保留未删 VM 的 id（即 service_id）
+pub(crate) async fn replace_host_policies_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    host_id: i64,
+    policies: &[PolicyInput],
+) -> Result<usize, Error> {
+    if policies.len() > 2000 {
         return Err(bad("单次最多导入 2000 条 VM 策略"));
     }
     let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM hosts WHERE id=?)")
-        .bind(request.host_id)
-        .fetch_one(&state.db)
+        .bind(host_id)
+        .fetch_one(&mut **tx)
         .await?;
     if !exists {
         return Err(bad("主机不存在"));
     }
     let mut keys = BTreeSet::new();
-    for input in &request.policies {
-        if input.host_id.is_some_and(|id| id != request.host_id) {
+    for input in policies {
+        if input.host_id.is_some_and(|id| id != host_id) {
             return Err(bad("策略中的主机 ID 与导入目标不一致"));
         }
         let key = validate_input(input)?;
@@ -117,13 +118,11 @@ pub async fn import(
         }
     }
 
-    let actor = audit::actor_from_cookie(&state.db, &jar).await;
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     let existing = sqlx::query_as::<_, (i64, String, String)>(
         "SELECT id,vmid,origin FROM qos_policies WHERE host_id=?",
     )
-    .bind(request.host_id)
-    .fetch_all(&mut *tx)
+    .bind(host_id)
+    .fetch_all(&mut **tx)
     .await?;
     let mut by_key = BTreeMap::<(u32, String), Vec<(i64, String)>>::new();
     for (id, vmid, origin) in &existing {
@@ -134,7 +133,7 @@ pub async fn import(
                 .push((*id, vmid.clone()));
         }
     }
-    for input in &request.policies {
+    for input in policies {
         let (vmid, origin) = validate_input(input)?;
         let number = vmid.parse::<u32>().expect("validated VMID");
         let matches = by_key
@@ -160,7 +159,7 @@ pub async fn import(
             .bind(input.iops_rd)
             .bind(input.iops_wr)
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         } else {
             sqlx::query(
@@ -171,7 +170,7 @@ pub async fn import(
                  mbps_rd=excluded.mbps_rd,mbps_wr=excluded.mbps_wr,iops_rd=excluded.iops_rd,iops_wr=excluded.iops_wr,
                  updated_at=CURRENT_TIMESTAMP",
             )
-            .bind(request.host_id)
+            .bind(host_id)
             .bind(vmid)
             .bind(origin)
             .bind(input.initial_mbps)
@@ -182,7 +181,7 @@ pub async fn import(
             .bind(input.mbps_wr)
             .bind(input.iops_rd)
             .bind(input.iops_wr)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         }
     }
@@ -191,23 +190,109 @@ pub async fn import(
         if !keys.contains(&(number.to_string(), origin.clone())) {
             sqlx::query("DELETE FROM qos_policies WHERE id=?")
                 .bind(id)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
         }
     }
+    Ok(policies.len())
+}
+
+/// 原子替换指定主机的全量 QoS 策略，保留未删 VM 的 id（即 service_id）
+pub(crate) async fn replace_host_policies(
+    db: &sqlx::SqlitePool,
+    host_id: i64,
+    policies: &[PolicyInput],
+) -> Result<usize, Error> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let count = replace_host_policies_tx(&mut tx, host_id, policies).await?;
     tx.commit().await?;
+    Ok(count)
+}
+
+/// 在调用方事务内执行单台 VM 额度 upsert，保留已有行的 id（即 service_id）
+pub(crate) async fn upsert_single_policy_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    host_id: i64,
+    input: &PolicyInput,
+) -> Result<i64, Error> {
+    let (vmid, origin) = validate_input(input)?;
+    let number = vmid.parse::<u32>().expect("validated VMID");
+    let existing = sqlx::query_as::<_, (i64, String)>(
+        "SELECT id, vmid FROM qos_policies WHERE host_id=? AND origin=?",
+    )
+    .bind(host_id)
+    .bind(&origin)
+    .fetch_all(&mut **tx)
+    .await?;
+    let matches: Vec<i64> = existing
+        .into_iter()
+        .filter(|(_, existing_vmid)| existing_vmid.parse::<u32>().ok() == Some(number))
+        .map(|(id, _)| id)
+        .collect();
+    if matches.len() > 1 {
+        return Err(bad("旧策略存在同数值 VMID 别名，无法安全合并"));
+    }
+    let id = if let Some(&existing_id) = matches.first() {
+        sqlx::query(
+            "UPDATE qos_policies SET vmid=?,origin=?,initial_mbps=?,net2_mbps=?,enabled=?,
+             cpu_cores=?,mbps_rd=?,mbps_wr=?,iops_rd=?,iops_wr=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+        )
+        .bind(&vmid)
+        .bind(&origin)
+        .bind(input.initial_mbps)
+        .bind(input.net2_mbps)
+        .bind(input.enabled)
+        .bind(input.cpu_cores)
+        .bind(input.mbps_rd)
+        .bind(input.mbps_wr)
+        .bind(input.iops_rd)
+        .bind(input.iops_wr)
+        .bind(existing_id)
+        .execute(&mut **tx)
+        .await?;
+        existing_id
+    } else {
+        sqlx::query(
+            "INSERT INTO qos_policies(host_id,vmid,origin,initial_mbps,net2_mbps,enabled,cpu_cores,mbps_rd,mbps_wr,iops_rd,iops_wr)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        )
+        .bind(host_id)
+        .bind(&vmid)
+        .bind(&origin)
+        .bind(input.initial_mbps)
+        .bind(input.net2_mbps)
+        .bind(input.enabled)
+        .bind(input.cpu_cores)
+        .bind(input.mbps_rd)
+        .bind(input.mbps_wr)
+        .bind(input.iops_rd)
+        .bind(input.iops_wr)
+        .execute(&mut **tx)
+        .await?
+        .last_insert_rowid()
+    };
+    Ok(id)
+}
+
+pub async fn import(
+    State(state): State<Arc<AppState>>,
+    jar: CookieJar,
+    Json(request): Json<ImportRequest>,
+) -> Result<Json<Value>, Error> {
+    let actor = audit::actor_from_cookie(&state.db, &jar).await;
+    let count = replace_host_policies(&state.db, request.host_id, &request.policies).await?;
     audit::log(
         &state.db,
         &actor,
         "qos.inventory.import",
         Some("host"),
         Some(request.host_id),
-        Some(&json!({"policies": request.policies.len()}).to_string()),
+        Some(&json!({"policies": count}).to_string()),
         None,
     )
     .await;
     Ok(Json(
-        json!({"ok": true, "data": {"host_id": request.host_id, "policies": request.policies.len()}}),
+        json!({"ok": true, "data": {"host_id": request.host_id, "policies": count}}),
     ))
 }
 
@@ -299,6 +384,7 @@ mod tests {
             known_hosts_path: String::new(),
             job_locks: Default::default(),
             ai: crate::ai::AiRuntime::new(),
+            integration_limiter: crate::integration::KeyRateLimiter::default(),
         })
     }
 

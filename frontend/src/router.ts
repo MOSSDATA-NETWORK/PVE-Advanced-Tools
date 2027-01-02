@@ -13,7 +13,7 @@ const sectionTabs: Record<string, string[]> = {
   qos: ['nodes', 'templates'],
   optimize: ['init', 'tune', 'rollback'],
   alerts: ['inspect', 'rules', 'history'],
-  settings: ['account', 'notify', 'about'],
+  settings: ['account', 'notify', 'integration', 'about'],
 }
 
 const router = createRouter({
@@ -102,6 +102,10 @@ router.beforeEach(async (to, _from, next) => {
     await fetchCurrentUser()
     if (to.name === 'team' && !hasMinRole('admin')) {
       next({ name: 'dashboard' })
+      return
+    }
+    if (to.name === 'settings' && to.query.tab === 'integration' && !hasMinRole('super_admin')) {
+      next({ path: '/settings', query: { tab: 'account' }, replace: true })
       return
     }
     next()

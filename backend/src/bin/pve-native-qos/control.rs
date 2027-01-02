@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::{Client, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use serde_json::json;
 #[cfg(test)]
@@ -322,6 +322,98 @@ pub async fn poll(
         .await;
         #[cfg(test)]
         ITERATIONS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TelemetryNetPort {
+    pub stage: u8,
+    pub points: f64,
+    pub limit_mbps: f64,
+    pub base_mbps: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TelemetryCpu {
+    pub stage: u8,
+    pub points: f64,
+    pub limit_cores: f64,
+    pub base_cores: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TelemetryDiskRates {
+    pub mbps_rd: f64,
+    pub mbps_wr: f64,
+    pub iops_rd: f64,
+    pub iops_wr: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TelemetryDisk {
+    pub stage: u8,
+    pub points: f64,
+    pub limit: TelemetryDiskRates,
+    pub base: TelemetryDiskRates,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TelemetryVm {
+    pub vmid: u32,
+    pub service_id: i64,
+    pub origin: &'static str,
+    pub network: BTreeMap<String, TelemetryNetPort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<TelemetryCpu>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk: Option<TelemetryDisk>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TelemetrySnapshot {
+    pub reported_at: i64,
+    pub vms: Vec<TelemetryVm>,
+}
+
+const TELEMETRY_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn send_telemetry(cfg: &Bootstrap, client: &Client, snapshot: &TelemetrySnapshot) {
+    let result = client
+        .post(cfg.panel("/api/v1/native-qos/telemetry"))
+        .bearer_auth(&cfg.token)
+        .timeout(TELEMETRY_TIMEOUT)
+        .json(snapshot)
+        .send()
+        .await;
+    match result {
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) if resp.status() == StatusCode::NOT_FOUND => {
+            // 老版面板未实现 /api/v1/native-qos/telemetry，静默兼容
+        }
+        Ok(resp) => {
+            eprintln!("telemetry report HTTP {}", resp.status());
+        }
+        Err(e) => {
+            eprintln!("telemetry report: {}", e.without_url());
+        }
+    }
+}
+
+/// 独立后台协程：接收最新 VM 积分/档位快照并异步上报面板，绝不阻塞采样与限速主循环
+pub async fn report_telemetry(
+    cfg: Arc<Bootstrap>,
+    client: Client,
+    mut rx: watch::Receiver<Option<Arc<TelemetrySnapshot>>>,
+) {
+    let initial = rx.borrow_and_update().clone();
+    if let Some(snap) = initial {
+        send_telemetry(&cfg, &client, &snap).await;
+    }
+    while rx.changed().await.is_ok() {
+        let latest = rx.borrow_and_update().clone();
+        if let Some(snap) = latest {
+            send_telemetry(&cfg, &client, &snap).await;
+        }
     }
 }
 
@@ -1099,5 +1191,107 @@ mod tests {
         assert!(!first.query.contains("pairing-test"));
         assert!(!first.query.contains("website-test"));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn report_telemetry_posts_bearer_payload_and_tolerates_404() {
+        use axum::routing::post;
+        let received = Arc::new(Mutex::new(Vec::<(Option<String>, serde_json::Value)>::new()));
+        async fn ingest(
+            State(store): State<Arc<Mutex<Vec<(Option<String>, serde_json::Value)>>>>,
+            headers: HeaderMap,
+            Json(body): Json<serde_json::Value>,
+        ) -> StatusCode {
+            let auth = headers
+                .get(AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            store.lock().unwrap().push((auth, body));
+            StatusCode::OK
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/api/v1/native-qos/telemetry", post(ingest))
+            .with_state(received.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let cfg = Arc::new(Bootstrap {
+            panel_url: origin.clone(),
+            node_ip: "192.0.2.1".into(),
+            token: "pair-secret".into(),
+            pve_node: None,
+            pve_ca: None,
+            panel_ca: None,
+            pve_token_file: None,
+            source_endpoint: None,
+            source_token_file: None,
+        });
+        let client = cfg.client().unwrap();
+        let (tx, rx) = watch::channel(None);
+        let worker = tokio::spawn(report_telemetry(cfg.clone(), client.clone(), rx));
+
+        let snap = TelemetrySnapshot {
+            reported_at: 1798822700,
+            vms: vec![TelemetryVm {
+                vmid: 200,
+                service_id: 7,
+                origin: "domestic",
+                network: BTreeMap::from([(
+                    "net0".into(),
+                    TelemetryNetPort {
+                        stage: 1,
+                        points: -2.5,
+                        limit_mbps: 400.0,
+                        base_mbps: 1000.0,
+                    },
+                )]),
+                cpu: None,
+                disk: None,
+            }],
+        };
+        tx.send_replace(Some(Arc::new(snap)));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while received.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "telemetry not received in time");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        {
+            let guard = received.lock().unwrap();
+            assert_eq!(guard[0].0.as_deref(), Some("Bearer pair-secret"));
+            assert_eq!(guard[0].1["vms"][0]["vmid"], 200);
+            assert_eq!(guard[0].1["vms"][0]["network"]["net0"]["stage"], 1);
+        }
+
+        worker.abort();
+        server.abort();
+
+        // 对老面板 404 静默容忍不崩溃
+        let listener404 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin404 = format!("http://{}", listener404.local_addr().unwrap());
+        let app404 = Router::new();
+        let server404 = tokio::spawn(async move { axum::serve(listener404, app404).await.unwrap() });
+        let cfg404 = Bootstrap {
+            panel_url: origin404,
+            node_ip: "192.0.2.1".into(),
+            token: "pair-secret".into(),
+            pve_node: None,
+            pve_ca: None,
+            panel_ca: None,
+            pve_token_file: None,
+            source_endpoint: None,
+            source_token_file: None,
+        };
+        send_telemetry(
+            &cfg404,
+            &client,
+            &TelemetrySnapshot {
+                reported_at: 1798822701,
+                vms: vec![],
+            },
+        )
+        .await;
+        server404.abort();
     }
 }

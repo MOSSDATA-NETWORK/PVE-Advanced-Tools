@@ -9,6 +9,7 @@ mod deploy;
 mod detect;
 mod disk_batch;
 mod hostkey;
+mod integration;
 mod jobs;
 mod qos_policy;
 mod notify;
@@ -53,6 +54,8 @@ pub struct AppState {
     pub job_locks: jobs::HostLocks,
     /// AI 助手运行时协调器（取消信号、独立只读/QGA 并发限流、截屏冷却、升级排空）
     pub ai: ai::AiRuntime,
+    /// 外部集成 API 按 Key 限流器
+    pub integration_limiter: integration::KeyRateLimiter,
 }
 
 /// 迁移器：按名称记录已应用的迁移，避免重复执行（ALTER 不具备幂等性）
@@ -61,7 +64,7 @@ async fn run_migrations(pool: &sqlx::SqlitePool) -> anyhow::Result<()> {
         .execute(pool)
         .await?;
 
-    let migrations: [(&str, &str); 26] = [
+    let migrations: [(&str, &str); 27] = [
         ("001_init", include_str!("../migrations/001_init.sql")),
         ("002_p0", include_str!("../migrations/002_p0.sql")),
         ("003_p1", include_str!("../migrations/003_p1.sql")),
@@ -89,6 +92,7 @@ async fn run_migrations(pool: &sqlx::SqlitePool) -> anyhow::Result<()> {
         ("022_ai_session_limits", include_str!("../migrations/022_ai_session_limits.sql")),
         ("023_scan_findings", include_str!("../migrations/023_scan_findings.sql")),
         ("024_qos_inventory_allocations", include_str!("../migrations/024_qos_inventory_allocations.sql")),
+        ("025_integration_api", include_str!("../migrations/025_integration_api.sql")),
     ];
 
     for (name, sql) in migrations {
@@ -261,6 +265,7 @@ async fn main() -> anyhow::Result<()> {
         known_hosts_path: known_hosts_path.clone(),
         job_locks: jobs::HostLocks::default(),
         ai: ai::AiRuntime::new(),
+        integration_limiter: integration::KeyRateLimiter::default(),
     });
 
     // 启动时重建 known_hosts（所有已确认指纹的主机）
@@ -346,6 +351,20 @@ async fn main() -> anyhow::Result<()> {
         .fallback_service(tower::service_fn(move |req: axum::http::Request<axum::body::Body>| {
             let static_dir = state.static_dir.clone();
             async move {
+                // 兜底保护：任何落到此处的 /api 或 /api/* 路径绝不回退到 SPA HTML
+                let req_path = req.uri().path();
+                if req_path == "/api" || req_path.starts_with("/api/") {
+                    return Ok::<_, std::convert::Infallible>(
+                        axum::response::Response::builder()
+                            .status(404)
+                            .header("content-type", "application/json")
+                            .header("cache-control", "no-store")
+                            .body(axum::body::Body::from(
+                                r#"{"ok":false,"error":"接口不存在","code":"NOT_FOUND"}"#,
+                            ))
+                            .unwrap(),
+                    );
+                }
                 // 内置页面优先：更新后的二进制不会读到磁盘上旧版本的页面
                 if !web_ui::FILES.is_empty() {
                     return Ok::<_, std::convert::Infallible>(web_ui::response(web_ui::FILES, req.uri().path()));

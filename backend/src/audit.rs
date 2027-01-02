@@ -55,6 +55,32 @@ pub async fn log_strict(
     Ok(())
 }
 
+/// 事务内严格审计日志：与业务写操作在同一事务中原子提交/回滚
+pub async fn log_strict_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    actor: &str,
+    action: &str,
+    target_type: Option<&str>,
+    target_id: Option<i64>,
+    detail: Option<&str>,
+    ip: Option<&str>,
+) -> anyhow::Result<()> {
+    let target_id = target_id.map(|v| v.to_string());
+    sqlx::query(
+        "INSERT INTO audit_log (actor, action, target_type, target_id, detail, ip) VALUES (?, ?, ?, ?, ?, ?)"
+    )
+    .bind(actor)
+    .bind(action)
+    .bind(target_type)
+    .bind(target_id)
+    .bind(detail)
+    .bind(ip)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| anyhow::anyhow!("审计日志写入失败，已阻断高敏操作: {}", e))?;
+    Ok(())
+}
+
 /// 从 session cookie 解析当前用户名，用于审计 actor
 pub async fn actor_from_cookie(pool: &SqlitePool, jar: &axum_extra::extract::CookieJar) -> String {
     let Some(cookie) = jar.get("session") else {

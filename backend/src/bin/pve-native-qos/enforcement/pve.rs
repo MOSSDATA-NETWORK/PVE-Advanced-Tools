@@ -272,7 +272,7 @@ fn valid_node(node: &str) -> bool {
 
 fn api_message(body: &str) -> String {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
-        return clip(body);
+        return body.to_owned();
     };
     let mut parts = Vec::new();
     if let Some(message) = value.get("message").and_then(|item| item.as_str()) {
@@ -282,9 +282,9 @@ fn api_message(body: &str) -> String {
         parts.push(errors.to_string());
     }
     if parts.is_empty() {
-        clip(body)
+        body.to_owned()
     } else {
-        clip(&parts.join(" "))
+        parts.join(" ")
     }
 }
 
@@ -292,17 +292,24 @@ fn clip(text: &str) -> String {
     text.chars().take(300).collect()
 }
 
-fn classify(status: StatusCode, message: &str) -> ApiError {
-    let text = format!("{status}: {message}");
+pub(super) fn classify(status: StatusCode, message: &str) -> ApiError {
+    let text = format!("{status}: {}", clip(message));
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
         ApiError::Auth(text)
     } else if status == StatusCode::NOT_FOUND {
+        // A pmxcfs IPC failure can also report a missing config as HTTP 500.
+        // Only a 404 may discard a guest's ownership record.
         ApiError::NotFound
     } else if status.is_redirection() {
         ApiError::Hard(format!("refused redirect ({status})"))
     } else {
-        let folded = text.to_ascii_lowercase();
-        if folded.contains("digest") || folded.contains("locked") {
+        let folded = message.to_ascii_lowercase();
+        if folded.contains("digest")
+            || folded.contains("locked")
+            || folded.contains("got lock timeout")
+            || (folded.contains("can't lock file") && folded.contains("got timeout"))
+            || folded.contains("got lock request timeout")
+        {
             ApiError::Soft(text)
         } else {
             ApiError::Hard(text)
@@ -365,6 +372,91 @@ mod tests {
     }
 
     #[test]
+    fn missing_config_on_http_500_is_ambiguous_but_http_404_is_not_found() {
+        let message = api_message(
+            r#"{"message":"Configuration file 'nodes/LAX1-SRV23/qemu-server/374.conf' does not exist\n"}"#,
+        );
+        for message in [
+            message.as_str(),
+            "configuration file 'nodes/pve-1.example/qemu-server/999999999.conf' does not exist",
+        ] {
+            assert!(matches!(
+                classify(StatusCode::INTERNAL_SERVER_ERROR, message),
+                ApiError::Hard(_)
+            ));
+        }
+        assert!(matches!(
+            classify(StatusCode::NOT_FOUND, "no such VM"),
+            ApiError::NotFound
+        ));
+        assert!(matches!(
+            classify(StatusCode::BAD_GATEWAY, &message),
+            ApiError::Hard(_)
+        ));
+    }
+
+    #[test]
+    fn other_internal_errors_do_not_clear_guest_ownership() {
+        for message in [
+            "ipcc_send_rec failed",
+            "pmxcfs is not mounted",
+            "storage error",
+            "storage unavailable",
+            "storage request timeout",
+            "can't lock file '/var/lock/qemu-server/lock-374.conf' - permission denied",
+            "got timeout",
+            "Configuration file 'nodes/pve1/lxc/374.conf' does not exist",
+            "Configuration file 'nodes/pve1/qemu-server/abc.conf' does not exist",
+            "Configuration file 'nodes/pve1/qemu-server/001.conf' does not exist",
+            "Configuration file 'nodes/pve1/qemu-server/1000000000.conf' does not exist",
+            "Configuration file 'nodes/pve1/qemu-server/374.conf' does not exist: storage error",
+            "pmxcfs error: Configuration file 'nodes/pve1/qemu-server/374.conf' does not exist",
+            "Configuration file 'nodes/pve1/other/qemu-server/374.conf' does not exist",
+        ] {
+            assert!(
+                matches!(
+                    classify(StatusCode::INTERNAL_SERVER_ERROR, message),
+                    ApiError::Hard(_)
+                ),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn lock_timeout_and_digest_mismatch_are_retryable_on_http_500() {
+        for message in [
+            "got lock timeout",
+            "digest mismatch",
+            "can't lock file '/var/lock/qemu-server/lock-374.conf' - got timeout",
+            "got lock request timeout",
+        ] {
+            assert!(
+                matches!(
+                    classify(StatusCode::INTERNAL_SERVER_ERROR, message),
+                    ApiError::Soft(_)
+                ),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn lock_errors_are_classified_before_clipping_the_log_message() {
+        let prefix = "x".repeat(300);
+        let message = format!("{prefix} got lock request timeout");
+        let json = serde_json::json!({"message": message}).to_string();
+        for body in [&message, &json] {
+            let error = classify(StatusCode::INTERNAL_SERVER_ERROR, &api_message(body));
+            assert!(matches!(error, ApiError::Soft(_)));
+            assert_eq!(
+                error.to_string(),
+                format!("500 Internal Server Error: {prefix}")
+            );
+        }
+    }
+
+    #[test]
     fn digest_and_lock_failures_are_retries_and_auth_is_not() {
         let digest = classify(
             StatusCode::BAD_REQUEST,
@@ -375,7 +467,5 @@ mod tests {
         assert!(matches!(locked, ApiError::Soft(_)));
         let auth = classify(StatusCode::UNAUTHORIZED, "invalid token");
         assert!(matches!(auth, ApiError::Auth(_)));
-        let missing = classify(StatusCode::NOT_FOUND, "no such VM");
-        assert!(matches!(missing, ApiError::NotFound));
     }
 }

@@ -472,6 +472,256 @@ pub async fn control(
     tx.commit().await?;
     ok(data)
 }
+
+#[derive(Debug, Deserialize)]
+pub struct TelemetryRequest {
+    #[allow(dead_code)]
+    pub reported_at: Option<i64>,
+    #[serde(default)]
+    pub vms: Vec<TelemetryVmPayload>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct TelemetryNetPort {
+    pub stage: u8,
+    pub points: f64,
+    pub limit_mbps: f64,
+    pub base_mbps: f64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct TelemetryCpu {
+    pub stage: u8,
+    pub points: f64,
+    pub limit_cores: f64,
+    pub base_cores: f64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct TelemetryDiskRates {
+    pub mbps_rd: f64,
+    pub mbps_wr: f64,
+    pub iops_rd: f64,
+    pub iops_wr: f64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct TelemetryDisk {
+    pub stage: u8,
+    pub points: f64,
+    pub limit: TelemetryDiskRates,
+    pub base: TelemetryDiskRates,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TelemetryVmPayload {
+    pub vmid: u32,
+    pub service_id: Option<i64>,
+    pub origin: String,
+    #[serde(default)]
+    pub network: std::collections::BTreeMap<String, TelemetryNetPort>,
+    pub cpu: Option<TelemetryCpu>,
+    pub disk: Option<TelemetryDisk>,
+}
+
+fn valid_non_neg_finite(v: f64) -> bool {
+    v.is_finite() && v >= 0.0
+}
+
+fn validate_telemetry_vm(vm: &TelemetryVmPayload) -> Result<i64, Error> {
+    if vm.vmid == 0 {
+        return Err(bad("VMID 必须为正整数"));
+    }
+    if !matches!(vm.origin.as_str(), "domestic" | "international") {
+        return Err(bad("origin 仅支持 domestic 或 international"));
+    }
+    if vm.network.len() > 16 {
+        return Err(bad("单台 VM 网卡数量超出上限"));
+    }
+    let mut max_stage: i64 = 0;
+    for (port_name, port) in &vm.network {
+        if port_name.is_empty()
+            || port_name.len() > 32
+            || !port_name.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(bad("网卡名称无效"));
+        }
+        if port.stage > 3
+            || !port.points.is_finite()
+            || !valid_non_neg_finite(port.limit_mbps)
+            || !valid_non_neg_finite(port.base_mbps)
+        {
+            return Err(bad("网络遥测数据格式无效"));
+        }
+        max_stage = max_stage.max(i64::from(port.stage));
+    }
+    if let Some(cpu) = &vm.cpu {
+        if cpu.stage > 3
+            || !cpu.points.is_finite()
+            || !valid_non_neg_finite(cpu.limit_cores)
+            || !valid_non_neg_finite(cpu.base_cores)
+        {
+            return Err(bad("CPU 遥测数据格式无效"));
+        }
+        max_stage = max_stage.max(i64::from(cpu.stage));
+    }
+    if let Some(disk) = &vm.disk {
+        let rates = [
+            disk.limit.mbps_rd,
+            disk.limit.mbps_wr,
+            disk.limit.iops_rd,
+            disk.limit.iops_wr,
+            disk.base.mbps_rd,
+            disk.base.mbps_wr,
+            disk.base.iops_rd,
+            disk.base.iops_wr,
+        ];
+        if disk.stage > 3
+            || !disk.points.is_finite()
+            || !rates.iter().all(|&v| valid_non_neg_finite(v))
+        {
+            return Err(bad("磁盘遥测数据格式无效"));
+        }
+        max_stage = max_stage.max(i64::from(disk.stage));
+    }
+    Ok(max_stage)
+}
+
+/// POST /api/v1/native-qos/telemetry — 节点程序上报每台 VM 实时积分与限速档位
+/// 认证先行：先校验节点令牌，防止未认证请求触发 JSON 反序列化与业务校验（请求体大小由 2MB DefaultBodyLimit 约束）
+pub async fn telemetry(
+    State(s): State<Arc<AppState>>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Data {
+    let hash = token(&headers)?;
+    let host_id: i64 = sqlx::query_scalar(
+        "SELECT n.host_id FROM native_qos_nodes n \
+         JOIN hosts h ON h.id = n.host_id \
+         WHERE n.token_hash = ? AND h.host_key_status = 'confirmed'",
+    )
+    .bind(&hash)
+    .fetch_optional(&s.db)
+    .await?
+    .ok_or_else(unauthorized)?;
+
+    let body: TelemetryRequest =
+        serde_json::from_slice(&raw_body).map_err(|_| bad("遥测载荷 JSON 格式无效"))?;
+
+    if body.vms.len() > 5000 {
+        return Err(bad("单次最多上报 5000 台 VM 状态"));
+    }
+
+    let mut seen_vmids = std::collections::HashSet::with_capacity(body.vms.len());
+    let mut validated: Vec<(&TelemetryVmPayload, i64)> = Vec::with_capacity(body.vms.len());
+    for vm in &body.vms {
+        let max_stage = validate_telemetry_vm(vm)?;
+        if !seen_vmids.insert(vm.vmid.to_string()) {
+            return Err(bad("同一批次中存在重复 VMID"));
+        }
+        validated.push((vm, max_stage));
+    }
+
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    let confirmed_host: Option<i64> = sqlx::query_scalar(
+        "SELECT n.host_id FROM native_qos_nodes n \
+         JOIN hosts h ON h.id = n.host_id \
+         WHERE n.host_id = ? AND n.token_hash = ? AND h.host_key_status = 'confirmed'",
+    )
+    .bind(host_id)
+    .bind(&hash)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if confirmed_host.is_none() {
+        return Err(unauthorized());
+    }
+
+    let existing_vmids: Vec<String> =
+        sqlx::query_scalar("SELECT vmid FROM native_qos_vm_states WHERE host_id = ?")
+            .bind(host_id)
+            .fetch_all(&mut *tx)
+            .await?;
+
+    let now = chrono::Utc::now().timestamp();
+    for (vm, max_stage) in &validated {
+        let vmid_str = vm.vmid.to_string();
+        let net_json = serde_json::to_string(&vm.network).unwrap_or_else(|_| "{}".to_string());
+        let (cpu_stage, cpu_points, cpu_limit_cores, cpu_base_cores) = match &vm.cpu {
+            Some(c) => (
+                Some(i64::from(c.stage)),
+                Some(c.points),
+                Some(c.limit_cores),
+                Some(c.base_cores),
+            ),
+            None => (None, None, None, None),
+        };
+        let (disk_stage, disk_points, disk_limit_json, disk_base_json) = match &vm.disk {
+            Some(d) => (
+                Some(i64::from(d.stage)),
+                Some(d.points),
+                serde_json::to_string(&d.limit).ok(),
+                serde_json::to_string(&d.base).ok(),
+            ),
+            None => (None, None, None, None),
+        };
+
+        sqlx::query(
+            "INSERT INTO native_qos_vm_states \
+             (host_id, vmid, service_id, origin, net_json, cpu_stage, cpu_points, cpu_limit_cores, cpu_base_cores, \
+              disk_stage, disk_points, disk_limit_json, disk_base_json, max_stage, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(host_id, vmid) DO UPDATE SET \
+               service_id = excluded.service_id, \
+               origin = excluded.origin, \
+               net_json = excluded.net_json, \
+               cpu_stage = excluded.cpu_stage, \
+               cpu_points = excluded.cpu_points, \
+               cpu_limit_cores = excluded.cpu_limit_cores, \
+               cpu_base_cores = excluded.cpu_base_cores, \
+               disk_stage = excluded.disk_stage, \
+               disk_points = excluded.disk_points, \
+               disk_limit_json = excluded.disk_limit_json, \
+               disk_base_json = excluded.disk_base_json, \
+               max_stage = excluded.max_stage, \
+               updated_at = excluded.updated_at",
+        )
+        .bind(host_id)
+        .bind(&vmid_str)
+        .bind(vm.service_id)
+        .bind(&vm.origin)
+        .bind(&net_json)
+        .bind(cpu_stage)
+        .bind(cpu_points)
+        .bind(cpu_limit_cores)
+        .bind(cpu_base_cores)
+        .bind(disk_stage)
+        .bind(disk_points)
+        .bind(&disk_limit_json)
+        .bind(&disk_base_json)
+        .bind(*max_stage)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    for old_vmid in existing_vmids {
+        if !seen_vmids.contains(&old_vmid) {
+            sqlx::query("DELETE FROM native_qos_vm_states WHERE host_id = ? AND vmid = ?")
+                .bind(host_id)
+                .bind(&old_vmid)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+
+    sqlx::query("UPDATE native_qos_nodes SET reported_at = unixepoch() WHERE host_id = ?")
+        .bind(host_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    ok(json!({ "host_id": host_id, "vms": validated.len() }))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,6 +738,7 @@ mod tests {
             known_hosts_path: String::new(),
             job_locks: Default::default(),
             ai: crate::ai::AiRuntime::new(),
+            integration_limiter: crate::integration::KeyRateLimiter::default(),
         })
     }
 
@@ -1063,5 +1314,135 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn telemetry_validates_auth_payload_and_prunes_stale_vms() {
+        let db = crate::mfa_tests::memory_db().await;
+        let state = test_state(&db);
+        sqlx::query(
+            "INSERT INTO hosts(id,name,host,host_key_status) VALUES(1,'qos-node','10.1.0.1','confirmed')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO native_qos_nodes(host_id,token_hash,enabled,installed_at) VALUES(1,?,1,unixepoch())",
+        )
+        .bind(crypto::sha256_hex("pair-tok-1"))
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer wrong"));
+        // 未认证 + 畸形 JSON 必须直接返回 401（认证先行，不泄露解析错误）
+        let err = telemetry(
+            State(state.clone()),
+            bad_headers,
+            axum::body::Bytes::from_static(b"{not-valid-json"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+
+        let mut ok_headers = HeaderMap::new();
+        ok_headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer pair-tok-1"));
+
+        // 已认证 + 畸形 JSON 返回 400
+        let err = telemetry(
+            State(state.clone()),
+            ok_headers.clone(),
+            axum::body::Bytes::from_static(b"{not-valid-json"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        // 无效 stage=4 拒绝
+        let bad_stage = serde_json::to_vec(&json!({
+            "reported_at": 1700000000,
+            "vms": [{
+                "vmid": 100,
+                "service_id": 1,
+                "origin": "domestic",
+                "network": { "net0": { "stage": 4, "points": 0.0, "limit_mbps": 100.0, "base_mbps": 1000.0 } }
+            }]
+        }))
+        .unwrap();
+        let err = telemetry(
+            State(state.clone()),
+            ok_headers.clone(),
+            axum::body::Bytes::from(bad_stage),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        // 合法双 VM 上报
+        let two_vms = serde_json::to_vec(&json!({
+            "reported_at": 1700000000,
+            "vms": [
+                {
+                    "vmid": 100,
+                    "service_id": 1,
+                    "origin": "domestic",
+                    "network": { "net0": { "stage": 1, "points": -2.5, "limit_mbps": 400.0, "base_mbps": 1000.0 } },
+                    "cpu": { "stage": 0, "points": 95.0, "limit_cores": 4.0, "base_cores": 4.0 }
+                },
+                {
+                    "vmid": 101,
+                    "service_id": 2,
+                    "origin": "international",
+                    "network": {}
+                }
+            ]
+        }))
+        .unwrap();
+        let reply = telemetry(
+            State(state.clone()),
+            ok_headers.clone(),
+            axum::body::Bytes::from(two_vms),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(reply["data"]["vms"], 2);
+        let cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM native_qos_vm_states WHERE host_id=1")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(cnt, 2);
+
+        // 二次上报只含 100，应自动清理消失的 101
+        let one_vm = serde_json::to_vec(&json!({
+            "reported_at": 1700000030,
+            "vms": [{
+                "vmid": 100,
+                "service_id": 1,
+                "origin": "domestic",
+                "network": {}
+            }]
+        }))
+        .unwrap();
+        let _ = telemetry(
+            State(state.clone()),
+            ok_headers,
+            axum::body::Bytes::from(one_vm),
+        )
+        .await
+        .unwrap();
+        let remaining: Vec<String> =
+            sqlx::query_scalar("SELECT vmid FROM native_qos_vm_states WHERE host_id=1")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(remaining, vec!["100".to_string()]);
+        let reported_at: Option<i64> =
+            sqlx::query_scalar("SELECT reported_at FROM native_qos_nodes WHERE host_id=1")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert!(reported_at.is_some());
     }
 }

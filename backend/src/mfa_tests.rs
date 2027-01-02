@@ -593,6 +593,7 @@ async fn test_app() -> (axum::Router, SqlitePool) {
         known_hosts_path: "data/known_hosts".into(),
         job_locks: crate::jobs::HostLocks::default(),
         ai: crate::ai::AiRuntime::new(),
+        integration_limiter: crate::integration::KeyRateLimiter::default(),
     });
     (crate::api::routes(state), pool)
 }

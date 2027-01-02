@@ -93,6 +93,7 @@ const navGroups: NavGroup[] = [
       { label: '账户与安全', path: '/settings?tab=account' },
       { label: '团队管理', path: '/team', minRole: 'admin' },
       { label: '通知渠道', path: '/settings?tab=notify', minRole: 'admin' },
+      { label: '集成 API', path: '/settings?tab=integration', minRole: 'super_admin' },
       { label: '审计日志', path: '/audit' },
       { label: '关于与更新', path: '/settings?tab=about' },
     ],

@@ -257,6 +257,7 @@ async fn test_skill_import_hash_lock_and_boot_reconcile() {
         known_hosts_path: "data/known_hosts".into(),
         job_locks: crate::jobs::HostLocks::default(),
         ai: crate::ai::AiRuntime::new(),
+        integration_limiter: crate::integration::KeyRateLimiter::default(),
     });
     crate::ai::reconcile_on_boot(state).await;
 
@@ -578,6 +579,7 @@ async fn test_kimi_r2_review_fixes_all_p0_p1_p2() {
         known_hosts_path: "data/known_hosts".into(),
         job_locks: crate::jobs::HostLocks::default(),
         ai: crate::ai::AiRuntime::new(),
+        integration_limiter: crate::integration::KeyRateLimiter::default(),
     });
     let dup_payload = serde_json::json!({"action": "optimize.tune", "host_ids": [1, 1]});
     assert!(crate::ai::rollout::create_and_start_canary(&state, 1, 1, &dup_payload, "admin").await.is_err());
@@ -635,6 +637,7 @@ async fn test_claude_r3_review_fixes_all_p1_and_key_p2() {
         known_hosts_path: "data/known_hosts".into(),
         job_locks: crate::jobs::HostLocks::default(),
         ai: crate::ai::AiRuntime::new(),
+        integration_limiter: crate::integration::KeyRateLimiter::default(),
     });
     crate::ai::reconcile_on_boot(state).await;
 
@@ -661,6 +664,7 @@ async fn test_claude_r3_review_fixes_all_p1_and_key_p2() {
         known_hosts_path: "data/known_hosts".into(),
         job_locks: crate::jobs::HostLocks::default(),
         ai: crate::ai::AiRuntime::new(),
+        integration_limiter: crate::integration::KeyRateLimiter::default(),
     });
     let mk_input = || crate::ai::approvals::CreateApprovalInput {
         session_id: sid,

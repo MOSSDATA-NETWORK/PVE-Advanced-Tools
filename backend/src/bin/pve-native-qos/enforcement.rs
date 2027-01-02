@@ -1,6 +1,6 @@
 //! Apply and lift VM network, CPU, and disk caps through the local Proxmox API.
 //!
-//! `reconcile` writes the caller's targets, and puts back the previous values
+//! Reconciliation writes the caller's targets, and puts back the previous values
 //! when a VM or a resource leaves the desired set. Only options this adapter
 //! took ownership of are restored.
 
@@ -39,6 +39,15 @@ pub struct Caps {
     pub network: BTreeMap<String, f64>,
     pub cpu: Option<f64>,
     pub disk: Option<[f64; 4]>,
+}
+
+#[derive(Debug)]
+pub struct ReconcileOutcome {
+    /// False if a stop or mode change interrupted the batch, even after some writes.
+    pub completed: bool,
+    pub caps: BTreeMap<u32, Caps>,
+    /// A failed write can still have a valid pre-write observation for this VM.
+    pub failures: Vec<(u32, String)>,
 }
 
 pub(crate) trait VmApi: Send + Sync {
@@ -138,11 +147,25 @@ impl<T: VmApi> Enforcer<T> {
         self.reconcile_while(desired, || true).await
     }
 
+    #[cfg(test)]
     pub async fn reconcile_while(
         &mut self,
         desired: &BTreeMap<u32, Desired>,
         is_current: impl Fn() -> bool,
     ) -> anyhow::Result<BTreeMap<u32, Caps>> {
+        let observed = self.reconcile_while_outcome(desired, is_current).await?;
+        if let Some((vmid, error)) = observed.failures.first() {
+            anyhow::bail!("VM {vmid}: {error}");
+        }
+        Ok(observed.caps)
+    }
+
+    /// Per-guest failures do not invalidate the observations from a completed batch.
+    pub async fn reconcile_while_outcome(
+        &mut self,
+        desired: &BTreeMap<u32, Desired>,
+        is_current: impl Fn() -> bool,
+    ) -> anyhow::Result<ReconcileOutcome> {
         self.refuse_service_off()?;
         validate(desired)?;
         let mut saved = store::Store::load(&self.state_path)?;
@@ -156,16 +179,19 @@ impl<T: VmApi> Enforcer<T> {
 
         let mut caps = BTreeMap::new();
         let mut dirty = false;
-        let mut failures: Vec<String> = Vec::new();
+        let mut failures = Vec::new();
+        let mut completed = true;
 
         for vmid in ids {
             if !is_current() {
+                completed = false;
                 break;
             }
             let observed = self.read_vm(vmid).await;
             // Finish an in-flight write and its readback, but never start another
             // guest's write using a policy revoked while the reads were in flight.
             if !is_current() {
+                completed = false;
                 break;
             }
             let outcome = match observed {
@@ -187,7 +213,7 @@ impl<T: VmApi> Enforcer<T> {
                     continue;
                 }
                 Err(error) => {
-                    failures.push(format!("VM {vmid}: {error}"));
+                    failures.push((vmid, error.to_string()));
                     continue;
                 }
             };
@@ -197,7 +223,7 @@ impl<T: VmApi> Enforcer<T> {
                     .as_ref()
                     .is_some_and(|rec| decide::identity_blocks_release(rec, &outcome))
             {
-                failures.push(format!("VM {vmid}: identity is ambiguous"));
+                failures.push((vmid, "identity is ambiguous".into()));
                 continue;
             }
             let decision =
@@ -224,8 +250,8 @@ impl<T: VmApi> Enforcer<T> {
                             // A pause, a removed VM, or one class inside a mixed update.
                             // Do not ack a restoring claim until readback shows the journaled
                             // value; a bare HTTP 200 can lie. Pure cap updates still ack below.
-                            if let Err(error) = self.confirm_release(vmid, &mut saved).await {
-                                failures.push(error.to_string());
+                            if let Some(error) = self.confirm_release(vmid, &mut saved).await? {
+                                failures.push((vmid, error));
                             } else if desired.contains_key(&vmid) {
                                 caps.insert(vmid, decision.applied_caps.clone());
                             }
@@ -255,7 +281,7 @@ impl<T: VmApi> Enforcer<T> {
                         }
                     }
                     Err(error) => {
-                        failures.push(format!("VM {vmid}: {error}"));
+                        failures.push((vmid, error.to_string()));
                         if desired.contains_key(&vmid) {
                             caps.insert(vmid, decision.live_caps);
                         }
@@ -268,10 +294,11 @@ impl<T: VmApi> Enforcer<T> {
         if dirty {
             saved.save(&self.state_path)?;
         }
-        if let Some(error) = failures.first() {
-            return Err(anyhow::anyhow!("{error}"));
-        }
-        Ok(caps)
+        Ok(ReconcileOutcome {
+            completed,
+            caps,
+            failures,
+        })
     }
 
     async fn read_vm(&self, vmid: u32) -> Result<View, pve::ApiError> {
@@ -376,20 +403,28 @@ impl<T: VmApi> Enforcer<T> {
         Ok(())
     }
 
-    async fn confirm_release(&mut self, vmid: u32, saved: &mut store::Store) -> anyhow::Result<()> {
-        let readback = self.read_vm(vmid).await;
-        let saw_guest = matches!(readback, Ok(View::Ready(_)));
-        if let Ok(View::Ready(after)) = readback {
-            if let Some(rec) = saved.vms.get_mut(&vmid) {
-                decide::prove_readback(rec, &after);
-            }
-            compact(saved, vmid);
+    async fn confirm_release(
+        &mut self,
+        vmid: u32,
+        saved: &mut store::Store,
+    ) -> anyhow::Result<Option<String>> {
+        // The intent was saved before the PUT. Leave it intact if we cannot verify the guest.
+        let after = match self.read_vm(vmid).await {
+            Ok(View::Ready(after)) => after,
+            Ok(View::Skip | View::Gone) => return Ok(Some("release was not verified".into())),
+            Err(pve::ApiError::Auth(error)) => anyhow::bail!("VM {vmid}: {error}"),
+            Err(error) => return Ok(Some(format!("release was not verified: {error}"))),
+        };
+        if let Some(rec) = saved.vms.get_mut(&vmid) {
+            decide::prove_readback(rec, &after);
         }
+        compact(saved, vmid);
         saved.save(&self.state_path)?;
-        if !saw_guest || saved.vms.get(&vmid).is_some_and(decide::has_release_intent) {
-            anyhow::bail!("VM {vmid}: release was not verified");
-        }
-        Ok(())
+        Ok(saved
+            .vms
+            .get(&vmid)
+            .is_some_and(decide::has_release_intent)
+            .then(|| "release was not verified".into()))
     }
 }
 
@@ -464,6 +499,7 @@ pub(crate) mod fixture {
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Write {
         Apply,
+        ApplyThenDenyRead,
         /// HTTP 200 while the guest config is left unchanged.
         OkNoApply,
         SoftNoApply,
@@ -476,6 +512,7 @@ pub(crate) mod fixture {
         pub running: bool,
         pub template: bool,
         pub missing: bool,
+        pub status_error: Option<(reqwest::StatusCode, &'static str)>,
         pub config: BTreeMap<String, String>,
         pub pending: Vec<model::Pend>,
         pub write: Write,
@@ -491,6 +528,7 @@ pub(crate) mod fixture {
                 running,
                 template: false,
                 missing: false,
+                status_error: None,
                 config,
                 pending: Vec::new(),
                 write: Write::Apply,
@@ -608,6 +646,9 @@ pub(crate) mod fixture {
         async fn vm_status(&self, vmid: u32) -> Result<pve::VmStatus, pve::ApiError> {
             let world = self.world.lock().expect("guest");
             let guest = world.vms.get(&vmid).ok_or(pve::ApiError::NotFound)?;
+            if let Some((status, message)) = guest.status_error {
+                return Err(pve::classify(status, message));
+            }
             if guest.missing {
                 return Err(pve::ApiError::NotFound);
             }
@@ -662,8 +703,11 @@ pub(crate) mod fixture {
                     apply(guest, sets, deletes);
                     Err(pve::ApiError::Soft("detected changed data".into()))
                 }
-                Write::Apply => {
+                Write::Apply | Write::ApplyThenDenyRead => {
                     apply(guest, sets, deletes);
+                    if guest.write == Write::ApplyThenDenyRead {
+                        guest.status_error = Some((reqwest::StatusCode::FORBIDDEN, "denied"));
+                    }
                     Ok(())
                 }
             }
@@ -994,6 +1038,95 @@ mPl/1reXPLGoMiI=
         let saved = store::Store::load(&store::state_path(&dir)).unwrap();
         assert!(saved.vms.get(&1).is_none_or(|rec| !decide::owns(rec)));
         assert!(decide::owns(saved.vms.get(&2).expect("not reached")));
+    }
+
+    async fn reconcile_with_one_read_error(
+        status: reqwest::StatusCode,
+        message: &'static str,
+    ) -> (ReconcileOutcome, store::Store) {
+        let dir = qos_scratch("partial-read");
+        let api = Scripted::new();
+        let (mut broken, _) = guest(true);
+        api.insert(374, broken.clone());
+        let mut enforcer = Enforcer::from_api(&dir, api.clone());
+        api.insert(375, guest(true).0);
+        let want = BTreeMap::from([(374, desired(1, 0.40)), (375, desired(1, 0.40))]);
+        enforcer.reconcile(&want).await.unwrap();
+        let before = store::Store::load(&enforcer.state_path).unwrap();
+        assert!(decide::owns(&before.vms[&374]));
+        let bytes = std::fs::read(&enforcer.state_path).unwrap();
+
+        broken.status_error = Some((status, message));
+        api.insert(374, broken);
+        let observed = enforcer
+            .reconcile_while_outcome(&want, || true)
+            .await
+            .unwrap();
+        assert!(observed.completed);
+        assert_eq!(observed.caps.len(), 1);
+        assert_eq!(observed.caps[&375].network["net0"], 400.0);
+        assert!(api.config(375)["net0"].ends_with("rate=50"));
+        if status == reqwest::StatusCode::INTERNAL_SERVER_ERROR {
+            assert_eq!(std::fs::read(&enforcer.state_path).unwrap(), bytes);
+        }
+        let saved = store::Store::load(&enforcer.state_path).unwrap();
+        assert!(decide::owns(&saved.vms[&375]));
+        (observed, saved)
+    }
+
+    #[tokio::test]
+    async fn ambiguous_missing_config_keeps_the_ledger_and_healthy_caps() {
+        let (observed, saved) = reconcile_with_one_read_error(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            "Configuration file 'nodes/LAX1-SRV23/qemu-server/374.conf' does not exist",
+        )
+        .await;
+        assert_eq!(observed.failures.len(), 1);
+        assert_eq!(observed.failures[0].0, 374);
+        assert!(observed.failures[0].1.contains("does not exist"));
+        assert!(decide::owns(&saved.vms[&374]));
+    }
+
+    #[tokio::test]
+    async fn http_404_clears_only_its_ledger_and_keeps_healthy_caps() {
+        let (observed, saved) =
+            reconcile_with_one_read_error(reqwest::StatusCode::NOT_FOUND, "no such VM").await;
+        assert!(observed.failures.is_empty());
+        assert!(!saved.vms.contains_key(&374));
+    }
+
+    #[tokio::test]
+    async fn hard_read_failure_keeps_its_ledger_and_returns_healthy_caps() {
+        let (observed, saved) = reconcile_with_one_read_error(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            "storage error",
+        )
+        .await;
+        assert_eq!(observed.failures.len(), 1);
+        assert_eq!(observed.failures[0].0, 374);
+        assert!(observed.failures[0].1.contains("storage error"));
+        assert!(decide::owns(&saved.vms[&374]));
+    }
+
+    #[tokio::test]
+    async fn auth_failure_on_release_readback_aborts_the_batch_and_keeps_ownership() {
+        let dir = qos_scratch("readback-auth");
+        let api = Scripted::new();
+        api.insert(374, guest(true).0);
+        let mut enforcer = Enforcer::from_api(&dir, api.clone());
+        enforcer
+            .reconcile(&caps(374, desired(1, 0.40)))
+            .await
+            .unwrap();
+        api.set_write(374, Write::ApplyThenDenyRead);
+
+        let error = enforcer
+            .reconcile_while_outcome(&BTreeMap::new(), || true)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("VM 374: 403"), "{error}");
+        let saved = store::Store::load(&enforcer.state_path).unwrap();
+        assert!(decide::has_release_intent(&saved.vms[&374]));
     }
 
     #[tokio::test]

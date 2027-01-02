@@ -118,6 +118,7 @@ async fn host_sort_order() {
         known_hosts_path: "data/known_hosts".into(),
         job_locks: crate::jobs::HostLocks::default(),
         ai: crate::ai::AiRuntime::new(),
+        integration_limiter: crate::integration::KeyRateLimiter::default(),
     });
     let app = crate::api::routes(state);
 
@@ -192,6 +193,7 @@ async fn host_sort_order() {
             known_hosts_path: "data/known_hosts".into(),
             job_locks: crate::jobs::HostLocks::default(),
             ai: crate::ai::AiRuntime::new(),
+            integration_limiter: crate::integration::KeyRateLimiter::default(),
         });
         crate::api::routes(state)
     };
@@ -306,6 +308,7 @@ async fn team_invites_and_rbac() {
         known_hosts_path: "data/known_hosts".into(),
         job_locks: crate::jobs::HostLocks::default(),
         ai: crate::ai::AiRuntime::new(),
+        integration_limiter: crate::integration::KeyRateLimiter::default(),
     });
     let app = crate::api::routes(state);
 
@@ -433,6 +436,7 @@ async fn schedule_disk_fallback_crud() {
         known_hosts_path: "data/known_hosts".into(),
         job_locks: crate::jobs::HostLocks::default(),
         ai: crate::ai::AiRuntime::new(),
+        integration_limiter: crate::integration::KeyRateLimiter::default(),
     });
     let app = crate::api::routes(state);
 
@@ -546,6 +550,7 @@ async fn netguard_check_job_spec_and_dry_run_api() {
         known_hosts_path: "data/known_hosts".into(),
         job_locks: crate::jobs::HostLocks::default(),
         ai: crate::ai::AiRuntime::new(),
+        integration_limiter: crate::integration::KeyRateLimiter::default(),
     });
 
     // 1. netguard_check JobSpec 验证

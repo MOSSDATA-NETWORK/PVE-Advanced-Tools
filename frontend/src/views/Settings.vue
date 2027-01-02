@@ -9,6 +9,7 @@ import { generateQrDataUrl } from '../qr'
 import { formatTime } from '../time'
 import { hasMinRole, clearCurrentUser } from '../auth'
 import AppleSelect from '../components/AppleSelect.vue'
+import IntegrationApiSettings from '../components/IntegrationApiSettings.vue'
 import { currentTheme, setTheme } from '../theme'
 
 const themeOptions = [
@@ -478,6 +479,8 @@ async function deletePasskey() {
       <AppleSelect id="ui-theme" :model-value="currentTheme" :options="themeOptions"
         @update:model-value="setTheme" />
     </div>
+
+    <IntegrationApiSettings v-if="tab === 'integration' && hasMinRole('super_admin')" />
 
 <div class="card" v-if="tab === 'about'" style="margin-bottom: 16px;">
       <div class="card-header">

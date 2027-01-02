@@ -8,7 +8,10 @@ mod sampling;
 mod score;
 
 use anyhow::{bail, Context, Result};
-use control::{Bootstrap, Mode};
+use control::{
+    Bootstrap, Mode, TelemetryCpu, TelemetryDisk, TelemetryDiskRates, TelemetryNetPort,
+    TelemetrySnapshot, TelemetryVm,
+};
 use enforcement::{Caps, Desired, Enforcer, Level};
 use inventory::{Allocation, ReportTarget};
 use policy::{Policy, ResourceSwitches};
@@ -235,13 +238,126 @@ fn level(score: &Score, percent: &[f64; 4]) -> Level {
 }
 
 type Targets = Option<(Arc<Mode>, Arc<BTreeMap<u32, Desired>>)>;
+type ObservedCaps = Option<(Arc<Mode>, Arc<BTreeMap<u32, Caps>>)>;
+type StageFingerprint = BTreeMap<u32, (BTreeMap<String, u8>, Option<u8>, Option<u8>)>;
+
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn origin_name(target: ReportTarget) -> &'static str {
+    match target {
+        ReportTarget::Domestic => "domestic",
+        ReportTarget::International { .. } => "international",
+    }
+}
+
+fn disk_rates_from_plan(plan: [f64; 4], fraction: f64) -> TelemetryDiskRates {
+    // inventory::Allocation.disk 顺序为 [iops_rd, iops_wr, mbps_rd, mbps_wr]
+    TelemetryDiskRates {
+        mbps_rd: plan[2] * fraction,
+        mbps_wr: plan[3] * fraction,
+        iops_rd: plan[0] * fraction,
+        iops_wr: plan[1] * fraction,
+    }
+}
+
+fn build_telemetry_snapshot(
+    meters: &BTreeMap<u32, Meter>,
+    vms: &BTreeMap<u32, Allocation>,
+    targets: &BTreeMap<u32, Desired>,
+    reported_at: i64,
+) -> (TelemetrySnapshot, StageFingerprint) {
+    let mut list = Vec::with_capacity(targets.len());
+    let mut stages = StageFingerprint::new();
+    for (&vmid, desired) in targets {
+        let (Some(meter), Some(vm)) = (meters.get(&vmid), vms.get(&vmid)) else {
+            continue;
+        };
+        let mut net_map = BTreeMap::new();
+        let mut net_stages = BTreeMap::new();
+        for (port_name, &(base_mbps, level)) in &desired.network {
+            let score = meter.network.get(port_name);
+            let stage = score.map(|s| s.stage).unwrap_or(level.stage);
+            let points = score.map(|s| s.points).unwrap_or(100.0);
+            net_stages.insert(port_name.clone(), stage);
+            net_map.insert(
+                port_name.clone(),
+                TelemetryNetPort {
+                    stage,
+                    points,
+                    limit_mbps: base_mbps * level.fraction,
+                    base_mbps,
+                },
+            );
+        }
+        let cpu = desired.cpu.map(|(base_cores, level)| TelemetryCpu {
+            stage: meter.cpu.stage,
+            points: meter.cpu.points,
+            limit_cores: base_cores * level.fraction,
+            base_cores,
+        });
+        let disk = desired.disk.map(|(base_plan, level)| TelemetryDisk {
+            stage: meter.disk.stage,
+            points: meter.disk.points,
+            limit: disk_rates_from_plan(base_plan, level.fraction),
+            base: disk_rates_from_plan(base_plan, 1.0),
+        });
+        stages.insert(
+            vmid,
+            (
+                net_stages,
+                cpu.as_ref().map(|c| c.stage),
+                disk.as_ref().map(|d| d.stage),
+            ),
+        );
+        list.push(TelemetryVm {
+            vmid,
+            service_id: vm.service_id,
+            origin: origin_name(vm.report_target),
+            network: net_map,
+            cpu,
+            disk,
+        });
+    }
+    (
+        TelemetrySnapshot {
+            reported_at,
+            vms: list,
+        },
+        stages,
+    )
+}
+
+fn should_send_empty_telemetry(
+    had_active: bool,
+    last_telemetry: Option<Instant>,
+    now: Instant,
+) -> bool {
+    had_active
+        || last_telemetry
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(30))
+}
+
+fn caps_for_mode(observed: &ObservedCaps, current: &Arc<Mode>) -> Option<Arc<BTreeMap<u32, Caps>>> {
+    observed
+        .as_ref()
+        .filter(|(mode, _)| Arc::ptr_eq(mode, current))
+        .map(|(_, caps)| caps.clone())
+}
 
 async fn measure(
     mode: watch::Receiver<Arc<Mode>>,
-    caps: watch::Receiver<Arc<BTreeMap<u32, Caps>>>,
+    caps: watch::Receiver<ObservedCaps>,
     desired: watch::Sender<Targets>,
+    telemetry: watch::Sender<Option<Arc<TelemetrySnapshot>>>,
 ) {
     let mut meters = BTreeMap::<u32, Meter>::new();
+    let mut last_stages: Option<StageFingerprint> = None;
+    let mut last_telemetry: Option<Instant> = None;
     let slots = Arc::new(Semaphore::new(32));
     let mut ticks = tokio::time::interval(Duration::from_secs(1));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -256,10 +372,19 @@ async fn measure(
         else {
             meters.clear();
             desired.send_replace(None);
+            let had_active = last_stages.take().is_some();
+            let now = Instant::now();
+            if should_send_empty_telemetry(had_active, last_telemetry, now) {
+                telemetry.send_replace(Some(Arc::new(TelemetrySnapshot {
+                    reported_at: unix_now_secs(),
+                    vms: Vec::new(),
+                })));
+                last_telemetry = Some(now);
+            }
             continue;
         };
         let resources = *resources;
-        let caps = caps.borrow().clone();
+        let caps = caps_for_mode(&caps.borrow(), &current);
         let mut jobs = JoinSet::new();
         for (&id, vm) in vms {
             let vm = vm.clone();
@@ -268,9 +393,8 @@ async fn measure(
                 (slots.clone(), caps.clone(), policy.clone(), resources);
             jobs.spawn(async move {
                 let _permit = slots.acquire().await.expect("sampler semaphore is open");
-                let target = meter
-                    .sample(id, &policy, &vm, resources, caps.get(&id))
-                    .await;
+                let cap = caps.as_ref().and_then(|map| map.get(&id));
+                let target = meter.sample(id, &policy, &vm, resources, cap).await;
                 (id, meter, target)
             });
         }
@@ -290,6 +414,16 @@ async fn measure(
             }
         }
         if complete && Arc::ptr_eq(&current, &mode.borrow()) {
+            let (snapshot, stages) =
+                build_telemetry_snapshot(&meters, vms, &targets, unix_now_secs());
+            let stage_changed = last_stages.as_ref() != Some(&stages);
+            let interval_due =
+                last_telemetry.is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
+            if stage_changed || interval_due {
+                telemetry.send_replace(Some(Arc::new(snapshot)));
+                last_stages = Some(stages);
+                last_telemetry = Some(Instant::now());
+            }
             desired.send_replace(Some((current, Arc::new(targets))));
         }
     }
@@ -318,7 +452,7 @@ async fn limits(
     mut mode: watch::Receiver<Arc<Mode>>,
     mut desired: watch::Receiver<Targets>,
     ready: watch::Sender<bool>,
-    caps: watch::Sender<Arc<BTreeMap<u32, Caps>>>,
+    caps: watch::Sender<ObservedCaps>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut pve = None;
@@ -371,12 +505,8 @@ async fn limits(
                             break;
                         }
                         let is_current = || !*stop.borrow() && !mode.has_changed().unwrap_or(true);
-                        match reconcile_holding_lock(&dir, pve, want.as_ref(), is_current).await {
-                            Ok(observed) => {
-                                caps.send_replace(Arc::new(observed));
-                            }
-                            Err(e) => eprintln!("Proxmox reconciliation: {e}"),
-                        }
+                        let result = reconcile_holding_lock(&dir, pve, &want, is_current).await;
+                        finish_reconciliation(&caps, &current, &want, result, is_current);
                         if *stop.borrow() {
                             break;
                         }
@@ -415,17 +545,58 @@ async fn limits(
     Ok(())
 }
 
+fn finish_reconciliation(
+    caps: &watch::Sender<ObservedCaps>,
+    current: &Arc<Mode>,
+    want: &BTreeMap<u32, Desired>,
+    result: Result<enforcement::ReconcileOutcome>,
+    is_current: impl Fn() -> bool,
+) {
+    let observed = match result {
+        Ok(observed) => observed,
+        Err(error) => {
+            eprintln!("Proxmox reconciliation: {error}");
+            return;
+        }
+    };
+    for (vmid, error) in &observed.failures {
+        eprintln!("Proxmox reconciliation: VM {vmid}: {error}");
+    }
+    if observed.completed && is_current() {
+        publish_caps(caps, current, want, observed);
+    }
+}
+
+fn publish_caps(
+    caps: &watch::Sender<ObservedCaps>,
+    current: &Arc<Mode>,
+    want: &BTreeMap<u32, Desired>,
+    mut observed: enforcement::ReconcileOutcome,
+) {
+    // A failed read can reuse an earlier observation only within the same mode.
+    if let Some(previous) = caps_for_mode(&caps.borrow(), current) {
+        for (vmid, _) in observed.failures {
+            if want.contains_key(&vmid) && !observed.caps.contains_key(&vmid) {
+                if let Some(cap) = previous.get(&vmid) {
+                    observed.caps.insert(vmid, cap.clone());
+                }
+            }
+        }
+    }
+    caps.send_replace(Some((current.clone(), Arc::new(observed.caps))));
+}
+
 async fn reconcile_holding_lock<T: enforcement::VmApi>(
     dir: &Path,
     pve: &mut Enforcer<T>,
     want: &BTreeMap<u32, Desired>,
     is_current: impl Fn() -> bool,
-) -> Result<BTreeMap<u32, Caps>> {
+) -> Result<enforcement::ReconcileOutcome> {
     let _guard = lifecycle::lock_writers(dir).await?;
     if enforcement::store::service_blocked(dir)? {
         bail!("service-off is set");
     }
-    pve.reconcile_while(want, is_current).await
+    pve.reconcile_while_outcome(want, is_current).await
 }
 
 #[cfg(test)]
@@ -531,17 +702,23 @@ async fn run(cfg: Bootstrap, dir: PathBuf) -> Result<()> {
     let cfg = Arc::new(cfg);
     let (mode_tx, mode_rx) = watch::channel(Arc::new(Mode::Waiting));
     let (target_tx, target_rx) = watch::channel(None);
-    let (caps_tx, caps_rx) = watch::channel(Arc::new(BTreeMap::new()));
+    let (caps_tx, caps_rx) = watch::channel(None);
     let (ready_tx, ready_rx) = watch::channel(false);
     let (stop_tx, stop_rx) = watch::channel(false);
+    let (telemetry_tx, telemetry_rx) = watch::channel(None);
     let control = tokio::spawn(control::poll(
         cfg.clone(),
-        client,
+        client.clone(),
         dir.clone(),
         mode_tx,
         ready_rx,
     ));
-    let sampling = tokio::spawn(measure(mode_rx.clone(), caps_rx, target_tx));
+    let telemetry_reporter = tokio::spawn(control::report_telemetry(
+        cfg.clone(),
+        client,
+        telemetry_rx,
+    ));
+    let sampling = tokio::spawn(measure(mode_rx.clone(), caps_rx, target_tx, telemetry_tx));
     let actuator = tokio::spawn(limits(
         cfg, dir, mode_rx, target_rx, ready_tx, caps_tx, stop_rx,
     ));
@@ -549,6 +726,7 @@ async fn run(cfg: Bootstrap, dir: PathBuf) -> Result<()> {
     tokio::select! { _=tokio::signal::ctrl_c()=>{},_=term.recv()=>{} }
     stop_tx.send_replace(true);
     control.abort();
+    telemetry_reporter.abort();
     sampling.abort();
     actuator.await??;
     Ok(())
@@ -855,6 +1033,117 @@ mod tests {
         store.save(&enforcement::store::state_path(dir)).unwrap();
     }
 
+    fn active_mode() -> Arc<Mode> {
+        Arc::new(Mode::Active {
+            policy: Policy::default(),
+            vms: BTreeMap::from([(374, guest(1, &[], Some(2.0), None))]),
+            resources: ResourceSwitches::default(),
+        })
+    }
+
+    #[test]
+    fn publish_caps_only_reuses_missing_readings_for_failed_targets() {
+        let cap = |cpu| Caps {
+            network: BTreeMap::new(),
+            cpu: Some(cpu),
+            disk: None,
+        };
+        let want = BTreeMap::from([374, 375, 376, 377].map(|id| (id, Desired::default())));
+        let old = BTreeMap::from([374, 375, 376, 378].map(|id| (id, cap(1.0))));
+        let current = active_mode();
+        let (caps, rx) = watch::channel(Some((current.clone(), Arc::new(old))));
+        let observed = enforcement::ReconcileOutcome {
+            completed: true,
+            caps: BTreeMap::from([(376, cap(0.8)), (377, cap(0.2))]),
+            failures: vec![
+                (375, "read failed".into()),
+                (376, "write failed".into()),
+                (378, "release failed".into()),
+            ],
+        };
+        finish_reconciliation(&caps, &current, &want, Ok(observed), || true);
+
+        // 374 is gone, 378 left the target set, and 376 has a fresh pre-write reading.
+        let expected = BTreeMap::from([(375, cap(1.0)), (376, cap(0.8)), (377, cap(0.2))]);
+        assert_eq!(
+            caps_for_mode(&rx.borrow(), &current).as_deref(),
+            Some(&expected)
+        );
+    }
+
+    #[test]
+    fn sampling_and_failed_reads_ignore_caps_from_an_earlier_mode() {
+        let previous = active_mode();
+        let current = active_mode();
+        assert_eq!(current, previous);
+        let cap = Caps {
+            network: BTreeMap::new(),
+            cpu: Some(0.8),
+            disk: None,
+        };
+        let old = Arc::new(BTreeMap::from([(374, cap)]));
+        let (caps, rx) = watch::channel(Some((previous.clone(), old.clone())));
+        assert_eq!(caps_for_mode(&rx.borrow(), &previous), Some(old));
+        assert!(caps_for_mode(&rx.borrow(), &current).is_none());
+
+        let want = BTreeMap::from([(374, Desired::default())]);
+        let observed = enforcement::ReconcileOutcome {
+            completed: true,
+            caps: BTreeMap::new(),
+            failures: vec![(374, "read failed".into())],
+        };
+        finish_reconciliation(&caps, &current, &want, Ok(observed), || true);
+        assert!(caps_for_mode(&rx.borrow(), &current).unwrap().is_empty());
+        assert!(caps_for_mode(&rx.borrow(), &previous).is_none());
+    }
+
+    #[test]
+    fn a_completed_batch_is_not_published_if_revoked_after_the_last_vm() {
+        let current = active_mode();
+        let (caps, rx) = watch::channel(None);
+        let observed = enforcement::ReconcileOutcome {
+            completed: true,
+            caps: BTreeMap::new(),
+            failures: vec![(374, "read failed".into())],
+        };
+        finish_reconciliation(&caps, &current, &BTreeMap::new(), Ok(observed), || false);
+        assert!(!rx.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn auth_state_and_lock_errors_do_not_replace_published_caps() {
+        let dir = lifecycle::scratch("global-errors");
+        let api = enforcement::fixture::Scripted::new();
+        api.insert(374, enforcement::fixture::Guest::new(true, BTreeMap::new()));
+        let mut denied = enforcement::fixture::Guest::new(true, BTreeMap::new());
+        denied.status_error = Some((reqwest::StatusCode::UNAUTHORIZED, "denied"));
+        api.insert(375, denied);
+        let mut enforcer = Enforcer::from_api(&dir, api);
+        let want = BTreeMap::from([374, 375].map(|id| (id, Desired::default())));
+        let current = active_mode();
+        let (caps, rx) = watch::channel(None);
+        let auth = reconcile_holding_lock(&dir, &mut enforcer, &want, || true).await;
+        assert!(auth
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("VM 375: 401"));
+        finish_reconciliation(&caps, &current, &want, auth, || true);
+        assert!(!rx.has_changed().unwrap());
+
+        std::fs::write(enforcement::store::state_path(&dir), "invalid").unwrap();
+        let state = reconcile_holding_lock(&dir, &mut enforcer, &want, || true).await;
+        assert!(state.as_ref().unwrap_err().to_string().contains("parse"));
+        finish_reconciliation(&caps, &current, &want, state, || true);
+        assert!(!rx.has_changed().unwrap());
+
+        let lock =
+            reconcile_holding_lock(&dir.join("missing"), &mut enforcer, &want, || true).await;
+        assert!(lock.as_ref().unwrap_err().to_string().contains("missing"));
+        finish_reconciliation(&caps, &current, &want, lock, || true);
+        assert!(!rx.has_changed().unwrap());
+    }
+
     #[tokio::test]
     async fn a_changed_mode_stops_the_batch_after_the_current_vm() {
         let dir = lifecycle::scratch("changed-mode");
@@ -879,13 +1168,52 @@ mod tests {
             targets.insert(vmid, target);
         }
         let mut enforcer = Enforcer::from_api(&dir, api.clone());
-        reconcile_holding_lock(&dir, &mut enforcer, &targets, || {
+        let current = active_mode();
+        let previous = Arc::new(BTreeMap::new());
+        let (caps, rx) = watch::channel(Some((current.clone(), previous.clone())));
+        let observed = reconcile_holding_lock(&dir, &mut enforcer, &targets, || {
             api.attempts.lock().unwrap().is_empty()
         })
         .await
         .unwrap();
         assert!(api.config(1)["net0"].ends_with("rate=50"));
         assert_eq!(api.config(2)["net0"], line);
+        assert!(!observed.completed);
+        assert_eq!(observed.caps[&1].network["net0"], 400.0);
+        // Even if the final check succeeds, an interrupted batch cannot be published.
+        finish_reconciliation(&caps, &current, &targets, Ok(observed), || true);
+        assert!(!rx.has_changed().unwrap());
+        assert!(Arc::ptr_eq(&rx.borrow().as_ref().unwrap().1, &previous));
+    }
+
+    #[tokio::test]
+    async fn a_mode_change_during_a_read_marks_the_batch_incomplete_before_writing() {
+        let dir = lifecycle::scratch("changed-during-read");
+        let api = enforcement::fixture::Scripted::new();
+        let config = BTreeMap::from([("net0".into(), "virtio=BC:24:11:00:00:01,rate=250".into())]);
+        api.insert(374, enforcement::fixture::Guest::new(true, config));
+        let mut enforcer = Enforcer::from_api(&dir, api.clone());
+        let mut target = Desired::default();
+        target.network.insert(
+            "net0".into(),
+            (
+                1000.0,
+                Level {
+                    stage: 1,
+                    fraction: 0.4,
+                },
+            ),
+        );
+        let want = BTreeMap::from([(374, target)]);
+        let first_check = AtomicBool::new(true);
+        let observed = reconcile_holding_lock(&dir, &mut enforcer, &want, || {
+            first_check.swap(false, Ordering::Relaxed)
+        })
+        .await
+        .unwrap();
+        assert!(!observed.completed);
+        assert!(observed.caps.is_empty());
+        assert!(api.attempts.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1277,5 +1605,94 @@ mod tests {
         api.gate.store(false, Ordering::Relaxed);
         job.await.unwrap().unwrap();
         blocked.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn telemetry_snapshot_maps_disk_order_origin_and_stage_limits() {
+        let vm = Allocation {
+            service_id: 42,
+            report_target: ReportTarget::International { cluster_id: 3 },
+            ports: BTreeMap::from([("net0".into(), 1000)]),
+            cores: Some(4.0),
+            // [iops_rd, iops_wr, mbps_rd, mbps_wr]
+            disk: Some([5000.0, 3000.0, 400.0, 200.0]),
+        };
+        let mut meter = Meter::new(&vm);
+        let mut net_score = Score::default();
+        net_score.stage = 1;
+        net_score.points = -3.25;
+        meter.network.insert("net0".into(), net_score);
+        meter.cpu.stage = 2;
+        meter.cpu.points = -12.0;
+        meter.disk.stage = 1;
+        meter.disk.points = -1.5;
+        let desired = Desired {
+            network: BTreeMap::from([(
+                "net0".into(),
+                (
+                    1000.0,
+                    Level {
+                        stage: 1,
+                        fraction: 0.4,
+                    },
+                ),
+            )]),
+            cpu: Some((
+                4.0,
+                Level {
+                    stage: 2,
+                    fraction: 0.25,
+                },
+            )),
+            disk: Some((
+                [5000.0, 3000.0, 400.0, 200.0],
+                Level {
+                    stage: 1,
+                    fraction: 0.5,
+                },
+            )),
+        };
+
+        let meters = BTreeMap::from([(200, meter)]);
+        let vms = BTreeMap::from([(200, vm)]);
+        let targets = BTreeMap::from([(200, desired)]);
+        let (snap, stages) = build_telemetry_snapshot(&meters, &vms, &targets, 1798822700);
+        assert_eq!(snap.reported_at, 1798822700);
+        assert_eq!(snap.vms.len(), 1);
+        let item = &snap.vms[0];
+        assert_eq!(item.vmid, 200);
+        assert_eq!(item.service_id, 42);
+        assert_eq!(item.origin, "international");
+        assert_eq!(item.network["net0"].stage, 1);
+        assert_eq!(item.network["net0"].points, -3.25);
+        assert_eq!(item.network["net0"].limit_mbps, 400.0);
+        assert_eq!(item.network["net0"].base_mbps, 1000.0);
+        let cpu = item.cpu.as_ref().unwrap();
+        assert_eq!(cpu.stage, 2);
+        assert_eq!(cpu.limit_cores, 1.0);
+        assert_eq!(cpu.base_cores, 4.0);
+        let disk = item.disk.as_ref().unwrap();
+        assert_eq!(disk.stage, 1);
+        assert_eq!(disk.base.iops_rd, 5000.0);
+        assert_eq!(disk.base.iops_wr, 3000.0);
+        assert_eq!(disk.base.mbps_rd, 400.0);
+        assert_eq!(disk.base.mbps_wr, 200.0);
+        assert_eq!(disk.limit.iops_rd, 2500.0);
+        assert_eq!(disk.limit.mbps_rd, 200.0);
+        assert_eq!(stages[&200].1, Some(2));
+        assert_eq!(stages[&200].2, Some(1));
+    }
+
+    #[test]
+    fn non_active_mode_emits_empty_telemetry_immediately_and_every_30s() {
+        let base = Instant::now();
+        // 首次冷启动处于 Waiting/Paused：立刻发一次空快照清理重启前可能残留的旧状态
+        assert!(should_send_empty_telemetry(false, None, base));
+        // 刚发过空快照（未满 30 秒且非刚退出 Active）：不重复发送
+        assert!(!should_send_empty_telemetry(false, Some(base), base + Duration::from_secs(29)));
+        // 满 30 秒后周期补发空快照，防止单次丢包残留旧状态
+        assert!(should_send_empty_telemetry(false, Some(base), base + Duration::from_secs(30)));
+        // 刚从 Active 退出即使 1 秒前刚上报过，也立刻发送空快照
+        assert!(should_send_empty_telemetry(true, Some(base), base + Duration::from_secs(1)));
     }
 }
