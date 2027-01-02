@@ -170,6 +170,7 @@ pub fn routes(state: Arc<AppState>) -> Router {
         .route("/qos/clusters", get(qos::list_clusters))
         .route("/qos/native/settings", get(qos_service::settings).put(qos_service::save_settings))
         .route("/qos/native/nodes", get(qos_service::nodes))
+        .route("/qos/native/vm-states", get(qos_service::vm_states))
         .route("/qos/native/nodes/{id}/install", post(qos_service::install))
         .route("/qos/native/nodes/{id}/enabled", post(qos_service::set_enabled))
         .route("/qos/native/nodes/{id}/uninstall", post(qos_service::uninstall))

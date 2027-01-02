@@ -361,6 +361,199 @@ pub async fn nodes(State(s): State<Arc<AppState>>) -> Data {
     })).collect()))
 }
 
+#[derive(Deserialize)]
+pub struct VmStatesQuery {
+    host_id: Option<i64>,
+    search: Option<String>,
+    filter: Option<String>,
+    sort: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+#[derive(Default, Serialize)]
+struct VmStatesSummary {
+    total_vms: usize,
+    throttled_vms: usize,
+    deducted_vms: usize,
+    stale_vms: usize,
+    latest_reported_at: Option<i64>,
+}
+
+// Use the active VM index for the numeric join and require an exact text ID match.
+const VM_STATES_SELECT: &str =
+    "SELECT s.*, h.name AS host_name, v.name AS vm_name, CAST(s.vmid AS INTEGER) AS vmid_number
+     FROM native_qos_vm_states s JOIN hosts h ON h.id = s.host_id
+     LEFT JOIN vms v ON v.host_id = s.host_id AND v.vmid = CAST(s.vmid AS INTEGER)
+        AND CAST(v.vmid AS TEXT) = s.vmid AND v.status = 'active'";
+
+#[derive(Serialize)]
+struct VmState {
+    host_id: i64,
+    host_name: String,
+    vmid: String,
+    #[serde(skip)]
+    vmid_number: i64,
+    vm_name: Option<String>,
+    service_id: Option<i64>,
+    origin: String,
+    max_stage: i64,
+    throttled: bool,
+    min_points: f64,
+    network: Value,
+    cpu: Option<Value>,
+    disk: Option<Value>,
+    updated_at: i64,
+    stale: bool,
+}
+
+impl VmState {
+    fn from_row(row: &sqlx::sqlite::SqliteRow, now: i64) -> Self {
+        let network: Value =
+            serde_json::from_str(row.get("net_json")).unwrap_or_else(|_| json!({}));
+        let cpu = row.get::<Option<i64>, _>("cpu_stage").map(|stage| {
+            json!({
+                "stage": stage,
+                "points": row.get::<Option<f64>, _>("cpu_points"),
+                "limit_cores": row.get::<Option<f64>, _>("cpu_limit_cores"),
+                "base_cores": row.get::<Option<f64>, _>("cpu_base_cores"),
+            })
+        });
+        let disk = row.get::<Option<i64>, _>("disk_stage").map(|stage| {
+            let rates = |column: &str| {
+                row.get::<Option<&str>, _>(column)
+                    .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            };
+            json!({
+                "stage": stage,
+                "points": row.get::<Option<f64>, _>("disk_points"),
+                "limit": rates("disk_limit_json"),
+                "base": rates("disk_base_json"),
+            })
+        });
+        let min_points = network
+            .as_object()
+            .into_iter()
+            .flat_map(|ports| ports.values())
+            .chain(cpu.iter())
+            .chain(disk.iter())
+            .filter_map(|metric| metric.get("points")?.as_f64())
+            .filter(|points| points.is_finite())
+            .reduce(f64::min)
+            .unwrap_or(100.0);
+        let max_stage = row.get("max_stage");
+        let updated_at = row.get("updated_at");
+        Self {
+            host_id: row.get("host_id"),
+            host_name: row.get("host_name"),
+            vmid: row.get("vmid"),
+            vmid_number: row.get("vmid_number"),
+            vm_name: row.get("vm_name"),
+            service_id: row.get("service_id"),
+            origin: row.get("origin"),
+            max_stage,
+            throttled: max_stage > 0,
+            min_points,
+            network,
+            cpu,
+            disk,
+            updated_at,
+            stale: now.saturating_sub(updated_at) > 180,
+        }
+    }
+
+    fn deducted(&self) -> bool {
+        self.throttled || self.min_points < 99.995
+    }
+
+    fn vmid_order(&self, other: &Self) -> std::cmp::Ordering {
+        (self.host_id, self.vmid_number).cmp(&(other.host_id, other.vmid_number))
+    }
+}
+
+pub async fn vm_states(State(s): State<Arc<AppState>>, Query(q): Query<VmStatesQuery>) -> Data {
+    let filter: fn(&VmState) -> bool = match q.filter.as_deref().unwrap_or("all") {
+        "all" => |_| true,
+        "throttled" => |vm| vm.throttled,
+        "deducted" => VmState::deducted,
+        _ => return Err(bad("filter 仅支持 all、throttled 或 deducted")),
+    };
+    let sort: fn(&VmState, &VmState) -> std::cmp::Ordering =
+        match q.sort.as_deref().unwrap_or("lowest_points") {
+            "lowest_points" => |a, b| {
+                b.max_stage
+                    .cmp(&a.max_stage)
+                    .then_with(|| a.min_points.total_cmp(&b.min_points))
+                    .then_with(|| a.vmid_order(b))
+            },
+            "vmid" => VmState::vmid_order,
+            "updated" => |a, b| {
+                b.updated_at
+                    .cmp(&a.updated_at)
+                    .then_with(|| a.vmid_number.cmp(&b.vmid_number))
+                    .then_with(|| a.host_id.cmp(&b.host_id))
+            },
+            _ => return Err(bad("sort 仅支持 lowest_points、vmid 或 updated")),
+        };
+    let search = q
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let limit = q.limit.unwrap_or(200).clamp(1, 2000);
+    let offset = q.offset.unwrap_or(0).max(0);
+
+    let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(VM_STATES_SELECT);
+    if let Some(host_id) = q.host_id {
+        query.push(" WHERE s.host_id = ").push_bind(host_id);
+    }
+    let rows = query.build().fetch_all(&s.db).await?;
+    let now = chrono::Utc::now().timestamp();
+    let mut summary = VmStatesSummary::default();
+    let mut items = Vec::new();
+    for row in rows {
+        let vm = VmState::from_row(&row, now);
+        summary.total_vms += 1;
+        summary.latest_reported_at = summary.latest_reported_at.max(Some(vm.updated_at));
+        if vm.stale {
+            summary.stale_vms += 1;
+        } else {
+            summary.throttled_vms += usize::from(vm.throttled);
+            summary.deducted_vms += usize::from(vm.deducted());
+        }
+        if filter(&vm)
+            && search.as_ref().is_none_or(|term| {
+                vm.vmid.contains(term)
+                    || vm
+                        .vm_name
+                        .as_ref()
+                        .is_some_and(|name| name.to_lowercase().contains(term))
+            })
+        {
+            items.push(vm);
+        }
+    }
+    if summary.total_vms == 0 {
+        summary.latest_reported_at = sqlx::query_scalar(
+            "SELECT MAX(reported_at) FROM native_qos_nodes WHERE ?1 IS NULL OR host_id = ?1",
+        )
+        .bind(q.host_id)
+        .fetch_one(&s.db)
+        .await?;
+    }
+    items.sort_by(sort);
+    let total = items.len();
+    let items: Vec<_> = items
+        .into_iter()
+        .skip(offset as usize)
+        .take(limit as usize)
+        .collect();
+    ok(json!({
+        "summary": summary, "items": items, "total": total, "limit": limit, "offset": offset,
+    }))
+}
+
 pub async fn install(
     State(s): State<Arc<AppState>>,
     Path(id): Path<i64>,
@@ -740,6 +933,261 @@ mod tests {
             ai: crate::ai::AiRuntime::new(),
             integration_limiter: crate::integration::KeyRateLimiter::default(),
         })
+    }
+
+    #[tokio::test]
+    async fn vm_states_is_a_protected_read_only_operator_route() {
+        use axum::{body::Body, http::Request, Router};
+        use tower::ServiceExt;
+
+        assert_eq!(
+            required_role(&Method::GET, "/qos/native/vm-states"),
+            Role::Operator
+        );
+        let db = crate::mfa_tests::memory_db().await;
+        let user = sqlx::query(
+            "INSERT INTO users(username,password_hash,role,enabled) VALUES('op','fixture','operator',1)",
+        )
+        .execute(&db)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let session = crate::auth::create_session(&db, user, true, None)
+            .await
+            .unwrap();
+        let app = Router::new().nest("/api", crate::api::routes(test_state(&db)));
+        let request = |method, query: &str, signed_in| {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(format!("/api/qos/native/vm-states{query}"));
+            if signed_in {
+                req = req.header("cookie", format!("session={session}"));
+            }
+            app.clone().oneshot(req.body(Body::empty()).unwrap())
+        };
+        let anonymous = request(Method::GET, "", false).await.unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        let response = request(Method::GET, "", true).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let write = request(Method::POST, "", true).await.unwrap();
+        assert_eq!(write.status(), StatusCode::METHOD_NOT_ALLOWED);
+        for query in ["?filter=unknown", "?sort=unknown", "?filter=", "?sort="] {
+            let invalid = request(Method::GET, query, true).await.unwrap();
+            assert_eq!(invalid.status(), StatusCode::BAD_REQUEST, "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn vm_states_empty_scope_uses_only_its_nodes_last_report() {
+        let db = crate::mfa_tests::memory_db().await;
+        let state = test_state(&db);
+        let empty = states_data(&state, "").await;
+        assert_eq!(
+            empty,
+            json!({
+                "summary": {
+                    "total_vms": 0, "throttled_vms": 0, "deducted_vms": 0,
+                    "stale_vms": 0, "latest_reported_at": null
+                },
+                "items": [], "total": 0, "limit": 200, "offset": 0
+            })
+        );
+        sqlx::raw_sql(
+            "INSERT INTO hosts(id,name,host) VALUES (1,'node1','host1'),(2,'node2','host2');
+             INSERT INTO native_qos_nodes(host_id,token_hash,reported_at)
+             VALUES (1,'node-1',101),(2,'node-2',202);",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        for (params, expected) in [
+            ("", json!(202)),
+            ("host_id=1", json!(101)),
+            ("host_id=3", Value::Null),
+        ] {
+            let data = states_data(&state, params).await;
+            assert_eq!(data["summary"]["latest_reported_at"], expected);
+            assert_eq!(data["total"], 0);
+        }
+    }
+
+    async fn states_data(state: &Arc<AppState>, params: &str) -> Value {
+        let uri = format!("/qos/native/vm-states?{params}").parse().unwrap();
+        let query = Query::<VmStatesQuery>::try_from_uri(&uri).unwrap();
+        let mut reply = vm_states(State(state.clone()), query).await.unwrap().0;
+        assert_eq!(reply["ok"], true);
+        reply["data"].take()
+    }
+
+    async fn vm_states_fixture() -> (Arc<AppState>, i64) {
+        let db = crate::mfa_tests::memory_db().await;
+        sqlx::raw_sql(
+            "INSERT INTO hosts(id,name,host) VALUES (1,'洛杉矶A1','host1'),(2,'node2','host2');
+             INSERT INTO native_qos_nodes(host_id,token_hash,reported_at)
+             VALUES (1,'node-1',unixepoch()),(2,'node-2',unixepoch());
+             INSERT INTO vms(host_id,vmid,name,status) VALUES
+             (1,254,'Web-01','active'),(1,254,'old-name','deleted'),(2,254,'old-name','deleted');",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        sqlx::query(
+            r#"INSERT INTO native_qos_vm_states
+               (host_id,vmid,service_id,origin,net_json,cpu_stage,cpu_points,cpu_limit_cores,cpu_base_cores,
+                disk_stage,disk_points,disk_limit_json,disk_base_json,max_stage,updated_at)
+               VALUES (1,'254',36,'domestic',
+                '{"net0":{"stage":0,"points":99.9,"limit_mbps":1000,"base_mbps":1000},
+                  "net2":{"stage":0,"points":94.25,"limit_mbps":500,"base_mbps":500}}',
+                0,99.51,4,4,0,98.5,'{"mbps_rd":400}','{"iops_wr":5000}',0,?1-30)"#,
+        )
+        .bind(now)
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO native_qos_vm_states
+             (host_id,vmid,cpu_stage,cpu_points,disk_stage,disk_points,max_stage,updated_at)
+             VALUES (1,'999',0,97,0,96,0,?1-15), (1,'1000',0,99.995,NULL,NULL,0,?1-15),
+                    (1,'201',1,100,NULL,NULL,1,?1-45), (1,'502',NULL,NULL,2,-1,2,?1-300),
+                    (2,'254',NULL,NULL,NULL,NULL,0,?1-10), (2,'105',0,94.25,NULL,NULL,0,?1-30)",
+        )
+        .bind(now)
+        .execute(&db)
+        .await
+        .unwrap();
+        (test_state(&db), now)
+    }
+
+    fn state_ids(data: &Value) -> Vec<&str> {
+        data["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["vmid"].as_str().unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn vm_states_uses_strict_cutoffs_and_ignores_non_finite_scores() {
+        let db = crate::mfa_tests::memory_db().await;
+        sqlx::query("INSERT INTO hosts(id,name,host) VALUES (1,'node1','host1')")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"INSERT INTO native_qos_vm_states(host_id,vmid,net_json,cpu_stage,cpu_points,updated_at)
+               VALUES (1,'101','{"net0":{"points":100},"net2":{"points":99.995}}',0,?,1000)"#,
+        )
+        .bind(f64::NEG_INFINITY)
+        .execute(&db)
+        .await
+        .unwrap();
+        let row = sqlx::query(VM_STATES_SELECT).fetch_one(&db).await.unwrap();
+        let vm = VmState::from_row(&row, 1180);
+        assert!(!vm.stale);
+        assert!(VmState::from_row(&row, 1181).stale);
+        assert_eq!(vm.min_points, 99.995);
+        assert!(!vm.deducted());
+
+        sqlx::query(r#"UPDATE native_qos_vm_states SET net_json='{"net0":{"points":100},"net2":{"points":99.994}}'"#)
+            .execute(&db)
+            .await
+            .unwrap();
+        let page = states_data(&test_state(&db), "filter=deducted").await;
+        assert_eq!(state_ids(&page), ["101"]);
+        assert_eq!(page["items"][0]["min_points"], 99.994);
+    }
+
+    #[tokio::test]
+    async fn vm_states_sorts_all_managed_dimensions_and_counts_only_fresh_limits() {
+        let (state, now) = vm_states_fixture().await;
+        let data = states_data(&state, "").await;
+        assert_eq!(
+            data["summary"],
+            json!({
+                "total_vms": 7, "throttled_vms": 1, "deducted_vms": 4,
+                "stale_vms": 1, "latest_reported_at": now - 10
+            })
+        );
+        assert_eq!(
+            state_ids(&data),
+            ["502", "201", "254", "105", "999", "1000", "254"]
+        );
+        let items = &data["items"];
+        assert_eq!(items[0]["stale"], true);
+        assert_eq!(items[0]["throttled"], true);
+        assert_eq!(items[0]["min_points"], -1.0);
+        assert_eq!(
+            items[2],
+            json!({
+                "host_id": 1, "host_name": "洛杉矶A1", "vmid": "254", "vm_name": "Web-01",
+                "service_id": 36, "origin": "domestic", "max_stage": 0, "throttled": false,
+                "min_points": 94.25,
+                "network": {
+                    "net0": {"stage":0, "points":99.9, "limit_mbps":1000, "base_mbps":1000},
+                    "net2": {"stage":0, "points":94.25, "limit_mbps":500, "base_mbps":500}
+                },
+                "cpu": {"stage":0, "points":99.51, "limit_cores":4.0, "base_cores":4.0},
+                "disk": {"stage":0, "points":98.5, "limit":{"mbps_rd":400}, "base":{"iops_wr":5000}},
+                "updated_at": now - 30, "stale": false
+            })
+        );
+        assert_eq!(items[4]["min_points"], 96.0);
+        assert_eq!(items[6]["min_points"], 100.0);
+        assert_eq!(items[6]["vm_name"], Value::Null);
+        assert_eq!(items[6]["cpu"], Value::Null);
+        assert_eq!(items[6]["disk"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn vm_states_filters_searches_and_paginates_without_changing_the_summary() {
+        let (state, now) = vm_states_fixture().await;
+        let all = states_data(&state, "filter=all&sort=lowest_points&search=+++").await;
+        assert_eq!(all["total"], 7);
+        for (params, expected) in [
+            ("filter=throttled", vec!["502", "201"]),
+            ("filter=deducted", vec!["502", "201", "254", "105", "999"]),
+            ("search=+wEB-0+", vec!["254"]),
+            ("search=54", vec!["254", "254"]),
+            ("search=old-name", vec![]),
+            (
+                "sort=vmid",
+                vec!["201", "254", "502", "999", "1000", "105", "254"],
+            ),
+            (
+                "sort=updated",
+                vec!["254", "999", "1000", "105", "254", "201", "502"],
+            ),
+        ] {
+            let data = states_data(&state, params).await;
+            assert_eq!(state_ids(&data), expected, "{params}");
+            assert_eq!(data["total"], expected.len());
+            assert_eq!(data["summary"], all["summary"]);
+        }
+        let page = states_data(
+            &state,
+            "host_id=1&filter=deducted&search=2&limit=1&offset=1",
+        )
+        .await;
+        assert_eq!(state_ids(&page), ["201"]);
+        assert_eq!(page["total"], 3);
+        assert_eq!(
+            page["summary"],
+            json!({
+                "total_vms": 5, "throttled_vms": 1, "deducted_vms": 3,
+                "stale_vms": 1, "latest_reported_at": now - 15
+            })
+        );
+        let clamped = states_data(&state, "limit=0&offset=-1").await;
+        assert_eq!(clamped["limit"], 1);
+        assert_eq!(clamped["offset"], 0);
+        assert_eq!(state_ids(&clamped), ["502"]);
+        let beyond = states_data(&state, "limit=9999&offset=100").await;
+        assert_eq!(beyond["limit"], 2000);
+        assert_eq!(beyond["total"], 7);
+        assert_eq!(beyond["items"], json!([]));
     }
 
     #[tokio::test]

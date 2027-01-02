@@ -68,6 +68,7 @@ const navGroups: NavGroup[] = [
     name: 'qos', label: 'QoS', icon: 'qos',
     children: [
       { label: '节点接入', path: '/qos?tab=nodes' },
+      { label: 'VM 实时积分', path: '/qos?tab=states' },
       { label: '资源规则', path: '/qos?tab=templates' },
     ],
   },

@@ -10,7 +10,7 @@ const sectionTabs: Record<string, string[]> = {
   'host-detail': ['overview', 'components', 'vms', 'jobs', 'rollback'],
   netguard: ['overview', 'scope', 'ports', 'domains', 'logs'],
   arp: ['mode', 'whitelist', 'stats'],
-  qos: ['nodes', 'templates'],
+  qos: ['nodes', 'states', 'templates'],
   optimize: ['init', 'tune', 'rollback'],
   alerts: ['inspect', 'rules', 'history'],
   settings: ['account', 'notify', 'integration', 'about'],

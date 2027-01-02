@@ -249,11 +249,86 @@ export const arpApi = {
   mapDel: (id: number) => api.delete(`/arp/maps/${id}`).then(r => r.data),
 }
 
+export interface QosVmNetState {
+  stage: number
+  points: number
+  limit_mbps: number
+  base_mbps: number
+}
+
+export interface QosVmCpuState {
+  stage: number
+  points: number
+  limit_cores: number
+  base_cores: number
+}
+
+export interface QosVmDiskRates {
+  mbps_rd: number
+  mbps_wr: number
+  iops_rd: number
+  iops_wr: number
+}
+
+export interface QosVmDiskState {
+  stage: number
+  points: number
+  limit: QosVmDiskRates
+  base: QosVmDiskRates
+}
+
+export interface QosVmStateItem {
+  host_id: number
+  host_name: string
+  vmid: string
+  vm_name: string | null
+  service_id: number | null
+  origin: 'domestic' | 'international' | string
+  max_stage: number
+  throttled: boolean
+  min_points: number
+  network: Record<string, QosVmNetState>
+  cpu: QosVmCpuState | null
+  disk: QosVmDiskState | null
+  updated_at: number
+  stale: boolean
+}
+
+export interface QosVmStatesSummary {
+  total_vms: number
+  throttled_vms: number
+  deducted_vms: number
+  stale_vms: number
+  latest_reported_at: number | null
+}
+
+export interface QosVmStatesData {
+  summary: QosVmStatesSummary
+  items: QosVmStateItem[]
+  total: number
+  limit: number
+  offset: number
+}
+
+export type QosVmStatesFilter = 'all' | 'throttled' | 'deducted'
+export type QosVmStatesSort = 'lowest_points' | 'vmid' | 'updated'
+
+export interface QosVmStatesParams {
+  host_id?: number
+  search?: string
+  filter?: QosVmStatesFilter
+  sort?: QosVmStatesSort
+  limit?: number
+  offset?: number
+}
+
 export const qosApi = {
   settings: () => api.get('/qos/native/settings').then(r => r.data),
   saveSettings: (data: QosSettingsUpdate) =>
     api.put('/qos/native/settings', data).then(r => r.data),
   nodes: () => api.get('/qos/native/nodes').then(r => r.data),
+  nativeVmStates: (params?: QosVmStatesParams) =>
+    api.get<{ ok: boolean; data?: QosVmStatesData; error?: string }>('/qos/native/vm-states', { params }).then(r => r.data),
   install: (hostId: number, body: { panel_url: string; pve_token?: string }) =>
     api.post(`/qos/native/nodes/${hostId}/install`, body).then(r => r.data),
   setEnabled: (hostId: number, enabled: boolean) =>
